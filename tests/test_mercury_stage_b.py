@@ -147,10 +147,9 @@ class GatewayErrorTests(unittest.TestCase):
         runner = Runner()
         with mock.patch("mercury.gateway.MercuryChat", side_effect=proxy.ControlRoomError(503, "down")):
             result = asyncio.run(handle_mercury_event(runner, event, source))
-        self.assertTrue(result["mercury"])
-        self.assertEqual(len(runner.adapter.sent), 1)
-        self.assertIn("unavailable", runner.adapter.sent[0])
-        self.assertIn("Nothing was saved", runner.adapter.sent[0])
+        self.assertIsInstance(result, str)
+        self.assertIn("unavailable", result)
+        self.assertIn("Nothing was saved", result)
 
 
 if __name__ == "__main__":

@@ -1387,6 +1387,14 @@ class GatewayInboundMixin(
         if _paused_notice is not None:
             return _paused_notice
 
+        # Mercury chat/local-task path owns its own conversation lifecycle. It is
+        # deliberately routed before Hermes pre-turn intercepts, native session
+        # machinery, compression holds and agent setup so native experiential
+        # memory, personality injection and compaction cannot touch it.
+        if os.environ.get("MERCURY_CHAT_ENABLED", "").strip() == "1":
+            from mercury.gateway import handle_mercury_inbound
+            return await handle_mercury_inbound(self, event, source, is_internal)
+
         _quick_key = self._session_key_for_source(source)
         _answered, _reply = await self._hm_pre_turn_intercepts(event, source, _quick_key, is_internal)
         if _answered:

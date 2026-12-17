@@ -56,28 +56,45 @@ def main():
             "decision": "allow", "remember": True,
         })
     settings = client.request("GET", f"/api/mycelia/{mind['id']}/memory-settings")
-    if not settings.get("enabled") or settings.get("writerPresetId") != preset["id"]:
+    if (not settings.get("enabled") or settings.get("writerPresetId") != preset["id"]
+            or not settings.get("reviewEnabled") or settings.get("reviewerPresetId") != preset["id"]):
         wanted = {
-            "enabled": True, "writerPresetId": preset["id"], "reviewEnabled": False,
-            "reviewerPresetId": None, "processingHost": None, "revision": settings.get("revision", 0),
+            "enabled": True, "writerPresetId": preset["id"], "reviewEnabled": True,
+            "reviewerPresetId": preset["id"], "processingHost": None,
+            "revision": settings.get("revision", 0),
         }
         settings = client.request("PUT", f"/api/mycelia/{mind['id']}/memory-settings", wanted)
-    writer = (settings.get("roles") or {}).get("writer") or {}
-    if writer.get("requiresConsent") and not writer.get("approved"):
+    roles = settings.get("roles") or {}
+    approvals = {
+        role: info["binding"] for role in ("writer", "reviewer")
+        if (info := roles.get(role)) and info.get("requiresConsent")
+        and info.get("binding") and not info.get("approved")
+    }
+    if approvals:
         client.request("PUT", f"/api/mycelia/{mind['id']}/memory-settings", {
             **{k: settings[k] for k in ("enabled", "writerPresetId", "reviewEnabled", "reviewerPresetId", "processingHost")},
-            "revision": settings.get("revision", 0), "approvals": {"writer": writer["binding"]},
+            "revision": settings.get("revision", 0), "approvals": approvals,
         })
+    local_workspace = Path.home() / ".local/share/mercury-local-workspace"
+    local_workspace.mkdir(parents=True, mode=0o700, exist_ok=True)
+    workspace = client.request("POST", "/api/workspaces", {"path": str(local_workspace)}).get("workspace", {})
+    runtimes = client.request("GET", "/api/ide-runtimes").get("runtimes", [])
+    local_runtime = next((r["id"] for r in runtimes if r.get("family") == "oh-my-pi"
+                          and r.get("id", "").startswith("omp-model-") and r.get("available")), "")
     config = {
         "personal_root": args.root, "personal_port": args.port,
         "preset_id": preset["id"], "preset_name": preset["name"],
+        "skills_dir": str(Path.home() / ".local/share/mercury/skills"),
         "worker_root": str(Path.home() / ".local/share/control-room/personal"),
         "worker_port": 8765,
         "worker_mind": "2369150e28ed41c6b5573cfcf77e6896",
+        "local_workspace_path": str(local_workspace),
+        "local_workspace_id": workspace.get("id", ""),
+        "local_runtime_id": local_runtime,
     }
     path = Path(args.config)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     path.chmod(0o600)
     print(json.dumps({"mind": mind.get("id"), "name": mind.get("name"),
                       "preset": preset["id"], "provider": provider["id"],

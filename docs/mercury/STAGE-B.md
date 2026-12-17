@@ -1,9 +1,49 @@
 # Mercury — Stage B vertical slice
 
-Status at 2026-12-17 21:5x JST: **Stage B loopback vertical slice implemented
-and exercised against a dedicated personal Control Room host. No cutover has
-been performed; the running Hermes gateway and worker Control Room are
-unchanged.**
+Status at 2026-12-17: **Stage B loopback vertical slice implemented and
+exercised against a dedicated personal Control Room host; Stage B gaps closed;
+Stage C local exception runner implemented in the isolated Mercury environment.
+No cutover has been performed; the running Hermes gateway and worker Control
+Room are unchanged.** See [STAGE-C.md](STAGE-C.md) for Stage C.
+
+## Stage B gap closures (2026-12-17)
+
+- **Gateway hook / real Discord entry:** inspected the committed
+  `gateway/run_turn.py`; the earlier failed edit was only a duplicate-import
+  amend (the import was already present), not a missing branch. The real bug
+  found by exercising the Discord entry was that `handle_mercury_event` sent
+  directly and also returned a dict, making the base adapter try to treat the
+  dict as response text. It now returns the reply string to the adapter's
+  proven delivery path. Added `tests/gateway/test_mercury_discord_entry.py`,
+  using the real `DiscordAdapter` and `GatewayRunner`, and ran a live model
+  turn through the same entry: `entry-live-ok`, reply anchor preserved, native
+  preagent setup and compression hooks patched to fail were never called.
+- **Memory reviewer:** confirmed it is Control Room's Mycelium writer/reviewer
+  pipeline (`personal/memory_processing.py`), not Hermes native experiential
+  learning. Enabled and approved the reviewer on the Mercury card alongside the
+  writer; verified a derived memory note with `reviewed: true` and both writer
+  and reviewer cores in provenance. (Some earlier turns were discarded because
+  the writer produced no claims, not because review was broken.)
+- **Skills ownership:** copied the complete skills tree to
+  `/home/aomukai/.local/share/mercury/skills` (659 files, 101 SKILL.md
+  including `.archive` and `.curator_backups`; content checksum identical).
+  Updated the proxy/config to read this directory; `skills_list` returns 101
+  from the Mercury copy; critical bridge scripts are present. A few preserved
+  skill docs/scripts still mention Hermes paths or external Mycelium venv
+  dependencies (existing dependencies, not a copy gap); they were not rewritten
+  because the instruction was not to lose existing skills.
+- **Native Hermes isolation:** routed Mercury inbound events in
+  `gateway/run_inbound.py` immediately after admission/estop and before native
+  pre-turn intercepts, session authority, compression holds, prompt assembly
+  and agent setup. Captured the actual Control Room simple-chat request with a
+  temporary loopback capture provider/card: messages were exactly
+  `[system, user]`, tools `[recall_memories]`, system length 973 chars, with no
+  native MEMORY/USER/SOUL snippets or headers. Combined with the Discord entry
+  test patching native setup/compression to fail, native experiential memory,
+  persona injection and compaction cannot interfere with Mercury's chat path.
+
+Known limits / next work after Stage B are superseded in part by
+[STAGE-C.md](STAGE-C.md); live Discord cutover and Stage D remain undone.
 
 ## Boundary used
 
@@ -90,26 +130,30 @@ in `/home/aomukai/.local/share/mercury/mercury.sqlite3`.
   reply anchor; second turn over the same fake thread answered from the
   previous turn; memory-unavailable error path sends a truthful failure and
   says nothing was saved.
-- Unit tests: `Ran 7 tests ... OK`.
+- Unit tests: `Ran 8 tests ... OK` (Stage B suite), plus Stage C suite and
+  real DiscordAdapter entry test; see [STAGE-C.md](STAGE-C.md).
 
-## Known limits / next Stage B work
+## Remaining limits after gap closures
 
-- Personal-host memory processing writer is enabled on the Mercury card and
-  approved; a derived note was stored with `derivedMemory` provenance
-  (`writer` core, `reviewed: false`). Reviewer is disabled initially; enabling
-  and verifying review is a later choice. Exchange capture, sealing,
-  retrieval and continuation receipts are working.
+- Personal-host memory writer and reviewer are enabled and approved on the
+  Mercury card; writer and reviewer review was verified with `reviewed: true`
+  provenance. Exchange capture, sealing, retrieval and continuation receipts
+  continue to work.
+- Native Hermes experiential memory, persona injection and compaction are
+  bypassed by the early Mercury inbound route; see the gap-closure section and
+  [STAGE-C.md](STAGE-C.md).
 - Live Discord cutover is not done; the Hermes gateway is untouched and the
-  Mercury hook is off unless the flag is set. Discord attachment parity has
-  not been exercised against a live event.
+  Mercury hook is off unless `MERCURY_CHAT_ENABLED=1`. Discord attachment
+  parity has not been exercised against a live event.
 - Workbench dispatch uses the existing synchronous worker simple-chat route
   in a background thread; there is no worker-side cancel route for it. IDE
   dispatch exposes start/events/cancel.
-- Stage C local agentic mode, `/steer`, `/status`, `/cancel` and queueing are
-  not implemented in this slice.
-- Skills are read from the existing Hermes skills directory for this slice;
-  before cutover Mercury should own a copied/configured skills directory
-  while preserving skill provenance.
+- Stage C local mode, commands, queueing, ripcord and fallback are implemented
+  and recorded in [STAGE-C.md](STAGE-C.md); live cutover and Stage D remain.
+- Skills now live in Mercury's own state directory
+  `/home/aomukai/.local/share/mercury/skills`; a few preserved skill files
+  mention Hermes paths or external Mycelium venv dependencies and were not
+  rewritten.
 - The temporary upstream secret read path is the existing
   `~/.hermes/.env` (`OPENROUTER_API_KEY`), read at runtime by the proxy; no
   credential is committed.

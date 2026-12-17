@@ -85,6 +85,39 @@
   disabled initially. Skills are read-only from the existing skills directory
   for this slice.
 
+## Stage C decisions
+
+- **Local execution boundary:** local tasks use the dedicated personal Control
+  Room host's established native OMP runtime (`omp-model-e394…`) with a
+  disposable granted workspace; Control Room owns the actual working loop,
+  approvals, ripcord/rollover, steering and capture. Mercury owns durable host
+  state, commands, queuing, finalization and return to chat. This avoids a
+  second agent loop and a second capture writer. If "existing Hermes working
+  loop" was intended to mean Hermes's `AIAgent` specifically, confirm before
+  release.
+- **State machine:** durable `local_tasks` in Mercury operational SQLite with
+  `STARTING_LOCAL_TASK -> LOCAL_TASK_ACTIVE -> FINALIZING_LOCAL_TASK -> CHAT`,
+  requests recorded by the proxy and validated by the host after the chat turn;
+  one active task per conversation.
+- **Queued conversation:** ordinary messages while a task is active are
+  queued by default and processed after terminal status; `/steer` is separate
+  and never becomes ordinary chat. OMP lacks mid-turn steering, so `/steer`
+  uses Control Room's documented fallback as the next local-task step.
+- **Ripcord:** native `/ripcord`, verified `/rollover` and `resumeFrom` restart
+  the same task conversation in fresh context; the internal
+  `python3 /runtime/ripcord.py` approval is auto-granted, while other tool
+  approvals require explicit `/approve` or `/deny`.
+- **Failure isolation:** when personal Control Room is down, chat reports
+  recall unavailable truthfully and local tasks use a bounded read-only local
+  fallback with the configured upstream model; no invented memory, no restart
+  side effects, no Mycelium capture while down. A fallback interrupted by a
+  gateway restart is reported as interrupted.
+- **Stage B gaps closed:** real DiscordAdapter entry tested; Control Room
+  Mycelium reviewer enabled/verified; skills copied to Mercury's own state dir
+  (659 files/101 SKILL.md);Mercury inbound routing moved before native
+  pre-turn/session/compression/prompt machinery and an actual simple-chat
+  request captured with no native MEMORY/USER/SOUL blocks.
+
 ## Open decisions to consult on
 
 1. **Boundary confirmation:** approved by Andi: dedicated personal Control Room
@@ -92,11 +125,13 @@
 2. **Personal Control Room host lifecycle:** currently installed as user unit
    `mercury-mycelium.service` with tool proxy `mercury-tool-proxy.service`;
    confirm supervision/upgrade policy at cutover.
-3. **Stage B memory processing:** writer/reviewer cards and consolidation
-   activation still to configure on the personal host.
-4. **Historical review budget/core:** deferred until Stage D; decide model/core
+3. **Stage C local-loop boundary:** confirm using Control Room's native OMP
+   runtime as the local working loop rather than Hermes's in-process `AIAgent`.
+4. **Memory reviewer/cards:** enabled on the Mercury card and approved; review
+   whether a distinct reviewer card is desired later.
+5. **Historical review budget/core:** deferred until Stage D; decide model/core
    and batch limits then, not now.
-5. **Repository visibility:** remain private until Andi chooses public.
+6. **Repository visibility:** remain private until Andi chooses public.
 
 ## Non-goals reaffirmed
 

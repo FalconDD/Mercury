@@ -1,15 +1,20 @@
-# Mercury — Stage A records
+# Mercury — Stage A/B/C engineering records
 
-Status: **Stage A baseline established; Stage B loopback vertical slice
-implemented and verified; Stage C/D and cutover not started. No changes have
-been made to the running Hermes gateway or worker Control Room.**
+Status: **Stage A baseline established; Stage B loopback vertical slice and gap
+closures implemented and verified; Stage C local exception runner implemented
+and exercised in the isolated Mercury environment; live cutover and Stage D not
+started. No changes have been made to the running Hermes gateway or worker
+Control Room.**
 
-Baseline recorded at 2026-12-17 21:23 JST; Stage B slice at 2026-12-17 21:5x
-JST. This directory is the engineering journal required by the Mercury design
+Baseline recorded at 2026-12-17 21:23 JST. Stage B and gap closures recorded
+later on 2026-12-17; Stage C local runner implemented on 2026-12-17. This
+directory is the engineering journal required by the Mercury design
 specification (v0.1), sections 11–13.
 
 See [STAGE-B.md](STAGE-B.md) for the dedicated personal host, Mercury tool
-proxy, Discord chat hook, verification evidence and open Stage B work.
+proxy, Discord chat hook, gap closure evidence and open work. See
+[STAGE-C.md](STAGE-C.md) for the durable local-task state machine, explicit mode
+transitions, queuing, commands, ripcord, recovery and fallback.
 
 ## Stage A exit-gate evidence
 
