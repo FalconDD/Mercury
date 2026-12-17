@@ -1,0 +1,142 @@
+"""Small client for an existing Control Room host (no new server endpoints).
+
+This talks only to the established loopback HTTP routes. Authentication uses the
+existing browser-pairing HMAC contract by reading that host's private pairing
+database read-only; credentials are never stored in this repository.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import sqlite3
+from http.client import HTTPConnection, HTTPException
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+PAIRING_APP_ID = 0x43525031
+
+
+class ControlRoomError(RuntimeError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def _pairing(data_root: Path):
+    path = Path(data_root) / "browser-pairing.sqlite3"
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+    try:
+        if db.execute("PRAGMA application_id").fetchone()[0] != PAIRING_APP_ID:
+            raise ControlRoomError(503, "The Control Room pairing file has an unexpected format.")
+        row = db.execute("SELECT key, port FROM pairing WHERE id=1").fetchone()
+    finally:
+        db.close()
+    if not row or not isinstance(row[0], bytes) or len(row[0]) != 32:
+        raise ControlRoomError(503, "The Control Room pairing state is unavailable.")
+    key, port = row
+    host = "127.0.0.1" if port == 80 else f"127.0.0.1:{port}"
+    session = hmac.digest(key, f"browser-session:{host}:".encode("ascii"), "sha256").hex()
+    return host, port, f"control_room_session_{port}", session
+
+
+class ControlRoomClient:
+    def __init__(self, data_root: str | Path, *, port: int | None = None, timeout: int = 420):
+        self.data_root = Path(data_root).expanduser()
+        self._requested_port = port
+        self.timeout = timeout
+
+    def _connection(self):
+        host, port, cookie_name, session = _pairing(self.data_root)
+        if self._requested_port is not None and self._requested_port != port:
+            raise ControlRoomError(503, "The configured Control Room port does not match its pairing state.")
+        return host, port, cookie_name, session
+
+    def request(self, method: str, path: str, body: dict | None = None, *, timeout: int | None = None):
+        host, port, cookie_name, session = self._connection()
+        conn = HTTPConnection("127.0.0.1", port, timeout=self.timeout if timeout is None else timeout)
+        try:
+            headers = {
+                "Host": host,
+                "Cookie": f"{cookie_name}={session}",
+                "Accept": "application/json",
+            }
+            payload = None
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            conn.request(method, path, payload, headers)
+            response = conn.getresponse()
+            raw = response.read()
+            status = response.status
+            try:
+                result = json.loads(raw.decode("utf-8")) if raw else {}
+            except (ValueError, UnicodeError):
+                result = {"error": "The Control Room returned an unreadable response."}
+            if status not in (200, 201):
+                message = result.get("error") if isinstance(result, dict) else None
+                raise ControlRoomError(status, str(message or f"Control Room HTTP {status}"))
+            return result
+        except (OSError, HTTPException) as error:
+            raise ControlRoomError(503, f"Control Room is unavailable: {error}") from None
+        finally:
+            conn.close()
+
+    # -- Established public routes ------------------------------------------------
+    def personal_ai(self):
+        return self.request("GET", "/api/personal-ai").get("mind")
+
+    def presets(self):
+        return self.request("GET", "/api/core-presets").get("presets", [])
+
+    def preset(self, preset_id: str):
+        return self.request("GET", f"/api/core-presets/{preset_id}")
+
+    def simple_chat(self, mind_id: str, preset_id: str, question: str, *,
+                    conversation_id: str | None = None, files: list | None = None,
+                    remember: bool = True):
+        body = {
+            "presetId": preset_id,
+            "question": question,
+            "remember": bool(remember),
+            "requestId": str(uuid4()),
+        }
+        if conversation_id:
+            body["conversationId"] = conversation_id
+        if files:
+            body["files"] = files
+        return self.request("POST", f"/api/mycelia/{mind_id}/simple-chat", body)
+
+    def simple_chat_thread(self, mind_id: str, preset_id: str, conversation_id: str):
+        path = f"/api/mycelia/{mind_id}/simple-chat/{preset_id}?conversationId={conversation_id}"
+        return self.request("GET", path)
+
+    def memory_access_check(self, preset_id: str):
+        return self.request("POST", "/api/memory-access/check", {"presetId": preset_id})
+
+    def worker_memory(self, mind_id: str, query: str = "", *, limit: int = 6):
+        from urllib.parse import quote
+        return self.request(
+            "GET",
+            f"/api/mycelia/{mind_id}/memories?q={quote(query)}",
+            timeout=60,
+        )
+
+    def worker_memories_route(self, mind_id: str, query: str = ""):
+        return f"/api/mycelia/{mind_id}/memories?q={query}"
+
+
+def resolve_preset(client: ControlRoomClient, name_or_id: str | None = None):
+    """Find a card by id/name; never guess a different card."""
+    presets = client.presets()
+    if name_or_id:
+        key = name_or_id.strip().casefold()
+        exact = [c for c in presets if key in (str(c.get("id", "")).casefold(), str(c.get("name", "")).casefold())]
+        found = exact or [c for c in presets if key in str(c.get("name", "")).casefold()]
+        if len(found) != 1:
+            raise ControlRoomError(400, "Unknown or ambiguous core card.")
+        return found[0]
+    if len(presets) == 1:
+        return presets[0]
+    raise ControlRoomError(400, "Choose a core card for Mercury.")

@@ -1,10 +1,15 @@
 # Mercury — Stage A records
 
-Status: **Stage A baseline established; Stage B not started. No cutover and no
-changes to the running Hermes or Control Room installations.**
+Status: **Stage A baseline established; Stage B loopback vertical slice
+implemented and verified; Stage C/D and cutover not started. No changes have
+been made to the running Hermes gateway or worker Control Room.**
 
-Baseline recorded at 2026-12-17 21:23 JST. This directory is the engineering
-journal required by the Mercury design specification (v0.1), sections 11–13.
+Baseline recorded at 2026-12-17 21:23 JST; Stage B slice at 2026-12-17 21:5x
+JST. This directory is the engineering journal required by the Mercury design
+specification (v0.1), sections 11–13.
+
+See [STAGE-B.md](STAGE-B.md) for the dedicated personal host, Mercury tool
+proxy, Discord chat hook, verification evidence and open Stage B work.
 
 ## Stage A exit-gate evidence
 
@@ -26,8 +31,9 @@ journal required by the Mercury design specification (v0.1), sections 11–13.
 
 ## Repository provenance
 
-- Intended origin: `https://github.com/aomukai/mercury.git` — private, independent repo (not a GitHub fork). Local checkout, branch and Stage A commit are ready; GitHub remote creation was blocked by the current `gh` token lacking `createRepository` permission at the time of this snapshot.
+- Origin: `https://github.com/aomukai/Mercury` — private, independent repo (not a GitHub fork), default branch `main`. Stage A baseline `f146f46c5f9` and all existing tags were pushed; remote `main` verified at `f146f46c5f974f744a0d72db5b53f7a75a72ab07` when the repo was established.
 - Upstream: `https://github.com/NousResearch/hermes-agent.git` (remote `upstream`).
 - Base: Hermes tag `v1.0.6`, commit `bfc3c81caa2837c53baa6930c3c9a458b1c0acc0`.
 - License: Hermes licence retained unchanged (MIT; see `LICENSE`, including its third-party credential notice).
 - Mercury software name: Mercury. Provisional personal name: Hermes.
+- Repository privacy check at handoff: no private archive, credential or runtime state file is tracked; tracked tree is source plus `docs/mercury/` records. Runtime data lives under `/home/aomukai/.local/share/mercury/` and is not in Git.

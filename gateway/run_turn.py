@@ -167,6 +167,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
+        if os.environ.get("MERCURY_CHAT_ENABLED", "").strip() == "1":
+            from mercury.gateway import handle_mercury_event
+            return await handle_mercury_event(self, event, source)
         _msg_start_time = time.time()
         _platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
         logger.info(

@@ -55,18 +55,45 @@
 - **No live changes:** Hermes gateway, Control Room service, current mind and
   worker data root were not modified; no cutover performed.
 
+## Stage B decisions
+
+- **Ownership boundary confirmed in practice:** dedicated personal Control Room
+  host (`127.0.0.1:8877`, stock Control Room code) and separate data root
+  `/home/aomukai/.local/share/mercury/mycelium`; worker host and Ninereeds mind
+  untouched. Control Room retains authoritative chat lifecycle, continuation
+  receipts, recall and capture; Mercury owns Discord mapping, its operational
+  dispatch table and tool execution.
+- **Tool seam:** the personal card's OpenAI-compatible provider points at a
+  loopback Mercury tool proxy (`127.0.0.1:8878`). This preserves Control Room
+  chat semantics without inventing Control Room endpoints. Control Room's
+  recall tool calls are passed back to Control Room; Mercury's own tools run
+  inside the proxy loop. The proxy's real upstream key comes from the existing
+  Hermes runtime environment and is never committed.
+- **Memory access:** because Control Room classifies `openai-compatible` as
+  external, the personal card has an explicit remembered `allow` decision in
+  the personal data root. No implicit local bypass was added.
+- **Gateway hook:** Mercury chat is reachable only with
+  `MERCURY_CHAT_ENABLED=1`; the live Hermes gateway was not restarted or
+  repointed. On the Mercury branch native Hermes agent/memory/soul/compaction
+  are bypassed.
+- **Worker delegation:** ordinary chat tools use existing worker Control Room
+  routes (`native/start|events|cancel` and `simple-chat` in a background
+  thread) with on-demand status; no polling loop and no competing worker
+  capture writer.
+- **Stage B scope note:** raw exchange capture, sealing, recall/continuation,
+  memory writer processing and worker dispatch are verified; reviewer is
+  disabled initially. Skills are read-only from the existing skills directory
+  for this slice.
+
 ## Open decisions to consult on
 
-1. **Boundary confirmation:** approve Option A (dedicated personal Control Room
-   host + Mercury client) and the local authentication approach. If pairing
-   cookie reuse is unsuitable, decide whether a small documented local
-   credential contract in Control Room is acceptable instead.
-2. **Personal Control Room host lifecycle:** how it is installed, started,
-   supervised and upgraded alongside Mercury, and its data-root location
-   (outside the worker data root and repositories).
-3. **Stage B implementation order:** likely fresh-turn chat + Mycelium
-   attachment + Discord mapping first, then delegation/skills/curator split;
-   confirm only if a material dependency emerges.
+1. **Boundary confirmation:** approved by Andi: dedicated personal Control Room
+   host + Mercury client, separate data root.
+2. **Personal Control Room host lifecycle:** currently installed as user unit
+   `mercury-mycelium.service` with tool proxy `mercury-tool-proxy.service`;
+   confirm supervision/upgrade policy at cutover.
+3. **Stage B memory processing:** writer/reviewer cards and consolidation
+   activation still to configure on the personal host.
 4. **Historical review budget/core:** deferred until Stage D; decide model/core
    and batch limits then, not now.
 5. **Repository visibility:** remain private until Andi chooses public.
