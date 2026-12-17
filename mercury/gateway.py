@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, format_cores
+from .history import ArchiveError
 from .proxy import DISPATCHES
 from .skills import SkillError, SkillLibrary
 
@@ -71,6 +72,51 @@ def _task_service(runner):
         service = MercuryTaskService()
         setattr(runner, "_mercury_task_service", service)
     return service
+
+
+def _review_service(runner):
+    service = getattr(runner, "_mercury_review_service", None)
+    if service is None:
+        from .review import ReviewService
+        service = ReviewService()
+        runner._mercury_review_service = service
+    return service
+
+
+def _recover_review_job(runner):
+    """Resume a review job whose worker died with the host (its thread does not survive)."""
+    try:
+        _review_service(runner).recover()
+    except Exception:
+        logger.exception("Mercury historical review recovery failed")
+
+
+def _review_turn_notice(runner, reply, text, thread_key, source):
+    """Claim this turn's review request, start its background job, and append any notice.
+
+    The review itself never runs inside the turn: the request is acknowledged here and the
+    archive is drained off-thread, so the chat turn returns immediately.
+    """
+    try:
+        from .review import FULL_ARCHIVE  # the operator's chat request authorizes the whole archive
+        review = _review_service(runner)
+        pending = review.pending_request(text)
+        if pending is not None:
+            try:
+                job = review.start_requested_job(pending, thread_key=thread_key,
+                                                 origin_chat_id=str(getattr(source, "chat_id", "") or ""),
+                                                 limit=FULL_ARCHIVE)
+            except (ArchiveError, OSError, RuntimeError, ValueError) as error:
+                review.store.consume_request(pending["id"], thread_key)
+                reply += f"\n\n*(I couldn't start the historical review: {error})*"
+            else:
+                reply += "\n\n" + job["ack"]
+        notice = review.pending_notice()
+        if notice:
+            reply += f"\n\n*({notice})*"
+    except Exception:
+        logger.exception("Mercury historical review request handling failed after chat turn")
+    return reply
 
 
 def _attachment_entries(event):
@@ -239,6 +285,8 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
     thread_key = _thread_key(source)
     service = _task_service(runner)
     await service.recover(runner, source, thread_key)
+    # A review runs on its own thread; a restarted host resumes it here.
+    _recover_review_job(runner)
     task = service.store.active_task(thread_key)
     text = str(event.text or "")
     command, args = _parse_command(text)
@@ -286,7 +334,8 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
             invoked.text = prompt
             return await handle_mercury_event(runner, invoked, source)
         if command == "status":
-            return "Chat mode — no active local task."
+            review = _review_service(runner).status_text()
+            return "Chat mode — no active local task." + (("\n" + review) if review else "")
         if command == "steer":
             return "No active local task to steer."
         if command == "cancel":
@@ -321,6 +370,8 @@ async def handle_mercury_event(runner, event, source):
     except (OSError, RuntimeError, ValueError) as error:
         reply = f"Mercury could not complete the chat turn. Nothing was claimed as saved. ({error})"
         return reply
+
+    reply = _review_turn_notice(runner, reply, text, thread_key, source)
 
     try:
         service = _task_service(runner)

@@ -51,7 +51,7 @@ def format_jst(value):
         return datetime.fromtimestamp(float(value), JST).strftime("%Y-%m-%d %H:%M JST")
     except (TypeError, ValueError, OSError):
         try:
-            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(str(value))
             return parsed.astimezone(JST).strftime("%Y-%m-%d %H:%M JST")
         except ValueError:
             return str(value)
@@ -65,7 +65,7 @@ def parse_timestamp(value):
     except (TypeError, ValueError):
         pass
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        return datetime.fromisoformat(str(value)).timestamp()
     except ValueError:
         return None
 
@@ -80,7 +80,7 @@ _SECRET_PATTERNS = [
     re.compile(r"xox[baprs]-[A-Za-z0-9-]{12,}"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}"),
     re.compile(r"(?i)\b(BWS_[A-Za-z0-9_-]{12,})"),
-    re.compile(r"-----BEGIN [A-Z ]+PRIVATE KEY-----.*?-----END [A-Z ]+PRIVATE KEY-----", re.S),
+    re.compile(r"-----BEGIN [A-Z ]+PRIVATE KEY-----.*?-----END [A-Z ]+PRIVATE KEY-----", re.DOTALL),
 ]
 
 
@@ -357,6 +357,23 @@ class ReviewStore:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, unit_key TEXT NOT NULL,
                 capture_conversation_id TEXT, reviewed_at REAL NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS review_units_order ON review_units(status,priority,event_start,unit_key)")
+            # Chat-requested work: the proxy process records the request, the
+            # gateway process claims it after the turn and owns the job.
+            db.execute("""CREATE TABLE IF NOT EXISTS review_requests(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, origin_question TEXT NOT NULL,
+                created_at REAL NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, thread_key TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS review_jobs(
+                job_id TEXT PRIMARY KEY, run_id TEXT, status TEXT NOT NULL,
+                origin_question TEXT, thread_key TEXT, origin_chat_id TEXT,
+                requested_at REAL NOT NULL, started_at REAL, updated_at REAL NOT NULL,
+                finished_at REAL, processed INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+                notified INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_message TEXT,
+                limit_total INTEGER)""")
+            # A job's authorized budget is durable: recovery resumes only what is
+            # left of it, and NULL (a job recorded before this column existed)
+            # means "no authorization recorded", never "no limit".
+            if "limit_total" not in {row["name"] for row in db.execute("PRAGMA table_info(review_jobs)")}:
+                db.execute("ALTER TABLE review_jobs ADD COLUMN limit_total INTEGER")
 
     def _db(self):
         db = sqlite3.connect(self.path, timeout=10)
@@ -489,6 +506,78 @@ class ReviewStore:
             "next": [dict(r) for r in next_units],
             "needs_attention": [dict(r) for r in failed],
         }
+
+
+    # -- chat-requested background jobs -----------------------------------------
+    def record_request(self, origin_question):
+        """Durably record one chat turn's review request (proxy process)."""
+        text = str(origin_question or "").strip()
+        if not text:
+            raise ValueError("A historical review request needs the originating chat text.")
+        with self._db() as db:
+            cur = db.execute("INSERT INTO review_requests(origin_question,created_at) VALUES(?,?)",
+                             (text, time.time()))
+        return cur.lastrowid
+
+    def pending_request(self, question):
+        with self._db() as db:
+            row = db.execute("SELECT * FROM review_requests WHERE origin_question=? AND consumed=0 "
+                             "AND created_at >= ? ORDER BY id DESC LIMIT 1",
+                             (str(question or ""), time.time() - 900)).fetchone()
+        return dict(row) if row else None
+
+    def consume_request(self, request_id, thread_key):
+        with self._db() as db:
+            db.execute("UPDATE review_requests SET consumed=1, thread_key=? WHERE id=?",
+                       (str(thread_key or ""), request_id))
+
+    def open_job(self, *, run_id, origin_question, thread_key="", origin_chat_id="", limit_total=None):
+        """Record a queued job with the budget it was authorized with (NULL = none recorded)."""
+        job_id = uuid4().hex
+        now = time.time()
+        with self._db() as db:
+            db.execute("INSERT INTO review_jobs(job_id,run_id,status,origin_question,thread_key,"
+                       "origin_chat_id,requested_at,updated_at,limit_total) VALUES(?,?,?,?,?,?,?,?,?)",
+                       (job_id, run_id, "queued", str(origin_question or ""), str(thread_key or ""),
+                        str(origin_chat_id or ""), now, now,
+                        None if limit_total is None else int(limit_total)))
+        return job_id
+
+    def job(self, job_id):
+        with self._db() as db:
+            row = db.execute("SELECT * FROM review_jobs WHERE job_id=?", (str(job_id or ""),)).fetchone()
+        return dict(row) if row else None
+
+    def latest_job(self):
+        with self._db() as db:
+            row = db.execute("SELECT * FROM review_jobs ORDER BY requested_at DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    def active_job(self):
+        with self._db() as db:
+            row = db.execute("SELECT * FROM review_jobs WHERE status IN ('queued','running') "
+                             "ORDER BY requested_at LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    def update_job(self, job_id, **fields):
+        fields["updated_at"] = time.time()
+        keys = ", ".join(f"{key}=?" for key in fields)
+        with self._db() as db:
+            db.execute(f"UPDATE review_jobs SET {keys} WHERE job_id=?", (*fields.values(), job_id))
+
+    def finish_job(self, job_id, status, *, last_error=None, last_message=""):
+        self.update_job(job_id, status=status, finished_at=time.time(),
+                        last_error=(None if last_error is None else str(last_error)[:2000]),
+                        last_message=str(last_message or "")[:2000])
+
+    def unnotified_job(self):
+        with self._db() as db:
+            row = db.execute("SELECT * FROM review_jobs WHERE status IN ('completed','failed') "
+                             "AND notified=0 ORDER BY finished_at DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    def mark_job_notified(self, job_id):
+        self.update_job(job_id, notified=1)
 
 
 def _truncate_message(text, limit=3500):
