@@ -1,0 +1,38 @@
+# Feature disposition and dependency map (Stage A)
+
+Dispositions are first-release intentions from the agreed design. Prefer
+gating/disabling before deletion; keep operational necessities even when their
+names look like memory or learning. No disposition has been applied to the
+running Hermes installation yet.
+
+| Feature | Actual Hermes location | First-release disposition | Reason / next work | Verification / rollback |
+|---|---|---|---|---|
+| Discord gateway, delivery, attachments, permissions | `plugins/platforms/discord/adapter.py` (`DiscordAdapter` 689; `_dispatch_discord_message` 1228; `_handle_message` 5427; `send` 2518); `gateway/run*.py`, `gateway/session_*.py` | **Keep** | Preserve authenticated inbound/outbound, thread/message identity, attachment and delivery behaviour. No second Discord consumer before cutover. | Compare Discord-equivalent conversation and attachment tests; rollback by keeping old Hermes gateway/state running until agreed cutover. |
+| Provider configuration and tool runtime | `providers/`, `agent/` tool loop, `tools/terminal_tool.py`, approvals, `gateway/run_turn*.py` | **Keep** | Keep current configured provider/model and reliable tool execution; no router/Fugu in v0.1. | Existing provider/tool tests; disposable Mercury config; rollback to old install. |
+| Skills and skill builder | `tools/skills_tool.py`, `tools/skill_manager_tool.py`, `tools/skill_manager_guard*.py`, `agent/prompt_builder.py::build_skills_system_prompt` (1295) | **Keep; evaluate criteria** | Preserve all existing skills and discovery/execution. Adopt the explicit criterion: edit a skill only for a material procedural reason; routine success is memory, not a file edit. Keep `mind-reading` and `ninereeds-whisper` dependencies intact. | Inventory 101 live `SKILL.md` files; skill tool tests and live skill invocation; keep old skill files in archive and backups. |
+| Existing skill curator / background review | `agent/background_review.py` (spawn 1514; tool whitelist 1223; combined/skill/memory modes); `agent/review_engine.py` | **Keep procedural benefits; disable active experiential writes** | Audit and split procedural skill review from memory/user writes; remove background skill churn. Keep a reversible diff and explicit rationale mechanism. | Verify no memory/USER writes from Mercury background review; compare skill mutations over repeated successful turns; rollback by disabling review hook or restoring archived skills. |
+| Mind-reading and Workbench/IDE bridges | user skills `mind-reading`, `ninereeds-whisper` (`bridge.py`, `chat.sh`, `whisper.sh`); Control Room `NATIVE_ROUTE` / `simple-chat` | **Keep; unify ergonomics where useful** | Preserve existing working capabilities. Worker dispatch remains an ordinary chat capability independent of local agentic mode. | Existing live bridge probes (Workbench + IDE) and worker-memory read; no backend rewrite. Rollback: keep scripts and Control Room unchanged. |
+| Native durable `MEMORY.md` / `USER.md` | `agent/system_prompt.py::_memory_parts` (563); `tools/memory_tool.py`, `tools/memory_tool_store.py`; `~/.hermes/memories/` | **Archive; replace active reads/writes** | Historical records are preserved in the sealed archive; Mercury's active experience belongs to its personal Mycelium. Remove active prompt blocks and native writes after attachment is verified. | P1 prompt inspection must show no active memory/user blocks in Mercury; capture only through Control Room. Rollback: old installation and archive remain available. |
+| Native memory providers and background-review memory proposals | `agent/memory_manager.py` (227), `agent/memory_provider.py` (77), `agent/background_review.py`; `~/.hermes/pending/memory/` (73 proposals archived) | **Archive evidence; disable competing active paths** | No second experiential writer. Pending proposals are evidence, not accepted facts; preserve provenance. | Config audit and prompt/capture tests show no active provider/native review memory writes. Rollback: re-enable in old installation only. |
+| `SOUL.md`, fixed persona and cosmetic chat styles | `agent/system_prompt.py::_identity_parts` (591); `agent/prompt_builder.py::load_soul_md` (1586); `SOUL.md` | **Archive; disable fixed persona injection** | Extract only genuine bootstrap requirements (identity, memory fallibility/continuity, tool/Control Room entry points, mode distinction). Do not manufacture a new persona. | Cold-start prompt review; no active `SOUL.md` block; identity from agreed minimal bootstrap. Rollback: restore archived `SOUL.md` in old install only. |
+| Native session compaction | `agent/context_compressor.py`, `agent/context_compressor_*.py`; `gateway/run_compression_hold.py` | **Bypass in chat; replace with ripcord in local task** | Chat is fresh-turn + established Control Room receipts. Local agentic mode uses the established structured ripcord handoff, not arbitrary prose summaries. | C1/C3/C4 and A2/A5 tests; verify no rolling transcript/compaction summary in Mercury chat requests; verify durable handoff before context release. Rollback: restore old Hermes session/compression path. |
+| Session identity, logs, recovery and task state | `state.db` (`sessions`, `messages`, `system_prompts`, `delivery_obligations`, `resumable_subagents`, `worker_receipts`), `gateway/session_recovery.py`, `gateway/run_resume*.py` | **Keep where operationally required** | Keep durable identity/recovery; never treat stored transcripts as default prompt history. Persist Mercury Discord mapping and local task state separately from experiential memory. | Restart/upgrade and A5 recovery tests; read-only historical queries. Rollback: original Hermes state untouched until cutover. |
+| Prompt caches | prompt/cache logic in `agent/system_prompt.py`, gateway session cache | **Retain compatible stable-prefix benefits only** | Do not reintroduce previous-turn content or alter fresh-turn semantics for cache hits. Measure cache use and cost. | Compare assembled requests token counts and cache reads; inspect request fixtures. Rollback: disable cache optimization without changing semantics. |
+| Desktop, webapp, cloud, unrelated messaging channels, vault features, unused plugins | `apps/`, `web/`, `hermes_cli/web_*`, messaging plugins beyond Discord, `plugins/`, `vault/` | **Not first-release target; gate/disable irrelevant overhead** | Do not physically delete before dependency audit; focus Mercury on Discord + required local tools. | Dependency inventory; startup/tool tests; rollback via git history. |
+| Automatic router, Fugu, learned model selection | current `delegation`/provider routing experiments, external Fugu integration | **Defer** | Explicitly outside v0.1; use current configured core and explicit worker cards. | No router code in Mercury Stage B; acceptance tests use one configured core. |
+
+## Dependency observations
+
+- `agent/system_prompt.py` has the highest prompt-level leverage: it composes
+  memory, identity, guidance, skills and context files. Mercury should replace
+  or gate parts at this seam rather than stack a second prompt wrapper.
+- `agent/background_review.py` combines skill and memory review in one fork;
+  disabling memory writes without silently disabling procedural skill review
+  requires an explicit split/whitelist review.
+- `personal/host.py` is the authoritative Control Room scope gate; any
+  personal-mind attachment must satisfy `Library.require_personal`, which only
+  admits the active singleton mind.
+- `personal/conversations.py::Conversations` has an exclusive data-root lock;
+  two processes cannot own the same Control Room data root.
+- `personal/memory_models.py`'s SSH worker is a memory-processing protocol only,
+  not a conversation/host API.
