@@ -95,14 +95,16 @@ class ControlRoomClient:
 
     def simple_chat(self, mind_id: str, preset_id: str, question: str, *,
                     conversation_id: str | None = None, files: list | None = None,
-                    remember: bool = True):
+                    remember: bool = True, new_conversation: bool = False):
         body = {
             "presetId": preset_id,
             "question": question,
             "remember": bool(remember),
             "requestId": str(uuid4()),
         }
-        if conversation_id:
+        if new_conversation:
+            body["conversationId"] = None
+        elif conversation_id:
             body["conversationId"] = conversation_id
         if files:
             body["files"] = files
@@ -125,18 +127,3 @@ class ControlRoomClient:
 
     def worker_memories_route(self, mind_id: str, query: str = ""):
         return f"/api/mycelia/{mind_id}/memories?q={query}"
-
-
-def resolve_preset(client: ControlRoomClient, name_or_id: str | None = None):
-    """Find a card by id/name; never guess a different card."""
-    presets = client.presets()
-    if name_or_id:
-        key = name_or_id.strip().casefold()
-        exact = [c for c in presets if key in (str(c.get("id", "")).casefold(), str(c.get("name", "")).casefold())]
-        found = exact or [c for c in presets if key in str(c.get("name", "")).casefold()]
-        if len(found) != 1:
-            raise ControlRoomError(400, "Unknown or ambiguous core card.")
-        return found[0]
-    if len(presets) == 1:
-        return presets[0]
-    raise ControlRoomError(400, "Choose a core card for Mercury.")

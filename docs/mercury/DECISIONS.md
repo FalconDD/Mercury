@@ -118,19 +118,53 @@
   pre-turn/session/compression/prompt machinery and an actual simple-chat
   request captured with no native MEMORY/USER/SOUL blocks.
 
+## Stage C / core / Stage D decisions
+
+- **Local execution boundary (approved):** reuse the dedicated personal
+  Control Room host's established native runtime instead of a competing Hermes
+  execution loop. Local task records `core_id`; `native/start` receives
+  `presetId` from the explicit local core selection.
+- **Core source of truth:** Control Room configured core cards are the
+  single source for available models; Mercury keeps only explicit selections in
+  `core_selections` and per-card conversation mappings. No separate model/
+  provider registry, no automatic router. Discord `/cores` / `/core
+  conversation|local|worker <name>` selects explicitly; identity and
+  continuity of the personal mind are unchanged across selections.
+- **Hard dependency:** personal Control Room unavailable may make Mercury
+  temporarily unavailable and requires external recovery; the earlier read-only
+  upstream fallback runner was removed. Worker unavailable keeps chat running
+  and returns a clear worker-tool error; local agentic mode remains available
+  for maintenance once explicitly commissioned.
+- **Stage D reader/review:** historical archive is immutable and opened
+  read-only; deterministic priority units (`note`, `pending`, bounded focused
+  `session` segments) live in Mercury operational state; manual capped review
+  batches feed only a bounded redacted prompt through Control Room simple-chat
+  capture (`new_conversation=True`), with stable review keys, attempt/receipt
+  state, stale-processing interruption, explicit retry and no reprocessing.
+  No archive-wide prompt injection; verified later recall from reviewed notes.
+- **Stage C gaps closed earlier:** real DiscordAdapter entry tested; Control
+  Room Mycelium reviewer enabled/verified; skills copied to Mercury's own state
+  dir (659 files/101 SKILL.md); Mercury inbound routing before native
+  pre-turn/session/compression/prompt machinery and an actual simple-chat
+  request captured with no native MEMORY/USER/SOUL blocks.
+
 ## Open decisions to consult on
 
-1. **Boundary confirmation:** approved by Andi: dedicated personal Control Room
-   host + Mercury client, separate data root.
-2. **Personal Control Room host lifecycle:** currently installed as user unit
-   `mercury-mycelium.service` with tool proxy `mercury-tool-proxy.service`;
-   confirm supervision/upgrade policy at cutover.
-3. **Stage C local-loop boundary:** confirm using Control Room's native OMP
-   runtime as the local working loop rather than Hermes's in-process `AIAgent`.
-4. **Memory reviewer/cards:** enabled on the Mercury card and approved; review
-   whether a distinct reviewer card is desired later.
-5. **Historical review budget/core:** deferred until Stage D; decide model/core
-   and batch limits then, not now.
+1. **Cutover timing:** no production cutover until results are reviewed and a
+   transition agreed; live Hermes gateway and worker Control Room untouched.
+2. **Personal Control Room host lifecycle:** currently user units
+   `mercury-mycelium.service` and `mercury-tool-proxy.service`; confirm
+   supervision/upgrade policy at cutover.
+3. **Review budget/priority policy:** 788 units initialized; 4 reviewed as
+   evidence (3 active notes + 1 staged proposal). Agree review core, batch
+   budget, and whether staged proposals/persona notes should be prioritized
+   differently before continuing.
+4. **Provisioned cards:** personal host has `Mercury · DeepSeek` (conversation)
+   and `Mercury Local · Qwen4` (local agentic); worker selection defaults to
+   `Qwen・Local`. Additional conversation cards are operator-created in Control
+   Room; none were left behind from the temporary Alt test card (archived).
+5. **Provider credentials:** proxy still reads the existing Hermes env
+   upstream key; Mercury should own its provider credential path at cutover.
 6. **Repository visibility:** remain private until Andi chooses public.
 
 ## Non-goals reaffirmed

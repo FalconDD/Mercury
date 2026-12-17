@@ -1,20 +1,24 @@
-# Mercury — Stage A/B/C engineering records
+# Mercury — Stage A/B/C/D engineering records
 
-Status: **Stage A baseline established; Stage B loopback vertical slice and gap
-closures implemented and verified; Stage C local exception runner implemented
-and exercised in the isolated Mercury environment; live cutover and Stage D not
-started. No changes have been made to the running Hermes gateway or worker
+Status: **Stage A baseline established; Stage B loopback slice and gap closures
+verified; Stage C local exception runner with Control Room core-card integration
+implemented and exercised; Stage D read-only archive reader and resumable
+review workflow implemented and exercised on the real archive; live cutover
+not started. No changes have been made to the running Hermes gateway or worker
 Control Room.**
 
-Baseline recorded at 2026-12-17 21:23 JST. Stage B and gap closures recorded
-later on 2026-12-17; Stage C local runner implemented on 2026-12-17. This
-directory is the engineering journal required by the Mercury design
-specification (v0.1), sections 11–13.
+Baseline recorded at 2026-12-17 21:23 JST; Stage B gap closures and Stage C
+implemented on 2026-12-17; core-card integration and Stage D later on
+2026-12-17. This directory is the engineering journal required by the Mercury
+design specification (v0.1), sections 11–13.
 
 See [STAGE-B.md](STAGE-B.md) for the dedicated personal host, Mercury tool
-proxy, Discord chat hook, gap closure evidence and open work. See
-[STAGE-C.md](STAGE-C.md) for the durable local-task state machine, explicit mode
-transitions, queuing, commands, ripcord, recovery and fallback.
+proxy, Discord chat hook and gap closure evidence. See
+[STAGE-C.md](STAGE-C.md) for the durable local-task state machine, explicit
+mode transitions, queuing, commands, ripcord, recovery and hard-dependency
+behaviour. See [CORES.md](CORES.md) for Control Room card discovery and
+explicit selections. See [STAGE-D.md](STAGE-D.md) for the archive reader and
+resumable review workflow.
 
 ## Stage A exit-gate evidence
 

@@ -14,7 +14,8 @@ import logging
 import os
 from pathlib import Path
 
-from .control_room import ControlRoomClient, ControlRoomError, resolve_preset
+from .control_room import ControlRoomClient, ControlRoomError
+from .cores import CoreDirectory, format_cores
 from .proxy import DISPATCHES
 
 logger = logging.getLogger(__name__)
@@ -32,8 +33,16 @@ def _config():
         "personal_root": os.environ.get("MERCURY_PERSONAL_ROOT") or data.get("personal_root")
         or str(HOME / ".local/share/mercury/mycelium"),
         "personal_port": int(os.environ.get("MERCURY_PERSONAL_PORT") or data.get("personal_port") or 8877),
-        "preset_id": os.environ.get("MERCURY_PRESET_ID") or data.get("preset_id"),
-        "preset_name": os.environ.get("MERCURY_PRESET_NAME") or data.get("preset_name") or "Mercury · DeepSeek",
+        "worker_root": os.environ.get("MERCURY_WORKER_ROOT") or data.get("worker_root")
+        or str(HOME / ".local/share/control-room/personal"),
+        "worker_port": int(os.environ.get("MERCURY_WORKER_PORT") or data.get("worker_port") or 8765),
+        "state_db": os.environ.get("MERCURY_STATE_DB") or data.get("state_db")
+        or str(HOME / ".local/share/mercury/mercury.sqlite3"),
+        # Legacy config values are used only to migrate an existing Discord
+        # conversation binding to the new per-card mapping; they are not a
+        # model/provider registry and never choose a core.
+        "legacy_preset_id": os.environ.get("MERCURY_PRESET_ID") or data.get("preset_id"),
+        "legacy_preset_name": data.get("preset_name"),
     }
 
 
@@ -92,29 +101,64 @@ def _attachment_entries(event):
     return entries
 
 
+def _core_command(args):
+    """List/discover cores or make one explicit per-role selection."""
+    directory = CoreDirectory(config=_config())
+    raw = str(args or "").strip()
+    if not raw:
+        return format_cores(directory.summary())
+    if raw.lower().startswith("set "):
+        raw = raw[4:].strip()
+    parts = raw.split(None, 1)
+    aliases = {"chat": "conversation", "conversation": "conversation",
+               "local": "local", "agentic": "local", "worker": "worker"}
+    scope = aliases.get(parts[0].lower())
+    if scope is None:
+        return "Usage: /core conversation|local|worker <name-or-id> (or /cores to list).\n\n" + format_cores(directory.summary())
+    if len(parts) < 2 or not parts[1].strip():
+        return f"Choose a card: /core {scope} <name-or-id>.\n\n" + format_cores(directory.summary())
+    try:
+        card = directory.select(scope, parts[1].strip())
+    except (ControlRoomError, OSError, ValueError) as error:
+        return f"Core selection failed: {error}"
+    if scope == "conversation":
+        return (f"Conversation core set to {card.get('name')} [{str(card.get('id'))[:8]}]. "
+                "The personal mind and personal Mycelium are unchanged; this thread uses this card's "
+                "conversation mapping, while other card conversations remain in the same personal Mycelium.")
+    if scope == "local":
+        return (f"Local agentic core set to {card.get('name')} [{str(card.get('id'))[:8]}], "
+                f"runtime {card.get('runtimeId') or card.get('cli')}. Personal mind and Mycelium are unchanged; "
+                "an active local task keeps its own core, future local tasks use this card.")
+    return (f"Worker core set to {card.get('name')} [{str(card.get('id'))[:8]}]. The worker project "
+            "Mycelium and mind are unchanged; future delegations use this card and existing dispatches keep theirs.")
+
+
 class MercuryChat:
-    def __init__(self, config=None):
+    def __init__(self, config=None, cores=None):
         self.config = config or _config()
         self.client = ControlRoomClient(self.config["personal_root"], port=self.config["personal_port"])
+        self.cores = cores or CoreDirectory(config=self.config, personal=self.client)
 
-    def _preset(self):
-        if self.config.get("preset_id"):
-            return self.config["preset_id"]
-        return resolve_preset(self.client, self.config.get("preset_name"))["id"]
-
-    def send(self, thread_key, question, files=None):
+    def send(self, thread_key, question, files=None, new_conversation=False):
+        core = self.cores.resolve_selected("conversation")
         mind = self.client.personal_ai()
         if not mind:
             raise ControlRoomError(503, "The personal mind has not been created on the dedicated personal host.")
-        preset_id = self._preset()
-        conversation_id = DISPATCHES.conversation(thread_key)
+        preset_id = core["id"]
+        conversation_id = None if new_conversation else DISPATCHES.conversation_for(thread_key, preset_id)
+        if (not new_conversation and not conversation_id
+                and self.config.get("legacy_preset_id") == preset_id):
+            legacy = DISPATCHES.conversation(thread_key)
+            if legacy:
+                conversation_id = legacy
+                DISPATCHES.set_conversation_for(thread_key, preset_id, legacy)
         result = self.client.simple_chat(
             mind["id"], preset_id, question, conversation_id=conversation_id,
-            files=files or None, remember=True,
+            files=files or None, remember=True, new_conversation=new_conversation,
         )
         returned = result.get("conversationId")
-        if returned and returned != conversation_id:
-            DISPATCHES.set_conversation(thread_key, returned)
+        if returned and returned != conversation_id and not new_conversation:
+            DISPATCHES.set_conversation_for(thread_key, preset_id, returned)
         return result
 
 
@@ -130,6 +174,9 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
     command, args = _parse_command(text)
 
     if task is not None:
+        if command in ("core", "cores"):
+            response = await asyncio.to_thread(_core_command, args if command == "core" else "")
+            return response + "\n\nThe active local task keeps the local core it started with."
         if command == "status":
             return await service.status_text(runner, source, thread_key)
         if command == "steer":
@@ -143,7 +190,7 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
         if command in ("approve", "deny"):
             return await service.decide(runner, source, thread_key, command)
         if command:
-            return "That command isn't available in Mercury local-task mode. Use /status, /steer, /ripcord, or /cancel."
+            return "That command isn't available in Mercury local-task mode. Use /status, /steer, /ripcord, /cancel, or /core."
         if task.get("awaiting_user"):
             resumed = await service.resume_after_user(runner, source, thread_key, text)
             if resumed is not None:
@@ -153,6 +200,8 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
         return "Queued for conversation when the local task finishes."
 
     if command:
+        if command in ("core", "cores"):
+            return await asyncio.to_thread(_core_command, args if command == "core" else "")
         if command == "status":
             return "Chat mode — no active local task."
         if command == "steer":
@@ -163,7 +212,7 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
             return "No active local task."
         if command in ("approve", "deny"):
             return "No active local task approval is pending."
-        return "That command isn't available in Mercury chat. Available: /status, /cancel, /steer, /ripcord."
+        return "That command isn't available in Mercury chat. Available: /status, /cancel, /steer, /ripcord, /core, /cores."
     return await handle_mercury_event(runner, event, source)
 
 
@@ -181,7 +230,10 @@ async def handle_mercury_event(runner, event, source):
         if not reply.strip():
             reply = "I couldn't produce a reply this turn. Nothing was claimed as saved."
     except ControlRoomError as error:
-        reply = f"My personal Mycelium is unavailable right now, so I can't answer with memory-backed conversation. Nothing was saved. ({error})"
+        if error.status == 400:
+            reply = f"I can't run this chat turn: {error}"
+        else:
+            reply = f"My personal Mycelium is unavailable right now, so I can't answer with memory-backed conversation. Nothing was saved. ({error})"
         return reply
     except (OSError, RuntimeError, ValueError) as error:
         reply = f"Mercury could not complete the chat turn. Nothing was claimed as saved. ({error})"

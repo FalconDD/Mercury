@@ -17,7 +17,17 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mercury.control_room import ControlRoomClient
+from mercury.control_room import ControlRoomClient, ControlRoomError
+from mercury.cores import CoreDirectory, CoreSelectionStore
+
+
+def _allow_memory(client, preset_id):
+    check = client.memory_access_check(preset_id)
+    if check.get("destination") and check.get("decision") != "allow":
+        client.request("POST", "/api/memory-access/choose", {
+            "presetId": preset_id, "destination": check["destination"],
+            "decision": "allow", "remember": True,
+        })
 
 
 def main():
@@ -27,6 +37,10 @@ def main():
     parser.add_argument("--proxy-url", default="http://127.0.0.1:8878/v1")
     parser.add_argument("--model", default="deepseek/deepseek-v4.1-flash-1214")
     parser.add_argument("--preset-name", default="Mercury · DeepSeek")
+    parser.add_argument("--local-card-name", default="Mercury Local · Qwen4")
+    parser.add_argument("--worker-root", default=str(Path.home() / ".local/share/control-room/personal"))
+    parser.add_argument("--worker-port", type=int, default=8765)
+    parser.add_argument("--worker-card", default="Qwen・Local")
     parser.add_argument("--config", default=str(Path.home() / ".local/share/mercury/config.json"))
     args = parser.parse_args()
 
@@ -49,12 +63,7 @@ def main():
             "name": args.preset_name, "endpoint": provider["id"],
             "model": args.model, "internet": True,
         })
-    check = client.memory_access_check(preset["id"])
-    if check.get("destination") and check.get("decision") != "allow":
-        client.request("POST", "/api/memory-access/choose", {
-            "presetId": preset["id"], "destination": check["destination"],
-            "decision": "allow", "remember": True,
-        })
+    _allow_memory(client, preset["id"])
     settings = client.request("GET", f"/api/mycelia/{mind['id']}/memory-settings")
     if (not settings.get("enabled") or settings.get("writerPresetId") != preset["id"]
             or not settings.get("reviewEnabled") or settings.get("reviewerPresetId") != preset["id"]):
@@ -81,24 +90,62 @@ def main():
     runtimes = client.request("GET", "/api/ide-runtimes").get("runtimes", [])
     local_runtime = next((r["id"] for r in runtimes if r.get("family") == "oh-my-pi"
                           and r.get("id", "").startswith("omp-model-") and r.get("available")), "")
+    local_cards = [c for c in client.presets() if c.get("cli") and c.get("provider") == "configured"]
+    local_card = next((c for c in local_cards if c.get("name") == args.local_card_name), None)
+    if local_card is None:
+        if not local_runtime:
+            raise SystemExit("No configured Oh My Pi model runtime is available on the personal host.")
+        local_card = client.request("POST", "/api/core-presets", {
+            "name": args.local_card_name, "cli": local_runtime, "internet": True,
+        })
+        _allow_memory(client, local_card["id"])
+    state_db = Path.home() / ".local/share/mercury/mercury.sqlite3"
+    worker_client = ControlRoomClient(args.worker_root, port=args.worker_port, timeout=15)
+    directory = CoreDirectory(personal=client, worker=worker_client,
+                              store=CoreSelectionStore(state_db))
+    directory.select("conversation", preset["id"])
+    directory.select("local", local_card["id"])
+    worker_selection = None
+    try:
+        worker_card = directory.select("worker", args.worker_card)
+        worker_selection = {"id": worker_card["id"], "name": worker_card["name"]}
+    except (ControlRoomError, OSError, ValueError) as error:
+        print(f"Worker core not selected ({error}); Mercury can still discover/select it when the worker is up.", file=sys.stderr)
+    # One-time migration of pre-core Discord conversation bindings to the
+    # per-card mapping so existing conversations keep their threads.
+    import sqlite3
+    db = sqlite3.connect(state_db)
+    try:
+        db.execute("""CREATE TABLE IF NOT EXISTS core_conversations(
+            thread_key TEXT NOT NULL, core_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+            updated REAL NOT NULL, PRIMARY KEY(thread_key, core_id))""")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='discord_conversations'").fetchone():
+            for thread_key, conversation_id, updated in db.execute(
+                    "SELECT thread_key,conversation_id,updated FROM discord_conversations"):
+                db.execute("INSERT OR IGNORE INTO core_conversations(thread_key,core_id,conversation_id,updated) "
+                           "VALUES(?,?,?,?)", (thread_key, preset["id"], conversation_id, updated))
+        db.commit()
+    finally:
+        db.close()
     config = {
         "personal_root": args.root, "personal_port": args.port,
-        "preset_id": preset["id"], "preset_name": preset["name"],
         "skills_dir": str(Path.home() / ".local/share/mercury/skills"),
-        "worker_root": str(Path.home() / ".local/share/control-room/personal"),
-        "worker_port": 8765,
+        "worker_root": args.worker_root,
+        "worker_port": args.worker_port,
         "worker_mind": "2369150e28ed41c6b5573cfcf77e6896",
         "local_workspace_path": str(local_workspace),
         "local_workspace_id": workspace.get("id", ""),
-        "local_runtime_id": local_runtime,
+        "state_db": str(state_db),
     }
     path = Path(args.config)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     path.chmod(0o600)
     print(json.dumps({"mind": mind.get("id"), "name": mind.get("name"),
-                      "preset": preset["id"], "provider": provider["id"],
-                      "config": str(path)}, ensure_ascii=False))
+                      "conversation_core": {"id": preset["id"], "name": preset["name"]},
+                      "local_core": {"id": local_card["id"], "name": local_card["name"]},
+                      "worker_core": worker_selection,
+                      "provider": provider["id"], "config": str(path)}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

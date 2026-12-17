@@ -1,18 +1,29 @@
 # Mercury — Stage C local exception runner
 
-Status at 2026-12-17: **Stage C implemented and exercised in the isolated
-Mercury environment. No cutover. The live Hermes gateway and worker Control
-Room were not modified or restarted.**
+Status at 2026-12-17 (updated after core-card integration): **Stage C implemented
+and exercised in the isolated Mercury environment. No cutover. The live Hermes
+gateway and worker Control Room were not modified or restarted.**
+
+Core selection is delegated to Control Room's configured core cards; see
+[CORES.md](CORES.md). Control Room is a hard dependency for the personal
+instance: the earlier read-only Control Room-down fallback runner was removed
+after Andi approved that dependency. If the personal instance is unavailable,
+Mercury may be temporarily unavailable and is recovered externally; if only
+the worker instance is unavailable, Mercury remains conversational and worker
+tools return a clear error.
 
 ## Implementation boundary
 
 The local exception runner uses the dedicated personal Control Room host's
-established native runtime (`omp-model-e394…`, Oh My Pi on the trainbox Qwen
-tunnel) as its working loop, with a disposable workspace at
+established native runtime as its working loop, with a disposable workspace at
 `/home/aomukai/.local/share/mercury-local-workspace` (granted as
-`e78bac64536bcaa128650d28`). This reuses Control Room's existing
-OMP steering, approvals, ripcord/rollover, Mycelium capture and provenance,
-rather than duplicating a second agent loop in Mercury.
+`e78bac64536bcaa128650d28`). The selected local core is an explicit Control
+Room card (currently the provisioned `Mercury Local · Qwen4` card pointing at
+the discovered `omp-model-e394…` runtime), passed to `native/start` as
+`presetId`; a task records its `core_id` so changing the selection never
+changes an active task's core. This reuses Control Room's existing OMP
+steering, approvals, ripcord/rollover, Mycelium capture and provenance rather
+than duplicating a second agent loop in Mercury.
 
 Mercury owns the durable host state machine, explicit mode transitions,
 commands, queued conversation, finalization and return to chat. Control Room
@@ -103,20 +114,22 @@ compaction cannot touch Mercury chat or local tasks.
   with a terminal status rather than silently replayed. Finalized tasks with
   `completion_sent=1` never emit a second completion.
 
-## Control Room / Mycelium unavailable fallback
+## Hard dependency and worker isolation (updated)
 
-When the dedicated personal Control Room host is unreachable at task start,
-Mercury records the same task and runs a bounded **local fallback** instead of
-falsely claiming a Control Room task: a small read-only diagnostic loop using
-the existing configured upstream model key, with `read_file`/`list_dir` limited
-to the workspace, Mercury state, Control Room source/log locations, user
-systemd units and Hermes logs, plus read-only `systemctl --user status`,
-`journalctl`, `ps`, `ss`, `df`, `free`. It cannot restart services or write
-files. It returns a labelled outcome and returns to chat. While Control Room is
-down there is no Mycelium capture, no ripcord and no fabricated memory; chat
-turns truthfully report recall unavailable. `/ripcord` reports that it is
-unavailable during fallback. A gateway restart during a fallback task reports
-it interrupted rather than replaying side effects.
+Control Room is now a hard dependency for the personal instance. The earlier
+read-only fallback runner that called an upstream model directly was removed;
+Mercury has no parallel inference or memory architecture for personal-down
+operation. If the personal instance is unavailable, chat reports truthfully
+that personal Mycelium is unavailable and saves nothing; local agentic mode
+does not start and is not claimed. Personal recovery is external (systemd
+unit/operator). Stage C unit tests cover the error surface and missing-core
+selection path.
+
+If only the worker Control Room is unavailable, Mercury remains conversational
+on the personal instance. The core directory lists personal cards normally and
+marks worker cards unavailable; worker delegation tools return a clear error
+("Worker Control Room is unavailable; chat continues, and no worker task was
+started") instead of starting a fake task or crashing the turn.
 
 ## Verification evidence (actual runs, isolated Mercury environment)
 
@@ -145,12 +158,12 @@ it interrupted rather than replaying side effects.
   service); a new service handled `/status`, recovered the active task,
   watched it to completion and sent exactly one completion with
   `completion_sent=1`.
-- **Control Room down**: stopped `mercury-mycelium.service`; chat reply was
-  truthful (`My personal Mycelium is unavailable… Nothing was saved`); local
-  task entered `local-fallback`, read the workspace probe via the read-only
-  fallback and completed with outcome/verified fields; personal host restarted
-  and returned active. No service was restarted or memory invented during the
-  fallback.
+- **Control Room failure isolation:** the read-only fallback runner was removed
+  after the hard-dependency decision. Personal-host unavailable surfaces as a
+  truthful "unavailable; nothing was saved" chat reply (the same route exercised
+  live during Stage B and in unit tests); worker-host unavailable keeps chat
+  working and makes worker tools return a clear error (new unit test). No
+  silent fake task or parallel inference path remains.
 - **Capture**: personal chat DB shows all native turns `state=complete` with
   `capture=1`; outbox rows are `sealed` for user/assistant/activity roles;
   Control Room owns this capture once per turn (no Mercury second writer).
@@ -163,10 +176,9 @@ it interrupted rather than replaying side effects.
 
 - No live Discord cutover or live service change; the live gateway is untouched
   and `MERCURY_CHAT_ENABLED` is off there.
-- The local runner currently depends on the personal Control Room host being
-  up for full native execution; the fallback is deliberately minimal
-  read-only diagnostics and does not provide full agentic write tools,
-  ripcord or Mycelium capture while Control Room is down.
+- The local runner requires the personal Control Room host; there is no
+  fallback execution or capture path if it is unavailable (see the hard
+  dependency section).
 - Mid-turn steering from the OMP runtime is unavailable; fallback applies the
   instruction as the next local-task step. If immediate mid-turn steering is
   required, change the local runtime or its steering capability rather than
@@ -177,6 +189,7 @@ it interrupted rather than replaying side effects.
   host validates fields/state, not intent semantics; the model prompt and
   conversation policy enforce "conversation is not a commission". Review if a
   stronger host-side authorization reference is desired.
-- The dedicated personal host uses the existing upstream key via Hermes'
-  runtime environment/proxy; credentials are not committed. At cutover,
-  Mercury should own its provider credential path.
+- Core discovery and explicit selection are recorded in [CORES.md](CORES.md).
+  Mercury has no separate provider/model registry; the proxy still uses the
+  existing upstream key path from Hermes' environment, which Mercury should
+  own explicitly at cutover.

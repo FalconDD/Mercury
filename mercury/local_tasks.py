@@ -14,17 +14,14 @@ import json
 import logging
 import os
 import re
-import shlex
 import sqlite3
-import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from uuid import uuid4
 
 from .control_room import ControlRoomClient, ControlRoomError
+from .cores import CoreDirectory
 
 logger = logging.getLogger(__name__)
 HOME = Path.home()
@@ -49,13 +46,13 @@ def load_config():
         "personal_root": os.environ.get("MERCURY_PERSONAL_ROOT") or data.get("personal_root")
         or str(HOME / ".local/share/mercury/mycelium"),
         "personal_port": int(os.environ.get("MERCURY_PERSONAL_PORT") or data.get("personal_port") or 8877),
-        "preset_id": os.environ.get("MERCURY_PRESET_ID") or data.get("preset_id"),
-        "preset_name": os.environ.get("MERCURY_PRESET_NAME") or data.get("preset_name") or "Mercury · DeepSeek",
+        "worker_root": os.environ.get("MERCURY_WORKER_ROOT") or data.get("worker_root")
+        or str(HOME / ".local/share/control-room/personal"),
+        "worker_port": int(os.environ.get("MERCURY_WORKER_PORT") or data.get("worker_port") or 8765),
         "local_workspace_path": os.environ.get("MERCURY_LOCAL_WORKSPACE_PATH") or data.get("local_workspace_path")
         or str(HOME / ".local/share/mercury-local-workspace"),
         "local_workspace_id": os.environ.get("MERCURY_LOCAL_WORKSPACE_ID") or data.get("local_workspace_id") or "",
-        "local_runtime_id": os.environ.get("MERCURY_LOCAL_RUNTIME_ID") or data.get("local_runtime_id") or "",
-        "state_db": os.environ.get("MERCURY_STATE_DB") or str(DEFAULT_STATE_DB),
+        "state_db": os.environ.get("MERCURY_STATE_DB") or data.get("state_db") or str(DEFAULT_STATE_DB),
     }
 
 
@@ -88,6 +85,7 @@ class LocalStore:
                 authorization_reference TEXT,
                 workspace_id TEXT,
                 runtime_id TEXT,
+                core_id TEXT,
                 task_conversation_id TEXT,
                 session_id TEXT,
                 turn_id TEXT,
@@ -118,6 +116,7 @@ class LocalStore:
             for name, definition in (
                 ("approval_request_id", "TEXT"), ("approval_detail", "TEXT"),
                 ("approval_kind", "TEXT"), ("approval_notified", "INTEGER NOT NULL DEFAULT 0"),
+                ("core_id", "TEXT"),
             ):
                 if name not in columns:
                     db.execute(f"ALTER TABLE local_tasks ADD COLUMN {name} {definition}")
@@ -173,7 +172,8 @@ class LocalStore:
                        (thread_key, request_id))
 
     def create_task(self, *, thread_key, objective, agreed_scope, completion_criteria,
-                    originating_conversation_id, authorization_reference, workspace_id, runtime_id):
+                    originating_conversation_id, authorization_reference, workspace_id, runtime_id,
+                    core_id=None):
         task_id = uuid4().hex
         now = _now()
         with self.lock, self._db() as db:
@@ -187,10 +187,10 @@ class LocalStore:
                 raise RuntimeError("An active local task already owns this conversation.")
             db.execute(
                 "INSERT INTO local_tasks(task_id,thread_key,state,objective,agreed_scope,completion_criteria,"
-                "originating_conversation_id,authorization_reference,workspace_id,runtime_id,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "originating_conversation_id,authorization_reference,workspace_id,runtime_id,core_id,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task_id, thread_key, "STARTING_LOCAL_TASK", objective, agreed_scope, completion_criteria,
-                 originating_conversation_id, authorization_reference, workspace_id, runtime_id, now, now),
+                 originating_conversation_id, authorization_reference, workspace_id, runtime_id, core_id, now, now),
             )
         return self.get_task(task_id)
 
@@ -218,7 +218,7 @@ class LocalStore:
             "error", "checkpoint_turn_id", "checkpoint_state", "approval_request_id", "approval_detail",
             "approval_kind", "approval_notified", "awaiting_user", "cancel_requested",
             "completion_sent", "task_conversation_id", "session_id", "turn_id", "cursor", "finished_at",
-            "runtime_id",
+            "runtime_id", "core_id",
         }
         values = {key: value for key, value in fields.items() if key in allowed}
         if not values:
@@ -295,115 +295,6 @@ def _checkpoint_question(answer):
     return match.group(1).strip() if match else ""
 
 
-def _upstream_key():
-    value = os.environ.get("MERCURY_UPSTREAM_API_KEY", "")
-    if value:
-        return value
-    try:
-        for line in (HOME / ".hermes/.env").read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.strip().startswith("OPENROUTER_API_KEY="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
-    except OSError:
-        pass
-    return ""
-
-
-def _fallback_upstream(messages, tools):
-    key = _upstream_key()
-    if not key:
-        raise RuntimeError("No upstream API key is available for the local fallback runner.")
-    base = os.environ.get("MERCURY_UPSTREAM_BASE", "https://openrouter.ai/api/v1").rstrip("/")
-    model = (os.environ.get("MERCURY_FALLBACK_MODEL")
-             or os.environ.get("MERCURY_UPSTREAM_MODEL")
-             or "deepseek/deepseek-v4.1-flash-1214")
-    payload = {"model": model, "messages": messages, "tools": tools, "tool_choice": "auto", "stream": False}
-    request = urllib.request.Request(
-        base + "/chat/completions",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/json",
-                 "User-Agent": "Mercury/0.1 local-fallback", "Authorization": f"Bearer {key}"},
-        method="POST",
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=90) as response:
-        raw = response.read(8_000_001)
-    if len(raw) > 8_000_000:
-        raise RuntimeError("Fallback upstream response exceeded the limit.")
-    return json.loads(raw.decode("utf-8"))
-
-
-def _fallback_allowed_read(path, workspace):
-    try:
-        resolved = Path(path).expanduser().resolve(strict=True)
-    except OSError:
-        raise ValueError("That path is unavailable.")
-    roots = [
-        Path(workspace).resolve(),
-        (HOME / ".local/share/mercury").resolve(),
-        (HOME / ".local/share/control-room").resolve(),
-        (HOME / "Control-Room").resolve(),
-        (HOME / ".config/systemd/user").resolve(),
-        (HOME / ".hermes/logs").resolve(),
-    ]
-    if not any(resolved == root or resolved.is_relative_to(root) for root in roots):
-        raise ValueError("That path is outside the local maintenance read scope.")
-    if not resolved.is_file() or resolved.is_symlink():
-        raise ValueError("Choose a regular file in the maintenance scope.")
-    return resolved
-
-
-def _fallback_tool(name, arguments, workspace):
-    try:
-        if name == "read_file":
-            path = _fallback_allowed_read(arguments.get("path", ""), workspace)
-            text = path.read_text(encoding="utf-8", errors="replace")
-            return text[:80_000] + ("\n[truncated]" if len(text) > 80_000 else "")
-        if name == "list_dir":
-            directory = Path(arguments.get("path", "")).expanduser().resolve(strict=True)
-            if not any(directory == root or directory.is_relative_to(root) for root in [
-                Path(workspace).resolve(), (HOME / ".local/share/mercury").resolve(),
-                (HOME / "Control-Room").resolve(), (HOME / ".config/systemd/user").resolve(),
-                (HOME / ".hermes/logs").resolve(),
-            ]):
-                raise ValueError("That directory is outside the local maintenance read scope.")
-            entries = sorted(entry.name + ("/" if entry.is_dir() else "")
-                             for entry in directory.iterdir())[:200]
-            return "\n".join(entries)
-        if name == "run_command":
-            command = str(arguments.get("command", "")).strip()
-            if any(token in command for token in (";", "|", "&", ">", "<", "`", "$(", "\n", "\\")):
-                raise ValueError("Shell composition is not allowed in the fallback runner.")
-            argv = shlex.split(command)
-            if not argv:
-                raise ValueError("Enter a command.")
-            allowed_programs = {"systemctl", "journalctl", "ps", "ss", "df", "free"}
-            if argv[0] not in allowed_programs:
-                raise ValueError("Only read-only status/diagnostic commands are allowed in the fallback runner.")
-            if argv[0] == "systemctl" and not (len(argv) >= 4 and argv[1] == "--user"
-                                              and argv[2] in {"status", "is-active", "is-enabled", "list-units"}):
-                raise ValueError("Only systemctl --user status/is-active/is-enabled is allowed.")
-            result = subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=15,
-                                    cwd=workspace, stdin=subprocess.DEVNULL)
-            output = (result.stdout + result.stderr)[:12_000]
-            return f"exit={result.returncode}\n{output}"
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return f"error: {error}"
-    return "error: unknown fallback tool"
-
-
-FALLBACK_TOOLS = [
-    {"type": "function", "function": {
-        "name": "read_file", "description": "Read a local maintenance file inside the allowed read scope.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
-    {"type": "function", "function": {
-        "name": "list_dir", "description": "List a directory inside the local maintenance read scope.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
-    {"type": "function", "function": {
-        "name": "run_command", "description": "Run a read-only diagnostic command (systemctl --user status, journalctl, ps, ss, df, free).",
-        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
-]
-
-
 def _structured_report(answer):
     text = str(answer or "").strip()
     fields = {}
@@ -420,10 +311,11 @@ def _structured_report(answer):
 
 
 class MercuryTaskService:
-    def __init__(self, config=None, client=None):
+    def __init__(self, config=None, client=None, cores=None):
         self.config = config or load_config()
         self.store = LocalStore(self.config["state_db"])
         self.client = client or ControlRoomClient(self.config["personal_root"], port=self.config["personal_port"])
+        self.cores = cores or CoreDirectory(config=self.config, personal=self.client)
         self.watchers = {}
         self._mind_cache = {}
 
@@ -435,6 +327,30 @@ class MercuryTaskService:
 
     def _mind_id(self):
         return self._mind()["id"]
+
+    def _local_core(self):
+        """Resolve the explicitly selected local core card; no automatic fallback."""
+        try:
+            return self.cores.resolve_selected("local")
+        except ControlRoomError as error:
+            if error.status == 503:
+                raise ControlRoomError(503, "Personal Control Room is unavailable; local agentic mode cannot start. Mercury chat is temporarily unavailable until the personal instance is restored. (" + str(error) + ")") from None
+            raise ValueError(f"Local agentic mode needs an explicit local core selection: {error}")
+
+    def _native_start_body(self, task, question, *, conversation_id=None, rollover=True, resume_from=None):
+        route = {"workspaceId": self.config["local_workspace_id"]}
+        if task.get("core_id"):
+            route["presetId"] = task["core_id"]
+        elif task.get("runtime_id") and task.get("runtime_id") != "local-fallback":
+            route.update({"runtimeId": task["runtime_id"], "provider": "configured"})
+        else:
+            raise ValueError("The local task has no recorded core.")
+        body = {**route, "question": question, "rollover": bool(rollover)}
+        if conversation_id:
+            body["conversationId"] = conversation_id
+        if resume_from:
+            body["resumeFrom"] = resume_from
+        return body
 
     def _native_path(self, scope, suffix=""):
         return f"/api/mycelia/{scope}/native/{suffix}"
@@ -451,65 +367,44 @@ class MercuryTaskService:
         criteria = request["completion_criteria"].strip()
         if not objective or not scope or not criteria:
             raise ValueError("Local task request is incomplete.")
-        if not self.config["local_workspace_id"] or not self.config["local_runtime_id"]:
-            raise ValueError("The Mercury local workspace or local runtime is not configured.")
+        if not self.config["local_workspace_id"]:
+            raise ValueError("The Mercury local workspace is not configured.")
         workspace = Path(self.config["local_workspace_path"])
         if not workspace.is_dir() or workspace.is_symlink():
             raise ValueError("The Mercury local workspace is unavailable.")
+        card = self._local_core()
+        scope_id = self._mind_id()
         auth = request.get("authorization_reference") or (
             f"discord message {getattr(source, 'message_id', '') or ''} by {source.user_id} in {source.chat_id}")
         task = self.store.create_task(
             thread_key=thread_key, objective=objective, agreed_scope=scope,
             completion_criteria=criteria, originating_conversation_id=originating_conversation_id,
             authorization_reference=auth, workspace_id=self.config["local_workspace_id"],
-            runtime_id=self.config["local_runtime_id"],
+            runtime_id=card.get("runtimeId") or card.get("cli") or "", core_id=card["id"],
         )
+        question = (
+            "[Mercury local maintenance task]\n"
+            f"Objective: {objective}\n"
+            f"Agreed scope: {scope}\n"
+            f"Completion criteria: {criteria}\n"
+            f"Authorization reference: {auth}\n\n"
+            "This is a deliberate local agentic task in Mercury's disposable local workspace. "
+            "The granted workspace is mounted at /workspace and is your working directory. "
+            "Work only within the agreed scope and do not expand permissions or objective. "
+            "Use the ripcord tool if you need a verified handoff to fresh context. "
+            "End your final reply with labelled lines exactly: "
+            "Outcome: ... / Verified: ... / Outstanding: ... (write none if nothing remains)."
+        )
+        body = self._native_start_body(task, question)
         try:
-            scope_id = self._mind_id()
+            response = self.client.request("POST", self._native_path(scope_id, "start"), body, timeout=60)
         except ControlRoomError as error:
-            scope_id = None
-            if error.status not in (503, 404):
-                raise
-        if scope_id is not None:
-            question = (
-                "[Mercury local maintenance task]\n"
-                f"Objective: {objective}\n"
-                f"Agreed scope: {scope}\n"
-                f"Completion criteria: {criteria}\n"
-                f"Authorization reference: {auth}\n\n"
-                "This is a deliberate local agentic task in Mercury's disposable local workspace. "
-                "The granted workspace is mounted at /workspace and is your working directory. "
-                "Work only within the agreed scope and do not expand permissions or objective. "
-                "Use the ripcord tool if you need a verified handoff to fresh context. "
-                "End your final reply with labelled lines exactly: "
-                "Outcome: ... / Verified: ... / Outstanding: ... (write none if nothing remains)."
-            )
-            body = {
-                "workspaceId": self.config["local_workspace_id"],
-                "runtimeId": self.config["local_runtime_id"],
-                "provider": "configured",
-                "question": question,
-                "rollover": True,
-            }
-            try:
-                response = self.client.request("POST", self._native_path(scope_id, "start"), body, timeout=60)
-            except ControlRoomError as error:
-                if error.status not in (503, 404):
-                    self.store.update(task["task_id"], state="CHAT", final_status="failed",
-                                      error=str(error), outcome=f"Local task could not start: {error}",
-                                      finished_at=_now(), completion_sent=1)
-                    self.store.consume_request(request["id"], thread_key)
-                    raise
-                response = None
-        else:
-            response = None
+            self.store.update(task["task_id"], state="CHAT", final_status="failed",
+                              error=str(error), outcome=f"Local task could not start: {error}",
+                              finished_at=_now(), completion_sent=1)
+            self.store.consume_request(request["id"], thread_key)
+            raise
         self.store.consume_request(request["id"], thread_key)
-        if response is None:
-            self.store.update(task["task_id"], state="LOCAL_TASK_ACTIVE",
-                              runtime_id="local-fallback", session_id="local-fallback-" + task["task_id"])
-            task = self.store.get_task(task["task_id"])
-            self.ensure_watcher(runner, source, task["task_id"])
-            return task
         self.store.update(
             task["task_id"], state="LOCAL_TASK_ACTIVE",
             task_conversation_id=response.get("conversationId"),
@@ -524,71 +419,11 @@ class MercuryTaskService:
         current = self.watchers.get(task_id)
         if current is not None and not current.done():
             return current
-        task_record = self.store.get_task(task_id)
-        coro = (self._watch_fallback(runner, source, task_id)
-                if task_record and task_record.get("runtime_id") == "local-fallback"
-                else self._watch(runner, source, task_id))
-        task = asyncio.create_task(coro, name=f"mercury-local-task-{task_id[:8]}")
+        task = asyncio.create_task(self._watch(runner, source, task_id),
+                                   name=f"mercury-local-task-{task_id[:8]}")
         self.watchers[task_id] = task
         task.add_done_callback(lambda _task: self.watchers.pop(task_id, None))
         return task
-
-    def _run_fallback(self, task):
-        workspace = self.config["local_workspace_path"]
-        system = (
-            "You are Hermes in Mercury's local maintenance fallback. The personal Control Room/"
-            "Mycelium host is unavailable, so you cannot use Mycelium or Control Room workers. "
-            "Work only within the agreed objective and scope in this message. You have read_file, "
-            "list_dir and a read-only run_command diagnostic tool. Do not claim to restart services "
-            "or change files. If you cannot complete safely, report a blocker. End with labelled "
-            "lines: Outcome: ... / Verified: ... / Outstanding: ..."
-        )
-        user = (
-            f"Objective: {task['objective']}\nAgreed scope: {task['agreed_scope']}\n"
-            f"Completion criteria: {task['completion_criteria']}\n"
-            f"Local workspace: {workspace}\n"
-        )
-        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-        answer = ""
-        for _ in range(8):
-            current = self.store.get_task(task["task_id"])
-            if current is None or current.get("cancel_requested"):
-                return "cancelled", "Local task cancelled by the user."
-            response = _fallback_upstream(messages, FALLBACK_TOOLS)
-            message = (response.get("choices") or [{}])[0].get("message") or {}
-            calls = message.get("tool_calls") or []
-            if not calls:
-                answer = str(message.get("content") or "").strip()
-                return "completed", answer or "The fallback runner returned no result."
-            messages.append(message)
-            for call in calls:
-                function = call.get("function") or {}
-                try:
-                    arguments = json.loads(function.get("arguments") or "{}")
-                except (ValueError, TypeError):
-                    arguments = {}
-                result = _fallback_tool(function.get("name"), arguments, workspace)
-                messages.append({"role": "tool", "tool_call_id": call.get("id"),
-                                 "content": result[:12_000]})
-        return "failed", answer or "The fallback runner exceeded its tool-step limit."
-
-    async def _watch_fallback(self, runner, source, task_id):
-        task = self.store.get_task(task_id)
-        if task is None or task["state"] != "LOCAL_TASK_ACTIVE":
-            return
-        try:
-            status, answer = await asyncio.to_thread(self._run_fallback, task)
-        except Exception as error:
-            status, answer = "failed", f"Fallback runner failed: {error}"
-        current = self.store.get_task(task_id)
-        if current and current.get("cancel_requested"):
-            status = "cancelled"
-        report = _structured_report(answer)
-        self.store.update(task_id, state="FINALIZING_LOCAL_TASK", final_status=status,
-                          outcome=report.get("outcome") or answer,
-                          verified_results=report.get("verified") or "",
-                          outstanding_items=report.get("outstanding") or "")
-        await self._finalize(runner, source, task_id)
 
     async def _send(self, runner, source, text):
         if not text:
@@ -658,15 +493,15 @@ class MercuryTaskService:
                 self.store.update(task["task_id"], error=f"Ripcord verification failed: {error}")
                 return False
             if result.get("ready") is True:
-                resume = {
-                    "workspaceId": workspace,
-                    "runtimeId": self.config["local_runtime_id"],
-                    "provider": "configured",
-                    "conversationId": current.get("task_conversation_id"),
-                    "question": RESUME_QUESTION,
-                    "rollover": True,
-                    "resumeFrom": turn_id,
-                }
+                try:
+                    resume = self._native_start_body(
+                        current, RESUME_QUESTION,
+                        conversation_id=current.get("task_conversation_id"),
+                        rollover=True, resume_from=turn_id,
+                    )
+                except ValueError as error:
+                    self.store.update(task["task_id"], error=f"Ripcord resume failed: {error}")
+                    return False
                 try:
                     started = await asyncio.to_thread(
                         self.client.request, "POST", self._native_path(scope, "start"), resume, timeout=60
@@ -773,14 +608,17 @@ class MercuryTaskService:
                     final_status = "cancelled"
                 pending_steer = self.store.next_steer(task_id)
                 if pending_steer is not None and final_status == "completed":
-                    body = {
-                        "workspaceId": self.config["local_workspace_id"],
-                        "runtimeId": self.config["local_runtime_id"],
-                        "provider": "configured",
-                        "conversationId": task.get("task_conversation_id"),
-                        "question": "User steering for the active local task:\n\n" + pending_steer["text"],
-                        "rollover": True,
-                    }
+                    try:
+                        body = self._native_start_body(
+                            task, "User steering for the active local task:\n\n" + pending_steer["text"],
+                            conversation_id=task.get("task_conversation_id"), rollover=True,
+                        )
+                    except ValueError as error:
+                        self.store.update(task_id, state="FINALIZING_LOCAL_TASK", final_status="blocked",
+                                          error=f"Could not deliver queued steering: {error}",
+                                          outcome=task.get("answer") or "")
+                        await self._finalize(runner, source, task_id)
+                        return
                     try:
                         started = await asyncio.to_thread(
                             self.client.request, "POST", self._native_path(scope, "start"), body, timeout=60
@@ -810,8 +648,6 @@ class MercuryTaskService:
     # -- on-demand commands ------------------------------------------------------
     async def refresh(self, runner, source, task):
         if task["state"] != "LOCAL_TASK_ACTIVE" or task.get("awaiting_user") or not task.get("session_id"):
-            return task
-        if task.get("runtime_id") == "local-fallback":
             return task
         scope = self._mind_id()
         try:
@@ -921,8 +757,6 @@ class MercuryTaskService:
         task = self.store.active_task(thread_key)
         if task is None:
             return "No active local task."
-        if task.get("runtime_id") == "local-fallback":
-            return "Ripcord is unavailable while the personal Control Room host is down."
         if task.get("awaiting_user"):
             return "The local task is already waiting at a checkpoint."
         if task["state"] != "LOCAL_TASK_ACTIVE" or not task.get("session_id"):
@@ -971,14 +805,12 @@ class MercuryTaskService:
         if task is None or not task.get("awaiting_user"):
             return None
         scope = self._mind_id()
-        body = {
-            "workspaceId": self.config["local_workspace_id"],
-            "runtimeId": self.config["local_runtime_id"],
-            "provider": "configured",
-            "conversationId": task.get("task_conversation_id"),
-            "question": text,
-            "rollover": True,
-        }
+        try:
+            body = self._native_start_body(task, text,
+                                           conversation_id=task.get("task_conversation_id"),
+                                           rollover=True)
+        except ValueError as error:
+            return f"Could not resume the local task: {error}"
         try:
             started = await asyncio.to_thread(
                 self.client.request, "POST", self._native_path(scope, "start"), body, timeout=60
@@ -1065,8 +897,8 @@ class MercuryTaskService:
             if watcher is not None and not watcher.done():
                 return
             self.store.update(task["task_id"], state="FINALIZING_LOCAL_TASK", final_status="failed",
-                              outcome="The local fallback task was interrupted when the gateway restarted.",
-                              error="Gateway restarted during a Control Room-down fallback task.")
+                              outcome="The obsolete Control Room-down fallback task was interrupted.",
+                              error="Personal Control Room is a hard dependency; fallback mode is not run.")
             await self._finalize(runner, source, task["task_id"])
             return
         watcher = self.watchers.get(task["task_id"])

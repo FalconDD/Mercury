@@ -10,6 +10,21 @@ from mercury.local_tasks import LocalStore, MercuryTaskService, _structured_repo
 from mercury.gateway import handle_mercury_inbound, _thread_key
 
 
+class FakeCores:
+    def resolve_selected(self, scope, *, key=None):
+        if scope == "local":
+            if key and key != "local-card":
+                raise ControlRoomError(400, "Unknown local core card")
+            return {"id": "local-card-1", "name": "Local Core", "runtimeId": "r1",
+                    "cli": "r1", "provider": "configured"}
+        if scope == "worker":
+            if key and key != "worker-card":
+                raise ControlRoomError(400, "Unknown worker core card")
+            return {"id": "worker-card-1", "name": "Worker Core", "model": "m",
+                    "provider": "openai-compatible", "cli": "oh-my-pi"}
+        raise AssertionError(scope)
+
+
 class FakeClient:
     def __init__(self):
         self.calls = []
@@ -103,10 +118,9 @@ class ServiceUnitTests(unittest.IsolatedAsyncioTestCase):
             "personal_port": 8877,
             "local_workspace_path": str(workspace),
             "local_workspace_id": "w1",
-            "local_runtime_id": "r1",
         }
         client = FakeClient()
-        service = MercuryTaskService(config, client=client)
+        service = MercuryTaskService(config, client=client, cores=FakeCores())
         service.ensure_watcher = lambda *args, **kwargs: None
         return service, client, root
 
@@ -121,6 +135,10 @@ class ServiceUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task["session_id"], "session-1")
         self.assertEqual(task["task_conversation_id"], "conv-native-1")
         self.assertEqual(task["originating_conversation_id"], "conv-chat")
+        self.assertEqual(task["core_id"], "local-card-1")
+        start_call = next(call for call in client.calls if call[1].endswith("/native/start"))
+        self.assertEqual(start_call[2].get("presetId"), "local-card-1")
+        self.assertNotIn("runtimeId", start_call[2])
         client.steer_error = ControlRoomError(400, "This runtime does not support mid-turn steering.")
         result = await service.steer(None, source, "discord|c||u", "be brief")
         self.assertIn("queued that instruction", result)
@@ -154,10 +172,9 @@ class GatewayCommandUnitTests(unittest.IsolatedAsyncioTestCase):
             "personal_port": 8877,
             "local_workspace_path": str(workspace),
             "local_workspace_id": "w1",
-            "local_runtime_id": "r1",
         }
         client = FakeClient()
-        service = MercuryTaskService(config, client=client)
+        service = MercuryTaskService(config, client=client, cores=FakeCores())
         service.ensure_watcher = lambda *args, **kwargs: None
 
         class Adapter:

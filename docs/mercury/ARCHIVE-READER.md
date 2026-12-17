@@ -25,7 +25,15 @@ A small Mercury-owned, **read-only** reader (Stage D implementation) will:
 
 - No writable historical DB, no loading the archive as a live prompt block,
   no independent transcript summarizer or second consolidation pipeline.
-- No rollout of all history during Stage A; review budgets, batching and core
-  selection are deferred decisions.
+- No rollout of all history during Stage D design; review budgets, batching
+  and core selection are explicit operator choices.
 - No direct `Store` import/write path from the archive; reviewed experience
   must go through the established Control Room capture/learning path.
+
+## Stage D implementation note
+
+Implemented in `mercury/history.py` (`python -m mercury.history`), with review
+state in Mercury's operational SQLite DB and capture through personal Control
+Room simple-chat (`new_conversation=True`, `remember=True`). See
+[STAGE-D.md](STAGE-D.md) for commands, verified runs and current coverage
+(4 of 788 initialized units reviewed: 3 active notes and 1 staged proposal).
