@@ -15,7 +15,7 @@ ExecStart=/home/aomukai/.hermes/hermes-agent/venv/bin/python -B /home/aomukai/me
 Restart=always
 RestartSec=5
 KillSignal=SIGTERM
-TimeoutStopSec=120
+TimeoutStopSec=210
 StandardOutput=journal
 StandardError=journal
 

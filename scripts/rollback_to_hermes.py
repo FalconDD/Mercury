@@ -26,10 +26,13 @@ import sys
 import time
 from pathlib import Path
 
+REPO = "/home/aomukai/mercury"
+import sys
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+from mercury.consumers import scan_gateway_processes, verify_no_consumer, verify_sole_consumer
 MERCURY_UNITS = ["mercury-gateway.service", "mercury-mycelium.service", "mercury-tool-proxy.service"]
 HERMES_UNIT = "hermes-gateway.service"
-MERCURY_GATEWAY_PATTERN = "/home/aomukai/mercury/hermes gateway run"
-HERMES_GATEWAY_PATTERN = "/home/aomukai/.hermes/hermes-agent"
 
 
 def systemctl(*args, check=False):
@@ -52,10 +55,13 @@ def main_pid(unit):
         return 0
 
 
-def pgrep(pattern):
-    result = subprocess.run(["pgrep", "-af", pattern], capture_output=True, text=True)
-    lines = [line for line in result.stdout.splitlines() if line.strip()]
-    return lines
+def gateway_processes():
+    return scan_gateway_processes("/proc")
+
+
+def active_gateway_units():
+    return {"hermes-gateway.service": active(HERMES_UNIT),
+            "mercury-gateway.service": active("mercury-gateway.service")}
 
 
 def archive_manifest():
@@ -73,13 +79,29 @@ def archive_manifest():
 
 
 def consumer_report():
+    processes = gateway_processes()
+    active_units = active_gateway_units()
+    hermes_check = verify_sole_consumer("hermes", processes, active_units)
+    mercury_check = verify_sole_consumer("mercury", processes, active_units)
     return {
         "hermes_active": active(HERMES_UNIT),
         "hermes_main_pid": main_pid(HERMES_UNIT),
         "mercury_gateway_active": active("mercury-gateway.service"),
-        "mercury_gateway_processes": pgrep(MERCURY_GATEWAY_PATTERN),
-        "hermes_gateway_processes": pgrep(HERMES_GATEWAY_PATTERN + ".*gateway run"),
+        "active_units": active_units,
+        "processes": [p.to_dict() for p in processes],
+        "sole_consumer_hermes_ok": hermes_check["ok"],
+        "sole_consumer_hermes_errors": hermes_check["errors"],
+        "sole_consumer_mercury_ok": mercury_check["ok"],
     }
+
+
+def wait_for(predicate, timeout, interval=0.5):
+    end = time.time() + timeout
+    while time.time() < end:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
 
 
 def plan():
@@ -117,9 +139,10 @@ def rehearse():
             systemctl("stop", unit, check=True)
     time.sleep(1.5)
     mid = consumer_report()
+    mid_check = verify_sole_consumer("hermes", gateway_processes(), active_gateway_units())
     archive_mid = archive_manifest()
     ok = (mid["hermes_active"] and mid["hermes_main_pid"] == before_hermes_pid
-          and not mid["mercury_gateway_active"] and not mid["mercury_gateway_processes"]
+          and mid_check["ok"]
           and archive_mid.get("manifest_ok") is True
           and archive_mid.get("manifest_sha256") == archive_before.get("manifest_sha256"))
     for unit in ("mercury-mycelium.service", "mercury-tool-proxy.service"):
@@ -142,15 +165,25 @@ def rehearse():
 
 def apply_rollback():
     archive_before = archive_manifest()
-    if active("mercury-gateway.service"):
-        systemctl("stop", "mercury-gateway.service", check=True)
+    # Stop Mercury units even if one is already failed, then clear the failed
+    # state so the restored rollback state is cleanly disabled/inactive.
+    systemctl("stop", "mercury-gateway.service")
     systemctl("disable", "mercury-gateway.service")
     for unit in MERCURY_UNITS[1:]:
         if active(unit):
             systemctl("stop", unit, check=True)
         systemctl("disable", unit)
-    if pgrep(MERCURY_GATEWAY_PATTERN):
+    for unit in MERCURY_UNITS:
+        systemctl("reset-failed", unit)
+    if not wait_for(lambda: not any(p.kind == "mercury" for p in gateway_processes()), 30):
         raise SystemExit("A Mercury gateway process is still running; refusing to start a second consumer.")
+    residual = [p.to_dict() for p in gateway_processes() if p.kind != "mercury"]
+    # Any residual non-Mercury gateway process can only be the old Hermes one
+    # (for example an already-running gateway); do not start a duplicate.
+    if any(p.kind == "hermes" and active(HERMES_UNIT) for p in gateway_processes()):
+        pass  # already the expected single hermes consumer; verify below
+    elif residual:
+        raise SystemExit(f"Unexpected gateway process present before Hermes start: {residual}")
     systemctl("enable", HERMES_UNIT, check=True)
     if not active(HERMES_UNIT):
         systemctl("start", HERMES_UNIT, check=True)
@@ -158,15 +191,18 @@ def apply_rollback():
         if active(HERMES_UNIT) and main_pid(HERMES_UNIT) > 0:
             break
         time.sleep(0.5)
+    wait_for(lambda: any(p.kind == "hermes" for p in gateway_processes()), 20)
     report = consumer_report()
+    consumer_check = verify_sole_consumer("hermes", gateway_processes(), active_gateway_units())
     archive_after = archive_manifest()
     ok = (report["hermes_active"] and report["hermes_main_pid"] > 0
-          and not report["mercury_gateway_active"] and not report["mercury_gateway_processes"]
+          and consumer_check["ok"]
           and archive_after.get("manifest_ok") is True
           and archive_after.get("manifest_sha256") == archive_before.get("manifest_sha256"))
     return {
         "rollback_ok": ok,
         "consumer": report,
+        "sole_consumer_errors": consumer_check["errors"],
         "archive_manifest_sha": archive_after.get("manifest_sha256"),
         "archive_manifest_ok": archive_after.get("manifest_ok"),
         "mercury_data_preserved": True,

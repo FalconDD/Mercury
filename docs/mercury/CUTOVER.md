@@ -172,7 +172,47 @@ first. Proposals remain marked as staged, never-applied historical
 interpretations; review stays manual, resumable and optional (completing it
 is not a deployment prerequisite). 788 units: 784 pending, 4 reviewed.
 
-## 10. Proposed deployment sequence (not executed)
+## 10. Production cutover attempt (2026-12-17 23:01 JST) — false positive and correction
+
+- **Actual sequence:** controller `mercury-cutover-production` armed at 23:01:22;
+  old Hermes stopped/disabled 23:01:42; final delta captured/verified at
+  23:01:56 (2021 entries, 697,216,446 bytes); gateway home prepared 23:01:56;
+  `mercury-gateway.service` started 23:01:56 with MainPID **869278**; at
+  23:02:04 the verifier raised "old Hermes gateway process still present" for
+  PID 869278 and invoked rollback; rollback stopped Mercury at 23:02:07
+  (SIGTERM, process exited status 1 due to short stop timeout) and restored
+  old Hermes (PID 869536) at ~23:02:12.
+- **Root cause:** the verifier matched `pgrep "/home/aomukai/.hermes/hermes-agent.*gateway run"`.
+  Mercury intentionally uses the preserved Hermes venv interpreter, so
+  Mercury's command line
+  `/home/aomukai/.hermes/hermes-agent/venv/bin/python -B /home/aomukai/mercury/hermes gateway run`
+  matched the pattern. The Hermes interpreter path is not an ownership signal.
+  PID 869278 was the newly started Mercury gateway, owned by
+  `mercury-gateway.service` (journal/MainPID; cgroup unit); no old Hermes
+  process remained.
+- **Correction:** shared `mercury/consumers.py` now classifies gateway
+  processes by systemd cgroup/unit (innermost `.service` segment),
+  checkout/script argv tokens (ignoring interpreter paths), and runtime env
+  (`HERMES_HOME`, `MERCURY_CHAT_ENABLED`). Conflicting or unattributable
+  gateway processes are `unknown` and fail strict verification. Both cutover
+  and rollback scripts use `verify_sole_consumer`/`verify_no_consumer`; strict
+  sole-consumer checks were retained (one process total, expected unit active,
+  other unit inactive, expected checkout, no duplicate/unknown).
+- **Regression tests:** `tests/test_mercury_consumers.py` covers Mercury
+  through the preserved Hermes venv (classified Mercury, not old Hermes), old
+  Hermes actual main-process argv, genuine duplicate Hermes+Mercury processes,
+  two Mercury processes, service-state mismatch, unattributable/conflicting
+  signals and innermost unit parsing. 47 Mercury tests pass.
+- **Unit correction:** `deploy/mercury-gateway.service` and the installed unit
+  now set `TimeoutStopSec=210` (was 120s vs drain_timeout 180 + cron 30).
+- **Rollback state verified after cleanup:** old Hermes active (PID 869536,
+  sole consumer, enabled), worker Control Room active (PID 782777, untouched),
+  Mercury gateway/mycelium/proxy inactive+disabled (failed state cleared),
+  baseline manifest SHA `c54ad810…` intact, final delta
+  `hermes-delta-20261217T230142+0900` still 2021/2021 entries verified.
+  Production cutover was **not retried**.
+
+## 11. Proposed deployment sequence (not executed)
 
 1. **Freeze old Hermes:** confirm with Andi, then
    `systemctl --user disable --now hermes-gateway.service` and verify no

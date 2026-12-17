@@ -31,15 +31,16 @@ from pathlib import Path
 
 HOME = Path.home()
 REPO = Path("/home/aomukai/mercury")
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+from mercury.consumers import scan_gateway_processes, verify_no_consumer, verify_sole_consumer
 PYTHON = "/home/aomukai/.hermes/hermes-agent/venv/bin/python"
 ARCHIVE_PARENT = HOME / ".local/share/mercury/archive"
 BASELINE = ARCHIVE_PARENT / "hermes-pre-cutover-20261217T212347+0900"
 MERCURY_HOME = HOME / ".local/share/mercury/hermes-home"
 CUTOVER_DIR = HOME / ".local/share/mercury/cutover"
 REPORT_CHANNEL = "1467485080782897328"
-OLD_PATTERN = "/home/aomukai/.hermes/hermes-agent"
-NEW_PATTERN = "/home/aomukai/mercury/hermes gateway run"
-SERVICES = ["mercury-mycelium.service", "mercury-tool-proxy.service", "mercury-gateway.service",
+REQUIRED_SERVICES = ["mercury-mycelium.service", "mercury-tool-proxy.service", "mercury-gateway.service",
             "control-room.service", "hermes-gateway.service"]
 
 
@@ -83,17 +84,21 @@ def enabled(unit):
     return result.stdout.strip()
 
 
+def gateway_processes():
+    return scan_gateway_processes("/proc")
+
+
+def active_gateway_units():
+    return {"hermes-gateway.service": active("hermes-gateway.service"),
+            "mercury-gateway.service": active("mercury-gateway.service")}
+
+
 def main_pid(unit):
     result = systemctl("show", unit, "-p", "MainPID", "--value")
     try:
         return int(result.stdout.strip())
     except ValueError:
         return 0
-
-
-def pgrep(pattern):
-    result = run(["/usr/bin/pgrep", "-af", pattern])
-    return [line for line in result.stdout.splitlines() if line.strip()]
 
 
 def wait_for(predicate, timeout, interval=1.0):
@@ -194,8 +199,9 @@ def stop_old_hermes():
     # The graceful drain may still be finishing; wait for inactive and no process.
     if not wait_for(lambda: not active("hermes-gateway.service"), 240, 1.0):
         raise CutoverFailure("old Hermes gateway did not stop within timeout")
-    if not wait_for(lambda: not pgrep(OLD_PATTERN + ".*gateway run"), 60, 1.0):
-        raise CutoverFailure("old Hermes gateway process still present after service stop")
+    if not wait_for(lambda: not any(p.kind == "hermes" for p in gateway_processes()), 60, 1.0):
+        hermes_left = [p.to_dict() for p in gateway_processes() if p.kind == "hermes"]
+        raise CutoverFailure(f"old Hermes gateway process still present: {hermes_left}")
     time.sleep(1.0)
     if active("hermes-gateway.service"):
         raise CutoverFailure("old Hermes gateway restarted unexpectedly")
@@ -257,10 +263,9 @@ def prepare_gateway_home():
 
 def start_mercury_and_verify(worker_pid_before):
     log("starting Mercury gateway")
-    if active("hermes-gateway.service") or pgrep(OLD_PATTERN + ".*gateway run"):
-        raise CutoverFailure("old Hermes consumer is active; refusing to start Mercury")
-    if pgrep(NEW_PATTERN):
-        raise CutoverFailure("a Mercury gateway process is already running")
+    if not verify_no_consumer(gateway_processes(), active_gateway_units())["ok"]:
+        raise CutoverFailure("existing gateway consumer before Mercury start: "
+                             + "; ".join(verify_no_consumer(gateway_processes(), active_gateway_units())["errors"]))
     result = systemctl("enable", "mercury-gateway.service")
     if result.returncode != 0:
         raise CutoverFailure(f"enable mercury-gateway failed: {result.stderr[:300]}")
@@ -272,7 +277,7 @@ def start_mercury_and_verify(worker_pid_before):
     time.sleep(3.0)
     if not active("mercury-gateway.service"):
         raise CutoverFailure("mercury-gateway exited shortly after start")
-    if not wait_for(lambda: len(pgrep(NEW_PATTERN)) >= 1, 30, 1.0):
+    if not wait_for(lambda: any(p.kind == "mercury" for p in gateway_processes()), 30, 1.0):
         raise CutoverFailure("Mercury gateway process not found after service start")
     pid_at_start = main_pid("mercury-gateway.service")
     time.sleep(5.0)
@@ -283,15 +288,13 @@ def start_mercury_and_verify(worker_pid_before):
     restarts = systemctl("show", "mercury-gateway.service", "-p", "NRestarts", "--value").stdout.strip()
     if restarts not in ("0", ""):
         raise CutoverFailure(f"mercury-gateway has restarted {restarts} time(s) during startup")
-    # Sole Discord consumer checks.
-    if active("hermes-gateway.service"):
-        raise CutoverFailure("old Hermes gateway is active alongside Mercury")
-    old_procs = pgrep(OLD_PATTERN + ".*gateway run")
-    new_procs = pgrep(NEW_PATTERN)
-    if old_procs:
-        raise CutoverFailure(f"old Hermes gateway process still present: {old_procs[:1]}")
-    if not new_procs:
-        raise CutoverFailure("no Mercury gateway process found")
+    # Strict sole Discord consumer verification by service/cgroup, checkout
+    # script token and runtime env (never the shared Python interpreter path).
+    processes = gateway_processes()
+    active_units = active_gateway_units()
+    consumer = verify_sole_consumer("mercury", processes, active_units)
+    if not consumer["ok"]:
+        raise CutoverFailure("sole-consumer verification failed: " + "; ".join(consumer["errors"]))
     # Required services and worker preservation.
     for unit in ("mercury-mycelium.service", "mercury-tool-proxy.service", "mercury-gateway.service",
                  "control-room.service"):
@@ -307,11 +310,10 @@ def start_mercury_and_verify(worker_pid_before):
     manifest = mercury_manifest()
     pid = main_pid("mercury-gateway.service")
     log(f"Mercury gateway active PID {pid}; sole gateway consumer verified; support services healthy")
-    return {"mercury_gateway_pid": pid, "mercury_processes": len(new_procs),
-            "hermes_gateway_active": active("hermes-gateway.service"),
-            "hermes_gateway_processes": len(old_procs),
+    return {"mercury_gateway_pid": pid,
+            "consumer_verification": consumer,
             "worker_control_room_pid": worker_pid_after,
-            "services": {unit: active(unit) for unit in SERVICES},
+            "services": {unit: active(unit) for unit in REQUIRED_SERVICES},
             "proxy_health": True, "baseline_manifest": manifest}
 
 
