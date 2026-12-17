@@ -72,7 +72,11 @@ class MercuryDiscordEntryTest(unittest.IsolatedAsyncioTestCase):
                             await asyncio.sleep(0.05)
 
                 self.assertTrue(sent, "Discord adapter did not deliver the Mercury reply")
-                self.assertEqual(sent[0][1], "mercury-entry-ok")
+                # The reply is the Mercury answer plus the host-recorded provenance
+                # footer appended by the gateway (see mercury/provenance.py).
+                self.assertTrue(sent[0][1].startswith("mercury-entry-ok"),
+                                f"Unexpected Mercury reply: {sent[0][1]!r}")
+                self.assertIn("Mercury provenance", sent[0][1])
                 self.assertEqual(sent[0][2], "mercury-entry-message")
                 self.assertTrue(any(isinstance(call, tuple) and call[0] == "mercury_chat" for call in calls))
                 self.assertFalse(any(call in {"preagent_setup", "compression_hold"} for call in calls))

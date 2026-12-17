@@ -58,6 +58,7 @@ UPSTREAM_ENV = Path(os.environ.get("MERCURY_UPSTREAM_ENV", HOME / ".local/share/
 STATE_DB = Path(os.environ.get("MERCURY_STATE_DB", HOME / ".local/share/mercury/mercury.sqlite3"))
 UPSTREAM_BASE = os.environ.get("MERCURY_UPSTREAM_BASE", "https://openrouter.ai/api/v1").rstrip("/")
 MAX_BODY = 8 * 1024 * 1024
+MAX_CATALOG = 4 * 1024 * 1024
 MAX_TOOL_RESULT = 24_000
 MAX_LOOP = 8
 
@@ -560,6 +561,23 @@ def _upstream(payload):
     return json.loads(raw.decode("utf-8"))
 
 
+def _upstream_models():
+    """The upstream model catalogue, forwarded verbatim so Control Room can read each
+    model's declared input modalities. The key is optional: OpenRouter's catalogue is
+    public, and a local endpoint may need none."""
+    headers = {"Accept": "application/json", "User-Agent": "Mercury/0.1"}
+    key = upstream_key()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    request = urllib.request.Request(UPSTREAM_BASE + "/models", headers=headers, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=30) as response:
+        raw = response.read(MAX_CATALOG + 1)
+    if len(raw) > MAX_CATALOG:
+        raise RuntimeError("The upstream model catalogue exceeded the limit.")
+    return json.loads(raw.decode("utf-8"))
+
+
 def _fingerprint(messages):
     import hashlib
     parts = [(m.get("role"), m.get("content")) for m in messages if m.get("role") in ("system", "user")]
@@ -668,7 +686,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.rstrip("/") in ("/v1/models", "/models"):
-            self._json(200, {"object": "list", "data": [{"id": "mercury", "object": "model"}]})
+            try:
+                self._json(200, _upstream_models())
+            except (OSError, ValueError) as error:
+                self._json(502, {"error": {"message": f"Mercury proxy: {error}",
+                                           "type": "mercury_proxy_error"}})
         elif self.path.rstrip("/") in ("", "/health"):
             self._json(200, {"status": "ok"})
         else:

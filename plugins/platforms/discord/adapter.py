@@ -202,6 +202,23 @@ def _native_slash_commands() -> tuple:
     return tuple(out)
 
 
+def _mercury_command_specs() -> Optional[tuple]:
+    """Mercury's own command surface when the Mercury chat gate is on, else ``None``.
+
+    ``None`` means "not a Mercury deployment", so ``_register_slash_commands`` registers
+    Hermes' commands as usual; when set, Mercury's specs are the ONLY commands registered so
+    the picker matches what ``mercury/gateway.py`` actually handles.
+    """
+    if os.environ.get("MERCURY_CHAT_ENABLED", "").strip() != "1":
+        return None
+    try:
+        from mercury.commands import mercury_command_specs
+    except ImportError as error:
+        logger.warning("Mercury commands unavailable despite MERCURY_CHAT_ENABLED=1: %s", error)
+        return None
+    return mercury_command_specs(_REQUIRED)
+
+
 _DISCORD_SELECT_FIELD_LIMIT = 100
 # Select placeholders cap at 150 chars.
 _DISCORD_SELECT_PLACEHOLDER_LIMIT = 150
@@ -3889,6 +3906,16 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if not self._client:
             return
         tree = self._client.tree
+        mercury_specs = _mercury_command_specs()
+        if mercury_specs is not None:
+            # Mercury deployment: register only Mercury's own commands (see mercury/commands.py).
+            for name, description, args, template, followup in mercury_specs:
+                tree.command(name=name, description=description)(
+                    self._slash_proxy(name, args, template, followup)
+                )
+            logger.info("[%s] Registered %d Mercury slash command(s)", self.name, len(mercury_specs))
+            self._maybe_owner_only_visibility(tree)
+            return
         for name, description, args, template, followup in _native_slash_commands():
             if template is None:
                 self._register_thread_slash(tree, name, description)
@@ -3960,7 +3987,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 _DISCORD_MAX_APP_COMMANDS,
                 dropped_over_cap,
             )
-        # Opt-in UX only: hide slash commands from non-admins; real gate is _check_slash_authorization.
+        self._maybe_owner_only_visibility(tree)
+
+    def _maybe_owner_only_visibility(self, tree) -> None:
+        """Opt-in UX only: hide slash commands from non-admins; real gate is _check_slash_authorization."""
         if _scoped_gate_env("DISCORD_HIDE_SLASH_COMMANDS", "false").lower() in {
             "true", "1", "yes", "on",
         }:

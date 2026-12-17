@@ -666,3 +666,42 @@ def test_build_slash_event_routes_guild_profile_like_messages(adapter, monkeypat
     assert thread_event.source.guild_id == "1"
     assert thread_event.source.parent_chat_id == "100"
     assert thread_event.source.profile == "work"
+
+
+# ------------------------------------------------------------------
+# Mercury command surface (MERCURY_CHAT_ENABLED=1)
+# ------------------------------------------------------------------
+
+
+def test_mercury_command_specs_absent_without_the_gate(monkeypatch):
+    from plugins.platforms.discord.adapter import _mercury_command_specs
+
+    monkeypatch.delenv("MERCURY_CHAT_ENABLED", raising=False)
+    assert _mercury_command_specs() is None
+
+
+@pytest.mark.asyncio
+async def test_mercury_deployment_registers_only_mercury_commands(adapter, monkeypatch):
+    monkeypatch.setenv("MERCURY_CHAT_ENABLED", "1")
+    adapter._register_slash_commands()
+
+    tree_names = set(adapter._client.tree.commands.keys())
+    assert tree_names == {"core", "cores", "skills", "skill", "status",
+                          "steer", "cancel", "ripcord", "approve", "deny"}
+    # Hermes-only native commands must not leak into the Mercury picker.
+    assert "model" not in tree_names
+    assert "help" not in tree_names
+
+
+@pytest.mark.asyncio
+async def test_mercury_command_dispatches_through_the_slash_proxy(adapter, monkeypatch):
+    monkeypatch.setenv("MERCURY_CHAT_ENABLED", "1")
+    adapter._run_simple_slash = AsyncMock()
+    adapter._register_slash_commands()
+
+    core_cmd = adapter._client.tree.commands["core"]
+    interaction = SimpleNamespace()
+    await core_cmd(interaction, args="conversation DeepSeek")
+    adapter._run_simple_slash.assert_awaited_once_with(
+        interaction, "/core conversation DeepSeek"
+    )

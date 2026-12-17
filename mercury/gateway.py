@@ -70,7 +70,7 @@ def _task_service(runner):
     if service is None:
         from .local_tasks import MercuryTaskService
         service = MercuryTaskService()
-        setattr(runner, "_mercury_task_service", service)
+        runner._mercury_task_service = service
     return service
 
 
@@ -219,6 +219,9 @@ class MercuryChat:
         self.config = config or _config()
         self.client = ControlRoomClient(self.config["personal_root"], port=self.config["personal_port"])
         self.cores = cores or CoreDirectory(config=self.config, personal=self.client)
+        # Recorded on the last send() so the footer can attribute THIS turn's reply.
+        self.last_core = None
+        self.last_mind_id = None
 
     def _thread_uid(self, thread_key):
         """Return the thread's stable conversation UID (independent of core).
@@ -245,6 +248,7 @@ class MercuryChat:
     def send(self, thread_key, question, files=None, new_conversation=False):
         core = self.cores.resolve_selected("conversation")
         mind = self.client.personal_ai()
+        self.last_core, self.last_mind_id = core, (mind or {}).get("id")
         if not mind:
             raise ControlRoomError(503, "The personal mind has not been created on the dedicated personal host.")
         preset_id = core["id"]
@@ -276,6 +280,13 @@ class MercuryChat:
         if returned != uid:
             DISPATCHES.set_thread_uid(thread_key, returned)
         return result
+
+    def provenance_footer(self, reply):
+        """Host-recorded provenance for ``reply`` (the answer this turn actually produced)."""
+        # Local like Mercury's other host-store modules: only the footer path needs it.
+        from .provenance import footer as host_provenance_footer, read_turn_provenance
+        return host_provenance_footer(self.last_core, read_turn_provenance(
+            self.config["personal_root"], self.last_mind_id, reply))
 
 
 async def handle_mercury_inbound(runner, event, source, is_internal=False):
@@ -357,10 +368,18 @@ async def handle_mercury_event(runner, event, source):
         files = _attachment_entries(event)
         result = await asyncio.to_thread(chat.send, thread_key, text, files)
         reply = str(result.get("reply") or "")
+        # The host records this exact answer text, and the footer's lookup matches on it, so
+        # keep it before Mercury's own notes are appended to what the user receives.
+        host_answer = reply
         if result.get("memoryWarning") and reply:
             reply += "\n\n*(Note: this exchange could not be saved to memory.)*"
         if not reply.strip():
             reply = "I couldn't produce a reply this turn. Nothing was claimed as saved."
+        # The host withholds an image a text-only model cannot read and reports it here, so
+        # the operator learns the attachment was dropped rather than never mentioned.
+        notice = str(result.get("attachmentNotice") or "").strip()
+        if notice:
+            reply += f"\n\n*({notice})*"
     except ControlRoomError as error:
         if error.status == 400:
             reply = f"I can't run this chat turn: {error}"
@@ -391,4 +410,5 @@ async def handle_mercury_event(runner, event, source):
                 )
     except Exception:
         logger.exception("Mercury local-task request handling failed after chat turn")
+    reply += chat.provenance_footer(host_answer)
     return reply
