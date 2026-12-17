@@ -179,6 +179,11 @@ def _start_gateway_configure_logging(verbosity: Optional[int]) -> None:
     """Sync bundled skills, set up file logging + startup security audit, and the -v/-q stderr handler."""
     from gateway.run import (_best_effort, _gateway_stderr_formatter, _hermes_home, logging)
     def _sync_skills() -> None:
+        # Mercury owns its procedural skills independently; never let gateway
+        # bootstrap sync bundled/old Hermes skills into Mercury's runtime home.
+        import os
+        if os.environ.get("MERCURY_CHAT_ENABLED", "").strip() == "1":
+            return
         from tools.skills_sync import sync_skills
         sync_skills(quiet=True)
 

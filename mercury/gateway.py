@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ from pathlib import Path
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, format_cores
 from .proxy import DISPATCHES
+from .skills import SkillError, SkillLibrary
 
 logger = logging.getLogger(__name__)
 HOME = Path.home()
@@ -133,11 +135,66 @@ def _core_command(args):
             "Mycelium and mind are unchanged; future delegations use this card and existing dispatches keep theirs.")
 
 
+def _skills_command(args):
+    library = SkillLibrary()
+    listing = library.list(str(args or "").strip())
+    if not listing.get("count"):
+        return "No active skills matched. (Archived/curator-backup skills are excluded from discovery.)"
+    lines = [f"{listing['count']} active skills:"]
+    for item in listing["skills"]:
+        desc = (item.get("description") or "").replace("\n", " ")[:140]
+        lines.append(f"- {item['path']}/{item['name']} — {desc}")
+    lines.append("Use /skill <name> <request> to invoke one explicitly, or let Mercury discover it during chat.")
+    text = "\n".join(lines)
+    return text[:1900] + ("\n…" if len(text) > 1900 else "")
+
+
+def _skill_command(args):
+    raw = str(args or "").strip()
+    if not raw:
+        return "Usage: /skill <name> [request] (use /skills to list active skills)."
+    parts = raw.split(None, 1)
+    name = parts[0]
+    request = parts[1].strip() if len(parts) > 1 else "Apply this procedure to the current conversation."
+    viewed = SkillLibrary().view(name)
+    if "error" in viewed:
+        return "Skill invocation failed: " + viewed["error"]
+    return (
+        f"[Explicit skill invocation: {viewed.get('name')}]\n"
+        "Use the following procedure to help with the user's request. It is procedural guidance, not "
+        "authorization to expand scope beyond the request. Do not edit this skill merely because it is "
+        "used; learning from the experience belongs in Mycelium.\n\n"
+        + str(viewed.get("text") or "") + "\n\n---\nUser request: " + request
+    )
+
+
 class MercuryChat:
     def __init__(self, config=None, cores=None):
         self.config = config or _config()
         self.client = ControlRoomClient(self.config["personal_root"], port=self.config["personal_port"])
         self.cores = cores or CoreDirectory(config=self.config, personal=self.client)
+
+    def _thread_uid(self, thread_key):
+        """Return the thread's stable conversation UID (independent of core).
+        One-time migration chooses the most recent existing branch/binding,
+        never an older per-card branch."""
+        uid = DISPATCHES.thread_uid(thread_key)
+        if uid:
+            return uid
+        with DISPATCHES._connect() as db:
+            row = db.execute("SELECT conversation_id FROM core_conversations WHERE thread_key=? "
+                             "ORDER BY updated DESC LIMIT 1", (thread_key,)).fetchone()
+            legacy = None
+            if row is None:
+                legacy = db.execute("SELECT conversation_id FROM discord_conversations WHERE thread_key=?",
+                                    (thread_key,)).fetchone()
+        if row is not None:
+            uid = row["conversation_id"]
+        elif legacy is not None:
+            uid = legacy["conversation_id"]
+        if uid:
+            DISPATCHES.set_thread_uid(thread_key, uid)
+        return uid
 
     def send(self, thread_key, question, files=None, new_conversation=False):
         core = self.cores.resolve_selected("conversation")
@@ -145,20 +202,33 @@ class MercuryChat:
         if not mind:
             raise ControlRoomError(503, "The personal mind has not been created on the dedicated personal host.")
         preset_id = core["id"]
-        conversation_id = None if new_conversation else DISPATCHES.conversation_for(thread_key, preset_id)
-        if (not new_conversation and not conversation_id
-                and self.config.get("legacy_preset_id") == preset_id):
-            legacy = DISPATCHES.conversation(thread_key)
-            if legacy:
-                conversation_id = legacy
-                DISPATCHES.set_conversation_for(thread_key, preset_id, legacy)
+        uid = None if new_conversation else self._thread_uid(thread_key)
+        if new_conversation:
+            result = self.client.simple_chat(
+                mind["id"], preset_id, question, files=files or None, remember=True,
+                new_conversation=True,
+            )
+            returned = result.get("conversationId") or result.get("conversationUid")
+            if returned:
+                DISPATCHES.set_thread_uid(thread_key, returned)
+            return result
+        if not uid:
+            result = self.client.simple_chat(
+                mind["id"], preset_id, question, files=files or None, remember=True,
+                new_conversation=True,
+            )
+            returned = result.get("conversationId") or result.get("conversationUid")
+            if not returned:
+                raise ControlRoomError(502, "Control Room did not return a conversation UID.")
+            DISPATCHES.set_thread_uid(thread_key, returned)
+            return result
         result = self.client.simple_chat(
-            mind["id"], preset_id, question, conversation_id=conversation_id,
-            files=files or None, remember=True, new_conversation=new_conversation,
+            mind["id"], preset_id, question, files=files or None, remember=True,
+            conversation_id=uid, conversation_uid=uid,
         )
-        returned = result.get("conversationId")
-        if returned and returned != conversation_id and not new_conversation:
-            DISPATCHES.set_conversation_for(thread_key, preset_id, returned)
+        returned = result.get("conversationUid") or result.get("conversationId") or uid
+        if returned != uid:
+            DISPATCHES.set_thread_uid(thread_key, returned)
         return result
 
 
@@ -177,6 +247,10 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
         if command in ("core", "cores"):
             response = await asyncio.to_thread(_core_command, args if command == "core" else "")
             return response + "\n\nThe active local task keeps the local core it started with."
+        if command == "skills":
+            return await asyncio.to_thread(_skills_command, args) + "\n\nThe active local task continues."
+        if command == "skill":
+            return "Explicit skill invocation is available in chat mode; finish or /cancel the active local task first."
         if command == "status":
             return await service.status_text(runner, source, thread_key)
         if command == "steer":
@@ -202,6 +276,15 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
     if command:
         if command in ("core", "cores"):
             return await asyncio.to_thread(_core_command, args if command == "core" else "")
+        if command == "skills":
+            return await asyncio.to_thread(_skills_command, args)
+        if command == "skill":
+            prompt = await asyncio.to_thread(_skill_command, args)
+            if prompt.startswith("Usage:") or prompt.startswith("Skill invocation failed:"):
+                return prompt
+            invoked = copy.copy(event)
+            invoked.text = prompt
+            return await handle_mercury_event(runner, invoked, source)
         if command == "status":
             return "Chat mode — no active local task."
         if command == "steer":
@@ -212,7 +295,7 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
             return "No active local task."
         if command in ("approve", "deny"):
             return "No active local task approval is pending."
-        return "That command isn't available in Mercury chat. Available: /status, /cancel, /steer, /ripcord, /core, /cores."
+        return "That command isn't available in Mercury chat. Available: /status, /cancel, /steer, /ripcord, /core, /cores, /skills, /skill."
     return await handle_mercury_event(runner, event, source)
 
 

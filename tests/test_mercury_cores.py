@@ -104,7 +104,7 @@ class CoreDirectoryTests(unittest.TestCase):
 
 
 class ConversationMappingTests(unittest.TestCase):
-    def test_changing_core_keeps_mind_and_per_thread_per_card_continuity(self):
+    def test_changing_core_keeps_mind_and_current_conversation_uid_continuity(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         store = CoreSelectionStore(Path(tmp.name) / "state.sqlite3")
@@ -121,9 +121,11 @@ class ConversationMappingTests(unittest.TestCase):
             def personal_ai(self):
                 return {"id": "mind-identity-1", "name": "Hermes"}
 
-            def simple_chat(self, mind_id, preset_id, question, *, conversation_id=None, files=None, remember=True, new_conversation=False):
-                calls.append((mind_id, preset_id, conversation_id, question))
-                return {"conversationId": f"{preset_id}-{len(calls)}", "reply": "ok", "memoryWarning": False}
+            def simple_chat(self, mind_id, preset_id, question, *, conversation_id=None, files=None,
+                            remember=True, new_conversation=False, conversation_uid=None):
+                calls.append((mind_id, preset_id, conversation_id, question, conversation_uid, new_conversation))
+                uid = conversation_uid or conversation_id or "uid-stable-1"
+                return {"conversationId": uid, "conversationUid": uid, "reply": "ok", "memoryWarning": False}
 
         config = {"personal_root": tmp.name, "personal_port": 1, "state_db": str(dispatches.path),
                   "worker_root": tmp.name, "worker_port": 1, "legacy_preset_id": None}
@@ -131,20 +133,25 @@ class ConversationMappingTests(unittest.TestCase):
             chat = gateway.MercuryChat(config=config, cores=directory)
             chat.client = Client()
             first = chat.send("discord|chat|t|u", "hello")
-            self.assertEqual(first["conversationId"], "core-a-1")
-            self.assertEqual(dispatches.conversation_for("discord|chat|t|u", "core-a"), "core-a-1")
+            self.assertEqual(first["conversationId"], "uid-stable-1")
+            self.assertEqual(dispatches.thread_uid("discord|chat|t|u"), "uid-stable-1")
             directory.select("conversation", "core-b")
             second = chat.send("discord|chat|t|u", "next")
-            self.assertEqual(second["conversationId"], "core-b-2")
-            self.assertIsNone(calls[1][2])
-            self.assertEqual(dispatches.conversation_for("discord|chat|t|u", "core-a"), "core-a-1")
-            self.assertEqual(dispatches.conversation_for("discord|chat|t|u", "core-b"), "core-b-2")
+            self.assertEqual(second["conversationId"], "uid-stable-1")
+            self.assertEqual(calls[1][2], "uid-stable-1")
+            self.assertEqual(calls[1][4], "uid-stable-1")
+            # The UID is conversation-level, not a per-card branch.
+            self.assertEqual(dispatches.thread_uid("discord|chat|t|u"), "uid-stable-1")
             directory.select("conversation", "core-a")
             third = chat.send("discord|chat|t|u", "back")
-            self.assertEqual(third["conversationId"], "core-a-3")
-            self.assertEqual(calls[2][2], "core-a-1")
-            self.assertTrue(all(call[0] == "mind-identity-1" for call in calls))
+            self.assertEqual(third["conversationId"], "uid-stable-1")
+            self.assertEqual(calls[2][2], "uid-stable-1")
+            self.assertEqual(calls[2][4], "uid-stable-1")
+            # First turn creates the UID; every later turn carries it across cards.
+            self.assertTrue(calls[0][5] is True)
+            self.assertIsNone(calls[0][2])
             self.assertEqual([call[1] for call in calls], ["core-a", "core-b", "core-a"])
+            self.assertTrue(all(call[0] == "mind-identity-1" for call in calls))
 
 
 class WorkerUnavailableTests(unittest.TestCase):

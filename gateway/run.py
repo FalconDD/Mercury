@@ -4034,6 +4034,12 @@ def _housekeeping_misfire_catch_up(cron_provider, adapters, loop) -> None:
 
 def _housekeeping_curator(idle_fence=None) -> None:
     """The idle poll: the curator (gated by curator.interval_hours), then plugin idle tasks (their own intervals)."""
+    # Mercury deliberately has no autonomous skill curator/background mutation
+    # loop; procedural changes go through the explicit skill_manage decision
+    # criterion and history. Keep the hook inert for the Mercury gateway.
+    import os
+    if os.environ.get("MERCURY_CHAT_ENABLED", "").strip() == "1":
+        return
     from hermes_cli.plugins_idle_tasks import run_idle_jobs
     run_idle_jobs(idle_for_seconds=float("inf"), on_summary=lambda msg: logger.info("curator: %s", msg), fence=idle_fence)
 

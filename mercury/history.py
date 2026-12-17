@@ -124,7 +124,10 @@ class ArchiveReader:
             raise ArchiveError("Archive state.db is missing")
 
     def _db(self):
-        db = sqlite3.connect(self.state_db.as_uri() + "?mode=ro", uri=True, timeout=10)
+        # immutable=1 prevents SQLite from creating -shm sidecars in the sealed
+        # archive directory; the archive is already a consistent backup and
+        # historical queries are strictly read-only.
+        db = sqlite3.connect(self.state_db.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=10)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         return db
@@ -389,6 +392,12 @@ class ReviewStore:
             )
             return cur.rowcount == 1
 
+    def set_priority(self, run_id, unit_key, priority):
+        with self._db() as db:
+            db.execute("UPDATE review_units SET priority=?, updated_at=? "
+                       "WHERE run_id=? AND unit_key=? AND priority!=?",
+                       (priority, time.time(), run_id, unit_key, priority))
+
     def mark_stale(self, timeout=STALE_SECONDS):
         cutoff = time.time() - timeout
         with self._db() as db:
@@ -496,7 +505,7 @@ def build_review_segments(reader):
     for note in reader.notes():
         unit_key = f"note:{note['path']}:{note['sha256'][:12]}"
         material = f"[Active inherited Hermes note: {note['name']}; original file {note['path']}]\n{note['text']}"
-        yield {"unit_key": unit_key, "kind": "note", "priority": 0,
+        yield {"unit_key": unit_key, "kind": "note", "priority": 2,
                "event_start": parse_timestamp(reader.manifest.get("archive_timestamp") or reader.metadata.get("archive_timestamp")),
                "event_end": None, "title": note["name"], "source_path": note["path"],
                "source_sha": note["sha256"], "payload_text": redact(material)[:SEGMENT_CHARS]}
@@ -507,7 +516,7 @@ def build_review_segments(reader):
                     f"origin={proposal.get('origin')} action={proposal.get('action')} "
                     f"created={proposal.get('created_jst')}\nsummary: {proposal.get('summary')}\n"
                     f"payload: {proposal.get('payload')}")
-        yield {"unit_key": unit_key, "kind": "pending", "priority": 1,
+        yield {"unit_key": unit_key, "kind": "pending", "priority": 3,
                "event_start": proposal.get("created_at"), "event_end": None,
                "title": (proposal.get("summary") or proposal["filename"])[:120],
                "source_path": f"pending/memory/{proposal['filename']}",
@@ -545,7 +554,7 @@ def build_review_segments(reader):
                         f" compacted={bool(item['compacted'])} active={bool(item['active'])}{summary_flag} ---\n"
                         + _truncate_message(redact(item["content"]), 3500)
                     )
-                return {"unit_key": unit_key, "kind": "session", "priority": 2 if session["id"] in focus else 10,
+                return {"unit_key": unit_key, "kind": "session", "priority": 0 if session["id"] in focus else 1,
                         "session_id": session["id"], "message_start": first["id"], "message_end": last["id"],
                         "first_uid": first_uid, "last_uid": last_uid,
                         "event_start": first["timestamp"], "event_end": last["timestamp"],
@@ -584,6 +593,10 @@ def init_review(reader, store):
         )
         if added:
             inserted[unit["kind"]] += 1
+        else:
+            # Keep an existing resumable run aligned with the current priority
+            # policy (original conversations before notes and staged proposals).
+            store.set_priority(run_id, unit["unit_key"], unit["priority"])
     status = store.status()
     return {"run_id": run_id, "inserted": inserted, "total": status.get("total", 0)}
 

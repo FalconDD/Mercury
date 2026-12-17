@@ -95,7 +95,8 @@ class ControlRoomClient:
 
     def simple_chat(self, mind_id: str, preset_id: str, question: str, *,
                     conversation_id: str | None = None, files: list | None = None,
-                    remember: bool = True, new_conversation: bool = False):
+                    remember: bool = True, new_conversation: bool = False,
+                    conversation_uid: str | None = None):
         body = {
             "presetId": preset_id,
             "question": question,
@@ -104,6 +105,9 @@ class ControlRoomClient:
         }
         if new_conversation:
             body["conversationId"] = None
+        elif conversation_uid:
+            body["conversationId"] = conversation_uid
+            body["conversationUid"] = conversation_uid
         elif conversation_id:
             body["conversationId"] = conversation_id
         if files:

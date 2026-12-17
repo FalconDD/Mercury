@@ -37,12 +37,16 @@ Review state lives in Mercury's operational DB `~/.local/share/mercury/mercury.s
 
 - `init`: creates/reuses a run keyed by manifest SHA + policy
   (`history-review-v1`) and deterministic units:
-  - `note:<path>:<sha12>` for active notes (priority 0)
-  - `pending:<id>:<sha12>` for staged proposals (priority 1)
   - `session:<session_id>:<first_uid>-<last_uid>` for bounded message segments
-    (≤14 messages / ≤12k chars; priority 2 for Mercury/memory-audit focus
-    sessions found via archive search, 10 otherwise). Session units retain
+    (≤14 messages / ≤12k chars; priority 0 for Mercury/memory-audit focus
+    sessions found via archive search, 1 otherwise). Session units retain
     source message IDs/uids, original start/end, compacted/summary markers.
+  - `note:<path>:<sha12>` for active inherited notes (priority 2)
+  - `pending:<id>:<sha12>` for staged proposals (priority 3; historical
+    interpretations, never authoritative experiences)
+  - Priority order is original conversations first, then inherited notes, then
+    staged pending proposals; re-running `init` also aligns priorities on an
+    existing resumable run.
   - Re-running `init` inserts only new units; existing unit keys/progress are
     stable.
 - `status`: totals/status/kind counts, next pending units, and explicit

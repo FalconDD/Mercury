@@ -63,6 +63,9 @@ class MercuryHelperTests(unittest.TestCase):
             store.set_conversation_for("discord|c||u1", "core-a", "card-conv-a2")
             self.assertEqual(store.conversation_for("discord|c||u1", "core-a"), "card-conv-a2")
             self.assertEqual(store.conversation_for("discord|c||u1", "core-b"), "card-conv-b")
+            self.assertIsNone(store.thread_uid("discord|c||u1"))
+            store.set_thread_uid("discord|c||u1", "stable-uid")
+            self.assertEqual(store.thread_uid("discord|c||u1"), "stable-uid")
 
 
 class ProxyLoopTests(unittest.TestCase):

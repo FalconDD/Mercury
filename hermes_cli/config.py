@@ -514,6 +514,11 @@ def seed_config_file(config_path: Path, template: Optional[Path] = None) -> bool
 def _ensure_default_soul_md(home: Path) -> None:
     """Seed DEFAULT_SOUL_MD on first run; upgrade a legacy comment-only scaffold in place.
     A SOUL.md the user actually customized is never touched."""
+    if os.environ.get("MERCURY_CHAT_ENABLED", "").strip() == "1":
+        # Mercury supplies its own minimal identity through the Control Room
+        # conversation path; never seed Hermes' native persona file into the
+        # isolated Mercury runtime home.
+        return
     soul_path = home / "SOUL.md"
     if soul_path.exists():
         try:

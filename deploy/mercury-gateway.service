@@ -1,0 +1,23 @@
+[Unit]
+Description=Mercury Discord gateway (Hermes-derived, Mercury chat/local modes)
+After=network-online.target mercury-mycelium.service mercury-tool-proxy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/aomukai/mercury
+Environment="HERMES_HOME=/home/aomukai/.local/share/mercury/hermes-home"
+Environment="MERCURY_CHAT_ENABLED=1"
+Environment="PYTHONPATH=/home/aomukai/mercury"
+Environment="PATH=/home/aomukai/.hermes/hermes-agent/node_modules/.bin:/home/aomukai/.hermes/tools/node-26.12.1-linux-x64/bin:/home/aomukai/.hermes/tools/npm-12.2.2-linux-x64/bin:/home/aomukai/.local/bin:/home/aomukai/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+EnvironmentFile=/home/aomukai/.local/share/mercury/hermes-home/.env
+ExecStart=/home/aomukai/.hermes/hermes-agent/venv/bin/python -B /home/aomukai/mercury/hermes gateway run
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=120
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

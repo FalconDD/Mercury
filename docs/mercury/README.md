@@ -3,9 +3,14 @@
 Status: **Stage A baseline established; Stage B loopback slice and gap closures
 verified; Stage C local exception runner with Control Room core-card integration
 implemented and exercised; Stage D read-only archive reader and resumable
-review workflow implemented and exercised on the real archive; live cutover
-not started. No changes have been made to the running Hermes gateway or worker
-Control Room.**
+review workflow implemented and exercised on the real archive; procedural
+learning integration and cross-core conversation UID continuity implemented
+and verified; cutover preparation completed and verified in isolation; live
+cutover not started. No changes have been made to the running Hermes gateway
+or worker Control Room.**
+
+Cutover preparation, procedural learning and rollback evidence: see
+[SKILLS.md](SKILLS.md) and [CUTOVER.md](CUTOVER.md).
 
 Baseline recorded at 2026-12-17 21:23 JST; Stage B gap closures and Stage C
 implemented on 2026-12-17; core-card integration and Stage D later on
@@ -36,6 +41,8 @@ resumable review workflow.
 - [FEATURE-DISPOSITIONS.md](FEATURE-DISPOSITIONS.md) — first-release disposition and dependency map.
 - [CONTEXT-BASELINE.md](CONTEXT-BASELINE.md) — measured prompt/context baseline and measurement method.
 - [ARCHIVE-READER.md](ARCHIVE-READER.md) — chosen read-only historical reader approach.
+- [SKILLS.md](SKILLS.md) — Mercury procedural skill library, decision criterion, versioned history and live verification.
+- [CUTOVER.md](CUTOVER.md) — cutover preparation results, FTS investigation, rollback rehearsal, isolation checks and proposed deployment sequence.
 - [DECISIONS.md](DECISIONS.md) — accepted clarifications, Stage A decisions and open decisions for consultation.
 
 ## Repository provenance
