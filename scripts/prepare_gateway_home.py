@@ -63,6 +63,10 @@ def main():
         path = target / forbidden
         if path.is_file() or path.is_symlink():
             path.unlink()
+    for generated in ("audio_cache", "backups", "hooks", "image_cache", "installs", "pairing", "sessions"):
+        path = target / generated
+        if path.is_dir():
+            shutil.rmtree(path)
 
     config_path = source / "config.yaml"
     if not config_path.is_file():
