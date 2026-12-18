@@ -16,6 +16,7 @@ import asyncio
 from dataclasses import dataclass, field
 from functools import partial
 import logging
+import os
 import time
 
 from gateway.platforms.event import MessageEvent, MessageType
@@ -49,6 +50,22 @@ def _serial(adapter):
     return getattr(adapter, 'serial_receive_loop', False)
 
 
+def shared_runtime_owns_input(adapter, event) -> bool:
+    """True when a non-command input belongs to the shared runtime's session authority.
+
+    A Mercury chat turn returns before that authority's admission
+    (``gateway/run_inbound._handle_message``), so it never enters the durable FIFO: the authority
+    would run this follow-up concurrently with the running Mercury turn instead of behind it, and
+    the host's per-conversation single-flight would refuse it ("A reply is already running in this
+    conversation"). Such input stays on the adapter's own queue, which the Mercury turn drains
+    (``mercury.gateway._continue_busy_queue``).
+    """
+    runner = getattr(adapter._message_handler, '__self__', None)
+    if getattr(runner, 'session_authority', None) is None or event.get_command():
+        return False
+    return os.environ.get("MERCURY_CHAT_ENABLED", "").strip() != "1"
+
+
 def holds_busy_burst(adapter, session_key):
     """A burst is held or committing: later input for the route must queue behind it."""
     return any(session_key in adapter.__dict__.get(name, ()) for name in ('_shared_bursts', '_shared_burst_commits'))
@@ -61,7 +78,7 @@ async def burst_gate(adapter, event, session_key):
     every held burst commits now, and every pending commit lands before the command runs. That
     includes the chat's own burst under /stop, /new and /reset: the sender is not authorized yet,
     so an accepted command cancels the queued row (``_hm_stop_owner_turn``), a refused one keeps it."""
-    if adapter._shared_runtime_owns_input(event):
+    if shared_runtime_owns_input(adapter, event):
         return holds_busy_burst(adapter, session_key)
     if event.get_command() and _serial(adapter):
         for key, burst in list(adapter.__dict__.get('_shared_bursts', {}).items()):

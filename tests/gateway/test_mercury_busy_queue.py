@@ -7,8 +7,16 @@ overflow back into the slot lived only on the native agent turn path, which the 
 returns before, so the 2nd+ messages sat in the overflow forever — never drained, silently lost.
 The same turn also told the user it was "Interrupting current task" when there was no agent to
 interrupt and the message had simply been queued.
+
+Second regression, same queue: the live gateway builds a session authority at startup
+(``initialize_gateway_runtime``), and the adapter hands a busy follow-up to that shared runtime
+(``session_ingress_burst.shared_runtime_owns_input``) instead of its own queue. A Mercury turn never enters the
+authority's FIFO — its branch returns before the admission — so the authority ran the follow-up
+concurrently with the running turn and the host's per-conversation single-flight refused it with
+"A reply is already running in this conversation", before the first turn had even answered.
 """
 import asyncio
+import contextlib
 import os
 import sqlite3
 import tempfile
@@ -76,40 +84,63 @@ async def _wait_for(predicate, timeout=10.0):
     return predicate()
 
 
+@contextlib.contextmanager
+def _mercury_runner(tmp, *, authority=False):
+    """The real Discord entry path on a Mercury runner, yielding ``(adapter, delivered)``.
+
+    *authority* mirrors the live gateway, which builds a session authority at startup
+    (``initialize_gateway_runtime``); a bare test runner has none."""
+    env = {
+        "HERMES_HOME": tmp,
+        "MERCURY_CHAT_ENABLED": "1",
+        "MERCURY_PERSONAL_ROOT": os.path.join(tmp, "personal-root"),
+        "MERCURY_PRESET_ID": "test-preset",
+    }
+    with patch.dict(os.environ, env):
+        runner = GatewayRunner(GatewayConfig(platforms={
+            Platform.DISCORD: PlatformConfig(enabled=True, typing_indicator=False),
+        }))
+        if authority:
+            runner.session_authority = SimpleNamespace(profile_id="test-profile", epoch=1)
+        adapter = DiscordAdapter(PlatformConfig(enabled=True, typing_indicator=False))
+        delivered = []
+
+        async def fake_send(chat_id, content, reply_to=None, metadata=None, **kwargs):
+            delivered.append(content)
+            return SimpleNamespace(success=True, message_id="sent", error=None)
+
+        async def no_typing(*args, **kwargs):
+            return None
+
+        adapter.send = fake_send
+        adapter.send_typing = no_typing
+        runner.adapters = {Platform.DISCORD: adapter}
+        runner._is_user_authorized = lambda source, **kwargs: True
+        runner._mercury_task_service = _TaskService()
+        runner._mercury_review_service = _ReviewService()
+        adapter.set_message_handler(runner._handle_message)
+        adapter.set_busy_session_handler(runner._primary_busy_session_handler())
+        yield adapter, delivered
+
+
+def _event(text, message_id, media=None):
+    return MessageEvent(
+        text=text, message_type=MessageType.TEXT,
+        source=SessionSource(platform=Platform.DISCORD, chat_type="dm",
+                             chat_id="busy-queue-chat", user_id="busy-queue-user"),
+        message_id=message_id,
+        media_urls=[media] if media else [],
+        media_types=["image/png"] if media else [],
+        media_filenames=["shot.png"] if media else [],
+    )
+
+
 class MercuryBusyQueueTest(unittest.IsolatedAsyncioTestCase):
     async def test_follow_ups_during_a_mercury_turn_run_in_arrival_order_once_each(self):
         with tempfile.TemporaryDirectory() as tmp:
             shot = os.path.join(tmp, "shot.png")
             _write_shot(shot)
-            env = {
-                "HERMES_HOME": tmp,
-                "MERCURY_CHAT_ENABLED": "1",
-                "MERCURY_PERSONAL_ROOT": os.path.join(tmp, "personal-root"),
-                "MERCURY_PRESET_ID": "test-preset",
-            }
-            with patch.dict(os.environ, env):
-                runner = GatewayRunner(GatewayConfig(platforms={
-                    Platform.DISCORD: PlatformConfig(enabled=True, typing_indicator=False),
-                }))
-                adapter = DiscordAdapter(PlatformConfig(enabled=True, typing_indicator=False))
-                delivered = []
-
-                async def fake_send(chat_id, content, reply_to=None, metadata=None, **kwargs):
-                    delivered.append(content)
-                    return SimpleNamespace(success=True, message_id="sent", error=None)
-
-                async def no_typing(*args, **kwargs):
-                    return None
-
-                adapter.send = fake_send
-                adapter.send_typing = no_typing
-                runner.adapters = {Platform.DISCORD: adapter}
-                runner._is_user_authorized = lambda source, **kwargs: True
-                runner._mercury_task_service = _TaskService()
-                runner._mercury_review_service = _ReviewService()
-                adapter.set_message_handler(runner._handle_message)
-                adapter.set_busy_session_handler(runner._primary_busy_session_handler())
-
+            with _mercury_runner(tmp) as (adapter, delivered):
                 seen = []
                 release_first = threading.Event()
 
@@ -119,23 +150,12 @@ class MercuryBusyQueueTest(unittest.IsolatedAsyncioTestCase):
                         release_first.wait(10)  # hold the first turn open while the follow-ups arrive
                     return {"reply": f"reply:{question}", "conversationId": "conv-1", "memoryWarning": False}
 
-                def event(text, message_id, media=None):
-                    return MessageEvent(
-                        text=text, message_type=MessageType.TEXT,
-                        source=SessionSource(platform=Platform.DISCORD, chat_type="dm",
-                                             chat_id="busy-queue-chat", user_id="busy-queue-user"),
-                        message_id=message_id,
-                        media_urls=[media] if media else [],
-                        media_types=["image/png"] if media else [],
-                        media_filenames=["shot.png"] if media else [],
-                    )
-
                 with patch("mercury.gateway.MercuryChat.send", new=fake_send_chat):
-                    await adapter.handle_message(event("first", "m-1"))
+                    await adapter.handle_message(_event("first", "m-1"))
                     self.assertTrue(await _wait_for(lambda: [q for _, q, _ in seen] == ["first"]),
                                     f"first Mercury turn never started: {seen}")
-                    await adapter.handle_message(event("second", "m-2", media=shot))
-                    await adapter.handle_message(event("third", "m-3"))
+                    await adapter.handle_message(_event("second", "m-2", media=shot))
+                    await adapter.handle_message(_event("third", "m-3"))
                     release_first.set()
                     self.assertTrue(await _wait_for(lambda: len(seen) == 3),
                                     f"a queued follow-up was never run: {seen}")
@@ -161,6 +181,65 @@ class MercuryBusyQueueTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(acks, f"no busy ack delivered: {delivered}")
                 self.assertTrue(any("Queued for the next turn" in ack for ack in acks), acks)
                 self.assertFalse(any("Interrupting" in ack for ack in acks), acks)
+
+    async def test_a_follow_up_is_queued_when_a_session_authority_owns_the_runtime(self):
+        """The live gateway has a session authority; a Mercury follow-up must still be queued.
+
+        The authority cannot order a Mercury turn — the Mercury branch returns before its
+        admission — so handing it a busy follow-up runs that follow-up concurrently with the
+        running turn, and the host's per-conversation single-flight refuses it ("A reply is
+        already running in this conversation") before the first turn has answered.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            shot = os.path.join(tmp, "shot.png")
+            _write_shot(shot)
+            with _mercury_runner(tmp, authority=True) as (adapter, delivered):
+                seen = []
+                lock = threading.Lock()
+                state = {"inflight": 0, "max_inflight": 0}
+                release_first = threading.Event()
+
+                def fake_send_chat(self, thread_key, question, files=None):
+                    with lock:
+                        seen.append((thread_key, question, files))
+                        state["inflight"] += 1
+                        state["max_inflight"] = max(state["max_inflight"], state["inflight"])
+                    try:
+                        if question == "first":
+                            release_first.wait(10)  # hold the turn open while the follow-ups arrive
+                        return {"reply": f"reply:{question}", "conversationId": "conv-1",
+                                "memoryWarning": False}
+                    finally:
+                        with lock:
+                            state["inflight"] -= 1
+
+                with patch("mercury.gateway.MercuryChat.send", new=fake_send_chat):
+                    await adapter.handle_message(_event("first", "m-1"))
+                    self.assertTrue(await _wait_for(lambda: [q for _, q, _ in seen] == ["first"]),
+                                    f"first Mercury turn never started: {seen}")
+                    await adapter.handle_message(_event("second", "m-2", media=shot))
+                    await adapter.handle_message(_event("third", "m-3"))
+                    release_first.set()
+                    self.assertTrue(await _wait_for(lambda: len(seen) == 3),
+                                    f"a queued follow-up was never run: {seen}")
+                    self.assertTrue(await _wait_for(lambda: len(delivered) >= 3),
+                                    f"replies were not delivered: {delivered}")
+                    tasks = [t for t in list(getattr(adapter, "_session_tasks", {}).values()) if not t.done()]
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+
+                # The defect: the follow-up ran while the turn still held its conversation.
+                self.assertEqual(state["max_inflight"], 1,
+                                 f"a busy follow-up ran concurrently with the running turn: {seen}")
+                self.assertEqual([q for _, q, _ in seen], ["first", "second", "third"])
+                self.assertEqual(len({key for key, _, _ in seen}), 1)
+                self.assertEqual([f["name"] for f in (seen[1][2] or [])], ["shot.png"])
+                self.assertEqual(seen[2][2] or [], [])
+                self.assertEqual([c.splitlines()[0] for c in delivered if c.startswith("reply:")],
+                                 ["reply:first", "reply:second", "reply:third"])
+                self.assertFalse(any("already running" in c for c in delivered), delivered)
+                acks = [c for c in delivered if not c.startswith("reply:")]
+                self.assertTrue(any("Queued for the next turn" in ack for ack in acks), acks)
 
 
 class MercuryChatErrorTextTest(unittest.TestCase):

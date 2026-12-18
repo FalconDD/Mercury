@@ -3822,11 +3822,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         # Guard installed synchronously BEFORE the task spawns so a second message can't race in.
         event._gateway_accepted = self._start_session_processing(event, session_key)
 
-    def _shared_runtime_owns_input(self, event: MessageEvent) -> bool:
-        """True when a non-command input belongs to the shared runtime's session authority."""
-        runner = getattr(self._message_handler, '__self__', None)
-        return getattr(runner, 'session_authority', None) is not None and not event.get_command()
-
     def _pending_recovery_owners(self, event: MessageEvent, session_key: str) -> list:
         """Adapters whose pending slot may hold *event* after busy admission: this one, plus the
         runner's current delivery adapter for its source when that replacement has no live guard."""
@@ -3848,8 +3843,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         """Route a message that arrived while ``session_key`` is busy: bypass
         commands / clarify replies dispatch inline, everything else is queued."""
         # The shared runtime's durable FIFO replaces the adapter's busy-message slot.
-        if self._shared_runtime_owns_input(event):
-            from gateway.session_ingress_burst import dispatch_busy_burst
+        from gateway.session_ingress_burst import dispatch_busy_burst, shared_runtime_owns_input
+        if shared_runtime_owns_input(self, event):
             await dispatch_busy_burst(self, event, session_key)  # main's photo/text burst merge
             return
         # Bypass commands run inline (queued, /new would leak as user text and /approve, /deny deadlock on
