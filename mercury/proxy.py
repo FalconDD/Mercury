@@ -28,6 +28,8 @@ from uuid import uuid4
 
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, CoreSelectionStore
+from .dispatch_view import (MAX_RESULT_PAGE, TERMINAL_STATES, _dispatch_brief,
+                            _host_turn_completed_at, _status_payload)
 from .history import format_jst, parse_timestamp
 from .skills import SkillError, SkillLibrary
 
@@ -66,15 +68,9 @@ MAX_BODY = 8 * 1024 * 1024
 MAX_CATALOG = 4 * 1024 * 1024
 MAX_TOOL_RESULT = 24_000
 MAX_LOOP = 8
-# Inline budget for a stored dispatch result. A longer result is fetched page by
-# page through lantern_worker_result so one tool result can never blow the
-# context window, and so a long answer is never cut mid-JSON by MAX_TOOL_RESULT.
-MAX_RESULT_PAGE = 8_000
+# Ceiling on the page lantern_worker_result will serve; the page budget itself
+# (MAX_RESULT_PAGE) and the dispatch vocabulary live in mercury/dispatch_view.py.
 MAX_RESULT_PAGE_LIMIT = 16_000
-TERMINAL_STATES = ("completed", "failed", "cancelled")
-# How long a successful host contact is trusted before a dispatch's host status
-# reads as stale. Contact is not progress: only a newer live read moves it.
-HOST_STALE_AFTER = 600.0
 # Capability names a dispatch may declare as needed. The list is closed, so an
 # unknown name is rejected instead of silently skipping the check. Which surface
 # has which capability is Control Room's configuration, never assumed here.
@@ -97,6 +93,24 @@ CONTINUATION_RETRY_AFTER = 600.0
 # Bound on one chain walk. Control Room nests continuations at most 8 deep and the walk stops at
 # the first turn without a successor, so this only ever ends a cycle.
 CHAIN_LIMIT = 16
+# Steering a dispatch, split into two independent facts that are never conflated. ``steer_state``
+# is what Control Room did with the request — it took it (accepted), refused it (refused), or its
+# live runtime does not offer mid-turn steering (unsupported). ``steer_delivery`` is whether the
+# text is confirmed to have landed in the live turn's input; acceptance is not delivery, and
+# ``not_attempted`` marks a refusal the host never saw.
+STEER_STATES = ("accepted", "refused", "unsupported")
+STEER_DELIVERIES = ("not_attempted", "unconfirmed", "confirmed")
+# A continuation state in which the successor turn is armed but not yet running: there is no live
+# turn to steer, and the predecessor that armed it has already finished.
+STEER_UNSTARTED = ("pending", "waiting", "starting")
+# Control Room's steer route returns no delivery receipt and exposes no live-input or pending-queue
+# read, so Mercury can prove the host accepted a steer but never that it landed in the running
+# turn's input. This is the one host-API gap behind the accepted/unconfirmed split, reported
+# verbatim rather than faked.
+STEER_DELIVERY_NOTE = (
+    "Control Room's steer route returns no delivery receipt and exposes no live-input read, so "
+    "Mercury reports the host's acceptance and cannot confirm the text landed in the live turn's "
+    "input.")
 # The assignment outcome a new dispatch asks the worker to state, so a finished
 # turn is never read as a successful assignment. The registry reads the label
 # line itself (_report_outcome); this text only asks the worker for it.
@@ -126,10 +140,14 @@ MERCURY_PROMPT = (
     "for Control Room core cards and explicit selections; worker_memory_read for Ninereeds' project "
     "memories; lantern_worker_surfaces for what each worker surface can actually do and which "
     "workspaces Control Room granted; lantern_worker_start, lantern_worker_dispatches, "
-    "lantern_worker_status, lantern_worker_result, lantern_worker_notify and lantern_worker_cancel "
-    "for an agreed Control "
+    "lantern_worker_status, lantern_worker_result, lantern_worker_notify, lantern_worker_cancel "
+    "and lantern_worker_steer for an agreed Control "
     "Room worker task — a dispatch id may be given as any unique prefix, and a result longer than "
     "the inline budget is fetched in pages through lantern_worker_result until has_more is false. "
+    "lantern_worker_steer sends steering to the turn of that dispatch running now, named by the "
+    "same original id even after a rollover, and creates no new dispatch, conversation or turn; it "
+    "reports the host's acceptance separately from delivery, which Control Room's steer route "
+    "cannot confirm. "
     "Every lantern_worker_start must declare the capabilities the task needs in requires; a task "
     "needing repository editing, shell execution or Git is refused up front when the surface you "
     "named cannot do it, and a refused dispatch is never rerouted — name a capable surface "
@@ -309,6 +327,21 @@ TOOLS = [
                 "type": "object",
                 "properties": {"dispatch_id": {"type": "string"}},
                 "required": ["dispatch_id"], "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "lantern_worker_steer",
+            "description": "Send steering to the live turn of an active delegated assignment, addressed by its original dispatch id. Mercury follows Control Room's continuation chain to the successor that is running now and posts to that turn; no new dispatch, conversation or worker turn is created and the original id never changes across a rollover. A finished assignment, an unknown id, an unreachable target and a workspace Control Room no longer grants are refused specifically — none is ever redirected to another dispatch, turn or workspace. Acceptance (the host took the request) is reported separately from confirmed delivery, which Control Room's API cannot confirm.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "dispatch_id": {"type": "string", "description": "Full dispatch id or a unique prefix of the ORIGINAL id, whatever turn the continuation chain is on."},
+                    "message": {"type": "string", "description": "The steering text to land in the live turn's input."},
+                },
+                "required": ["dispatch_id", "message"], "additionalProperties": False,
             },
         },
     },
@@ -584,6 +617,13 @@ class Dispatches:
                 # the host's own activity text read at that contact.
                 ("executed_at", "REAL"), ("terminal_observed_at", "REAL"),
                 ("last_contact_at", "REAL"), ("last_activity", "TEXT"),
+                # The last steering attempt, with the two facts kept apart: ``steer_state`` what
+                # the host did with the request, ``steer_delivery`` whether it is confirmed to
+                # have landed in the live turn's input (never claimed without a receipt Control
+                # Room does not send). Nullable and additive; a row written before this change
+                # reads as never steered.
+                ("steer_state", "TEXT"), ("steer_delivery", "TEXT"),
+                ("steer_turn_id", "TEXT"), ("steer_at", "REAL"), ("steer_reason", "TEXT"),
             ):
                 self._add_column(db, name, definition)
             db.execute("""CREATE TABLE IF NOT EXISTS host_capabilities(
@@ -1144,217 +1184,6 @@ def lantern_start(message, surface="workbench", conversation_id=None, core=None,
             "card": card["name"], "core_id": card["id"]}
 
 
-def _summary(message, limit=200):
-    for line in str(message or "").splitlines():
-        line = line.strip()
-        if line:
-            return line[:limit]
-    return ""
-
-
-def _execution_state(status):
-    """Transport/execution state: did the worker process or turn run and produce a result?"""
-    status = str(status or "")
-    if status == "completed":
-        return "succeeded"
-    if status == "failed":
-        return "failed"
-    if status in ("cancelled", "cancelling"):
-        return "cancelled"
-    if status == "running":
-        return "running"
-    return status or "unknown"
-
-
-def _json_objects(text):
-    decoder = json.JSONDecoder()
-    index = 0
-    while True:
-        start = text.find("{", index)
-        if start < 0:
-            return
-        try:
-            value, end = decoder.raw_decode(text, start)
-        except ValueError:
-            index = start + 1
-            continue
-        if isinstance(value, dict):
-            yield value
-        index = max(end, start + 1)
-
-
-_FAILED_WORDS = ("fail", "error", "blocked", "unable", "abort", "incomplete", "partial", "denied", "refused")
-_SUCCESS_WORDS = ("complet", "success", "done", "accomplish", "verified", "passed")
-
-
-def _report_outcome(answer):
-    """The worker's own report of its assignment outcome, or None when it reported none.
-
-    Read from the report's structured status field: an ``outcome`` or
-    ``assignment_status`` key in a JSON object it returned, or an ``Outcome:``
-    label line (the local-task report convention). Success is never inferred
-    from the transport state, so an unreported assignment stays ``unreported``.
-    """
-    text = str(answer or "")
-    for blob in _json_objects(text):
-        for key in ("outcome", "assignment_status"):
-            value = blob.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip().splitlines()[0][:64]
-    match = re.search(r"(?im)^\s*outcome\s*:\s*(\S.*)$", text)
-    return match.group(1).strip()[:64] if match else None
-
-
-def _assignment_state(outcome):
-    if not outcome:
-        return "unreported"
-    lowered = outcome.lower()
-    if any(word in lowered for word in _FAILED_WORDS):
-        return "failed"
-    if any(word in lowered for word in _SUCCESS_WORDS):
-        return "succeeded"
-    return "unreported"
-
-
-def _continuation_brief(record):
-    """The checkpoint continuation Control Room reported for this dispatch, or None.
-
-    ``current_turn_id`` is the turn of *this same dispatch* Mercury is following: a chain of
-    successor turns stays one dispatch, so a successor turn id is an attribute here and never a
-    new dispatch id. A settled chain keeps the owner that drove it and reports no state: the
-    continuation that carried the work is over, and only a legacy host reports none of this.
-    """
-    state = record.get("continuation_state")
-    owner = record.get("continuation_owner")
-    if not state and not owner and not record.get("continuation_message"):
-        return None
-    return {"state": state,
-            "owner": owner,
-            "message": record.get("continuation_message") or None,
-            "current_turn_id": record.get("current_turn_id") or record.get("session_id")}
-
-
-def _host_turn_completed_at(turn):
-    """Control Room's own completion time for one worker turn, or None.
-
-    Read from the turn's provenance snapshot (``completedAt``, written when the
-    runtime finished the turn). None when the host supplies none — never guessed.
-    """
-    provenance = turn.get("provenance") if isinstance(turn, dict) else None
-    value = provenance.get("completedAt") if isinstance(provenance, dict) else None
-    return parse_timestamp(value)
-
-
-def _host_status(record, *, unreachable=False):
-    """How much is actually known about the host, without implying progress.
-
-    ``settled`` the dispatch is terminal; ``unreachable`` the last refresh got no
-    answer from the host API; ``unknown`` no successful contact was ever recorded;
-    ``stale`` the last successful contact is older than ``HOST_STALE_AFTER``;
-    otherwise ``contacted``. A successful contact is contact, not progress — only
-    ``last_activity`` is the host's own record of what the worker was doing.
-    """
-    if str(record.get("status") or "") in TERMINAL_STATES:
-        return "settled"
-    if unreachable:
-        return "unreachable"
-    contact = record.get("last_contact_at")
-    if contact is None:
-        return "unknown"
-    try:
-        age = time.time() - float(contact)
-    except (TypeError, ValueError):
-        return "unknown"
-    return "stale" if age > HOST_STALE_AFTER else "contacted"
-
-
-def _host_note(status, record):
-    """A plain sentence for a host status that observed no worker progress."""
-    if status == "unreachable":
-        return ("No answer came back from the Control Room host API on the last refresh; no "
-                "worker activity was observed. This is not progress.")
-    if status == "unknown":
-        return ("No successful host contact has been recorded for this dispatch; the registry "
-                "shows no observed worker activity.")
-    if status == "stale":
-        return (f"The last successful host contact was {format_jst(record.get('last_contact_at'))}; "
-                "nothing later was observed, so no progress is implied.")
-    return None
-
-
-def _dispatch_brief(record):
-    answer = str(record.get("answer") or "")
-    outcome = _report_outcome(answer)
-    workspace_id = record.get("workspace_id")
-    return {
-        "id": record.get("id"),
-        "surface": record.get("surface"),
-        "core_id": record.get("core_id"),
-        # The workspace the dispatch actually ran in, as resolved when it was dispatched.
-        # A record written before this was recorded names none and reads as unknown; it is
-        # never back-filled with the bound workspace.
-        "workspace": ({"id": workspace_id, "name": record.get("workspace_name") or workspace_id}
-                      if workspace_id else None),
-        "status": record.get("status"),
-        "execution": _execution_state(record.get("status")),
-        "outcome": outcome,
-        "assignment": _assignment_state(outcome),
-        "result_available": bool(answer.strip()),
-        "result_length": len(answer),
-        "created": record.get("created"),
-        "created_jst": format_jst(record.get("created")),
-        "updated": record.get("updated"),
-        "updated_jst": format_jst(record.get("updated")),
-        # The host's own terminal execution time for the worker turn, and when Mercury first
-        # observed the dispatch terminal. Each is recorded once and never moved by a later
-        # refresh; a host that supplies no time leaves executed_at unknown, never guessed.
-        "executed_at": record.get("executed_at"),
-        "executed_jst": format_jst(record.get("executed_at")),
-        "terminal_observed_at": record.get("terminal_observed_at"),
-        "terminal_observed_jst": format_jst(record.get("terminal_observed_at")),
-        # A successful host contact is not progress: last_contact_at is the last successful
-        # status/refresh call and last_activity the host's own record of what the worker was
-        # doing (null when the host reported none, or before any contact was made).
-        "last_contact_at": record.get("last_contact_at"),
-        "last_contact_jst": format_jst(record.get("last_contact_at")),
-        "last_activity": record.get("last_activity"),
-        "terminal": str(record.get("status") or "") in TERMINAL_STATES,
-        "host_status": _host_status(record),
-        "message": _summary(record.get("message")),
-        # The continuation this dispatch rides, when Control Room reported one, and whether the
-        # whole chain has resolved. A single-turn dispatch reports no continuation and a terminal
-        # chain of one turn.
-        "continuation": _continuation_brief(record),
-        "chain_terminal": bool(record.get("chain_terminal")),
-    }
-
-
-def _status_payload(record, refresh_note=None, unreachable=False):
-    answer = str(record.get("answer") or "")
-    payload = _dispatch_brief(record)
-    # The refresh's own contact outcome decides host_status here (a terminal dispatch stays
-    # settled regardless); this is the one field that honestly reports an unreachable host.
-    payload["host_status"] = _host_status(record, unreachable=unreachable)
-    host_note = _host_note(payload["host_status"], record)
-    if host_note:
-        payload["host_note"] = host_note
-    payload.update({
-        "conversation_id": record.get("conversation_id"),
-        "session_id": record.get("session_id"),
-        "current_turn_id": record.get("current_turn_id") or record.get("session_id"),
-        "error": record.get("error"),
-    })
-    if answer.strip():
-        payload["answer"] = answer[:MAX_RESULT_PAGE]
-        if len(answer) > MAX_RESULT_PAGE:
-            payload["answer_truncated"] = True
-            payload["next"] = (f"lantern_worker_result dispatch_id={record.get('id')} "
-                               f"offset={MAX_RESULT_PAGE}")
-    if refresh_note:
-        payload["refresh_note"] = refresh_note
-    return payload
-
-
 def _resolve_or_error(dispatch_id):
     """Read-only id/prefix resolution. Returns ``(record, error_payload)``."""
     record, candidates = DISPATCHES.resolve(dispatch_id)
@@ -1426,14 +1255,16 @@ def _refresh_legacy_turn(record, turn):
     return DISPATCHES.get(record["id"]), None
 
 
-def _refresh_chain(record, head_turn, conversation_id):
-    """Settle one IDE dispatch from Control Room's continuation chain.
+def _chain_outcome(record, head_turn, conversation_id):
+    """Read one continuation chain and everything settling or steering it needs.
 
-    The dispatch is settled on the chain's last turn and only when that turn's ``terminal`` flag
-    is true: while a successor is pending, starting, started or itself unresolved, the dispatch
-    keeps running, so no notice and no result can fire on an intermediate turn. The stored result
-    is that last turn's report — never a checkpoint handoff — and a chain that ended because the
-    continuation failed is a failure carrying Control Room's message.
+    The walk uses Control Room's own link (each turn's ``continuation.sessionId``) and its
+    ``terminal`` flag, never a stage event or a state name. An outcome carries the last readable
+    turn, whether the walk reached a turn with no successor, that turn's own continuation
+    state/owner/message, the id the dispatch is following and the registry status its mapped state
+    means. Shared by the read that settles a dispatch and by steering: steering needs the last
+    turn's *own* state to tell a still-running turn from a finished one whose successor is armed
+    but not started, which the settled registry row alone cannot say.
     """
     chain, complete = _follow_chain(head_turn, conversation_id)
     last = chain[-1]
@@ -1441,8 +1272,6 @@ def _refresh_chain(record, head_turn, conversation_id):
     if not isinstance(continuation, dict):
         continuation = {}
     state = str(continuation.get("state") or "")
-    message = str(continuation.get("message") or "")[:2000] or None
-    current_turn_id = last.get("id") or record.get("session_id")
     owner = str(continuation.get("owner") or "") or record.get("continuation_owner")
     if not owner:
         # A settled successor carries no continuation of its own, but the dispatch still rode a
@@ -1453,20 +1282,42 @@ def _refresh_chain(record, head_turn, conversation_id):
             if isinstance(armed, dict) and armed.get("owner"):
                 owner = str(armed["owner"])
                 break
-    if not (complete and last.get("terminal")):
+    last_state = str(last.get("state") or "")
+    return {
+        "chain": chain, "complete": complete, "last": last,
+        "state": state, "owner": owner,
+        "message": str(continuation.get("message") or "")[:2000] or None,
+        "turn_id": last.get("id") or record.get("session_id"),
+        "last_state": last_state, "mapped_status": TURN_STATES.get(last_state),
+        "terminal": bool(last.get("terminal")),
+    }
+
+
+def _settle_chain(record, outcome):
+    """Settle one IDE dispatch from a read continuation chain (see ``_chain_outcome``).
+
+    The dispatch is settled on the chain's last turn and only when that turn's ``terminal`` flag
+    is true: while a successor is pending, starting, started or itself unresolved, the dispatch
+    keeps running, so no notice and no result can fire on an intermediate turn. The stored result
+    is that last turn's report — never a checkpoint handoff — and a chain that ended because the
+    continuation failed is a failure carrying Control Room's message.
+    """
+    last, state, owner = outcome["last"], outcome["state"], outcome["owner"]
+    message, current_turn_id = outcome["message"], outcome["turn_id"]
+    if not (outcome["complete"] and outcome["terminal"]):
         DISPATCHES.update(
             record["id"],
             status=("cancelling" if record["status"] == "cancelling" else "running"),
             current_turn_id=current_turn_id, continuation_state=state or None,
             continuation_owner=owner, continuation_message=message, chain_terminal=0)
-        if not complete:
+        if not outcome["complete"]:
             note = ("the continuation chain could not be read to its end; showing the stored "
                     "registry state until it can.")
         else:
             note = ("the continuation chain has not resolved yet; only the chain's last turn "
                     "becomes the stored result.")
         return DISPATCHES.get(record["id"]), note
-    status = TURN_STATES.get(str(last.get("state") or ""))
+    status = outcome["mapped_status"]
     if status is None:
         return record, (f"Control Room reports the chain's last turn as terminal in state "
                         f"'{last.get('state')}', which this registry does not map; showing the "
@@ -1490,6 +1341,11 @@ def _refresh_chain(record, head_turn, conversation_id):
     return DISPATCHES.get(record["id"]), None
 
 
+def _refresh_chain(record, head_turn, conversation_id):
+    """Settle one IDE dispatch from Control Room's continuation chain (see ``_settle_chain``)."""
+    return _settle_chain(record, _chain_outcome(record, head_turn, conversation_id))
+
+
 def _chain_pending(record):
     """Whether a finished-looking dispatch may still have a live successor to cancel.
 
@@ -1498,6 +1354,105 @@ def _chain_pending(record):
     terminal dispatch has nothing left to cancel.
     """
     return not record.get("chain_terminal") and continuation_capability() is True
+
+
+def _record_steer(dispatch_id, *, state, delivery, turn_id=None, reason=None):
+    """Store one steering attempt on the dispatch, state and delivery kept apart.
+
+    ``steer_state`` is what Control Room did with the request and ``steer_delivery`` whether the
+    text is confirmed to have landed in the live turn's input; they are separate columns because
+    acceptance is not delivery. The last attempt is what the row carries; nothing is invented for
+    an attempt that never reached the host (``steer_delivery`` ``not_attempted``).
+    """
+    if state not in STEER_STATES:
+        raise ValueError(f"unknown steer state {state!r}")
+    if delivery not in STEER_DELIVERIES:
+        raise ValueError(f"unknown steer delivery {delivery!r}")
+    DISPATCHES.update(
+        dispatch_id, steer_state=state, steer_delivery=delivery, steer_turn_id=turn_id,
+        steer_reason=(str(reason).strip()[:2000] or None) if reason else None,
+        steer_at=time.time())
+
+
+def _steer_refusal(record, reason, *, state="refused", turn_id=None):
+    """A refused steer, recorded on the dispatch and returned as an explicit payload.
+
+    ``delivery`` is ``not_attempted``: the request never reached a live turn, which is a different
+    fact from an accepted-but-unconfirmed steer. The reason names the one obstacle (terminal chain,
+    unknown id, unreachable host, unreadable chain, unstarted successor, withdrawn workspace,
+    refusing runtime) so a caller can act without guessing. ``refused`` is true for every state
+    but ``accepted``, and ``steer_state`` names which obstacle it was — including ``unsupported``,
+    a runtime that offers no mid-turn steering at all.
+    """
+    _record_steer(record["id"], state=state, delivery="not_attempted", turn_id=turn_id,
+                  reason=reason)
+    return {"id": record["id"], "status": record.get("status"),
+            "steer_state": state, "delivery": "not_attempted", "delivery_confirmed": False,
+            "refused": True, "turn_id": turn_id, "message": reason}
+
+
+def _steer_live_turn(record):
+    """The live turn an accepted steer must reach, or an explicit refusal.
+
+    Reads the turn Mercury is following, then — on a host that carries the continuation contract —
+    walks the chain and requires it to end on a turn that is itself still running. A finished
+    chain, a chain that could not be read to its end, a successor that is armed but not started and
+    a turn the host has no record of all refuse: every one of them would send the steer to a turn
+    that is not the running one, or to none, and nothing is ever redirected to another dispatch,
+    turn or workspace. Returns ``(record, live_turn_id, refusal)``.
+    """
+    conversation_id = record.get("conversation_id")
+    turn_id = record.get("current_turn_id") or record.get("session_id")
+    if not conversation_id or not turn_id:
+        return record, None, _steer_refusal(
+            record, "This dispatch records no Control Room conversation or turn, so no live turn "
+                    "can be contacted. No steering was sent.")
+    try:
+        turn = WORKER.turn(WORKER_MIND, conversation_id, turn_id, timeout=15)
+    except ControlRoomError as error:
+        return record, None, _steer_refusal(
+            record, f"Control Room could not be reached to read this dispatch's live turn "
+                    f"({error}); no steering was sent, and nothing was redirected.")
+    # The host answered: record the contact (and its own activity text) exactly as a status read
+    # does, so contact stays distinct from progress, then work from the row as it now stands.
+    DISPATCHES.note_contact(record["id"], activity=(turn or {}).get("activity"))
+    record = DISPATCHES.get(record["id"]) or record
+    if turn is None:
+        return record, None, _steer_refusal(
+            record, f"Control Room has no record of turn {turn_id} for this dispatch, so no live "
+                    "turn can be contacted. No steering was sent.")
+    if not carries_contract(turn):
+        record, _ = _refresh_legacy_turn(record, turn)
+        if record["status"] in TERMINAL_STATES:
+            return record, None, _steer_refusal(
+                record, f"This dispatch's worker turn is {record['status']}; there is no live turn "
+                        "to steer. No steering was sent.")
+        return record, turn.get("id") or turn_id, None
+    outcome = _chain_outcome(record, turn, conversation_id)
+    record, _ = _settle_chain(record, outcome)
+    if not outcome["complete"]:
+        return record, None, _steer_refusal(
+            record, "This dispatch's continuation chain could not be read to its end, so Mercury "
+                    "cannot tell which turn is live; refusing rather than steering a turn that may "
+                    "already be finished. No steering was sent.")
+    if outcome["mapped_status"] is not None or outcome["terminal"]:
+        if outcome["state"] in STEER_UNSTARTED:
+            return record, None, _steer_refusal(
+                record, f"This dispatch's last turn has finished and its continuation is "
+                        f"{outcome['state']}: the successor turn has not started, so there is no "
+                        "live turn to steer. No steering was sent.")
+        if outcome["terminal"]:
+            return record, None, _steer_refusal(
+                record, f"This dispatch's continuation chain has finished (turn "
+                        f"{outcome['turn_id']} in state '{outcome['last_state']}'); there is no "
+                        "live turn to steer. No steering was sent.")
+        # The chain's last turn has no successor to continue it yet the host has not flagged the
+        # chain terminal: the turn itself already finished, so there is nothing running to steer.
+        return record, None, _steer_refusal(
+            record, f"This dispatch's last turn has finished in state "
+                    f"'{outcome['last_state']}' and has no successor to continue it; there is no "
+                    "live turn to steer. No steering was sent.")
+    return record, outcome["turn_id"], None
 
 
 def _refresh_ide_dispatch(record):
@@ -1672,6 +1627,81 @@ def lantern_cancel(dispatch_id):
         return {"error": str(error)}
 
 
+def lantern_steer(dispatch_id, message):
+    """Send steering to the live turn of an active delegated assignment, by its original id.
+
+    The caller names the dispatch once — the id does not change across a rollover — and Mercury
+    walks Control Room's continuation chain to the turn running now, then posts to that turn's own
+    steer route. No new dispatch, conversation or worker turn is created: one dispatch keeps its
+    identity and a steer reaches the turn that is live.
+
+    Delivery is refused, never redirected. A finished chain, an unknown or ambiguous id, a live
+    turn the host cannot be reached for, a chain that cannot be read to its end, a successor that
+    is armed but not started, and a workspace Control Room no longer grants all stop here with a
+    specific reason; no other dispatch, turn, conversation or workspace is ever substituted.
+
+    Acceptance and delivery are distinct. A 2xx from Control Room's steer route means the host took
+    the request (``steer_state`` ``accepted``); the route sends no delivery receipt and exposes no
+    live-input read (see ``STEER_DELIVERY_NOTE``), so Mercury reports ``delivery`` ``unconfirmed``
+    and never claims the text landed. A runtime that does not support mid-turn steering is
+    ``unsupported``; nothing is queued as a substitute turn.
+    """
+    record, problem = _resolve_or_error(dispatch_id)
+    if problem is not None:
+        problem.update({"steer_state": "refused", "delivery": "not_attempted",
+                        "delivery_confirmed": False, "refused": True})
+        return problem
+    text = str(message or "").strip()
+    if not text:
+        return _steer_refusal(record, "Enter the steering message to send to this dispatch.")
+    if record["surface"] != "ide":
+        return _steer_refusal(
+            record, "Steering reaches the live turn of an IDE dispatch; the Workbench card route "
+                    "is synchronous and has no turn to steer. No steering was sent.")
+    if record["status"] in TERMINAL_STATES and not _chain_pending(record):
+        return _steer_refusal(
+            record, f"This dispatch is already {record['status']} and its chain has resolved; "
+                    "there is no live turn to steer. No steering was sent.")
+    record, live_turn, refusal = _steer_live_turn(record)
+    if refusal is not None:
+        return refusal
+    # Authorisation is the dispatch's own: the workspace it ran in must still be one Control Room
+    # grants, checked exactly as a new dispatch is, so a steer can never reach a workspace the
+    # caller could not dispatch to. A steer reaches a turn already running, so it creates no new
+    # core choice, and the Workbench (card) case is refused above.
+    try:
+        workspaces = SURFACES.workspaces()
+    except ControlRoomError as error:
+        return _steer_refusal(
+            record, f"Control Room's granted workspaces could not be read to authorise this steer "
+                    f"({error}); no steering was sent.")
+    target_workspace = record.get("workspace_id") or WORKER_WORKSPACE
+    if not any(row.get("id") == target_workspace for row in workspaces):
+        return _steer_refusal(
+            record, f"This dispatch ran in workspace {target_workspace}, which Control Room no "
+                    "longer grants; no steering was sent, and no other workspace was substituted.")
+    try:
+        result = WORKER.request("POST", f"/api/mycelia/{WORKER_MIND}/native/{live_turn}/steer",
+                                {"message": text}, timeout=30)
+    except ControlRoomError as error:
+        unsupported = "does not support mid-turn steering" in str(error)
+        reason = (f"The live runtime for turn {live_turn} does not offer mid-turn steering, so the "
+                  "steer was not delivered. Nothing was queued as a substitute turn."
+                  if unsupported else
+                  f"Control Room refused the steer for turn {live_turn} ({error}); nothing was "
+                  "delivered and nothing was redirected.")
+        return _steer_refusal(record, reason, state="unsupported" if unsupported else "refused",
+                              turn_id=live_turn)
+    _record_steer(record["id"], state="accepted", delivery="unconfirmed", turn_id=live_turn)
+    return {"id": record["id"], "status": record.get("status"),
+            "steer_state": "accepted", "delivery": "unconfirmed",
+            "delivery_confirmed": False, "refused": False, "turn_id": live_turn, "host": result,
+            "delivery_note": STEER_DELIVERY_NOTE,
+            "message": (f"Control Room accepted the steer for live turn {live_turn} of dispatch "
+                        f"{record['id']}; no new dispatch, conversation or turn was created. "
+                        "Delivery is unconfirmed: " + STEER_DELIVERY_NOTE)}
+
+
 def lantern_worker_notify(dispatch_id, origin_question):
     """Register one durable completion notification for *dispatch_id*.
 
@@ -1740,6 +1770,8 @@ def _run_internal_tool(name, arguments):
             result = lantern_result(args.get("dispatch_id", ""), args.get("offset", 0), args.get("length"))
         elif name == "lantern_worker_cancel":
             result = lantern_cancel(args.get("dispatch_id", ""))
+        elif name == "lantern_worker_steer":
+            result = lantern_steer(args.get("dispatch_id", ""), args.get("message", ""))
         elif name == "lantern_worker_notify":
             result = lantern_worker_notify(args.get("dispatch_id", ""), args.get("_origin_question"))
         elif name == "request_local_task":

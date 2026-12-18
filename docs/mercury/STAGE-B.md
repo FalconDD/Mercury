@@ -83,10 +83,14 @@ Known limits / next work after Stage B are superseded in part by
      a worker delegation.
    - `worker_memory_read` — read-only search of worker Mycelium via the
      existing worker Control Room memories route.
-   - `lantern_worker_start/status/cancel` — existing worker Control Room
-     routes: IDE `native/start`, `events`, `cancel`; Workbench `simple-chat`
-     run in a background thread. A dispatch id is returned immediately and
-     no polling loop is started; status is checked on demand.
+   - `lantern_worker_start/status/cancel/steer` — existing worker Control Room
+     routes: IDE `native/start`, `events`, `cancel`, `steer`; Workbench
+     `simple-chat` run in a background thread. A dispatch id is returned
+     immediately and no polling loop is started; status is checked on demand.
+     A steer names that dispatch's original id even after a Control Room
+     rollover, follows the continuation chain to the turn running now, and
+     creates no new dispatch, conversation or turn; the host's acceptance is
+     reported separately from delivery, which its steer route cannot confirm.
 
 No Control Room repository changes and no new Control Room endpoints were
 added. Mercury operational state (conversation map and dispatch records) is

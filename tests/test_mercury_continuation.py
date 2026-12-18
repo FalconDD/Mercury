@@ -389,7 +389,7 @@ class LegacyHostTests(_RegistryCase):
     """A Control Room without the continuation fields is read and driven exactly as before."""
 
     def test_a_start_never_asks_for_what_an_old_host_cannot_honour(self):
-        dispatch_id = self.dispatch()
+        self.dispatch()
         self.host.turns = _chain({"id": "t1", "state": "complete", "answer": "Done."})
         self.assertIs(proxy.continuation_capability(), False)
 
