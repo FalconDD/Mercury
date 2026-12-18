@@ -29,7 +29,7 @@ from uuid import uuid4
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, CoreSelectionStore
 from .dispatch_view import (MAX_RESULT_PAGE, TERMINAL_STATES, _dispatch_brief,
-                            _host_turn_completed_at, _status_payload)
+                            _host_turn_completed_at, _short_question, _status_payload)
 from .dispatch_events import EventSubscriptions, validate_lifecycle_kinds
 from .tool_surface import MERCURY_PROMPT, TOOLS, _HOST_CONTEXT_TOOLS
 from .history import format_jst, parse_timestamp
@@ -113,6 +113,15 @@ STEER_DELIVERY_NOTE = (
     "Control Room's steer route returns no delivery receipt and exposes no live-input read, so "
     "Mercury reports the host's acceptance and cannot confirm the text landed in the live turn's "
     "input.")
+# Answering a durable decision pause. A pause leaves the dispatch running with no result until the
+# user's own answer starts the one successor turn that continues the work; the outcome says exactly
+# what happened. ``answered`` started that successor, ``duplicate`` means Control Room already had
+# the decision answered and returned the same successor without starting a second, ``cancelled``
+# the pause was withdrawn, ``unavailable`` the host holds no pending decision with that id for this
+# dispatch, ``older_host`` the host carries no decision contract or answer route, and ``refused`` an
+# obstacle that stopped the request before the host saw it. Every value but ``answered``/
+# ``duplicate`` means this call started no turn, and nothing is ever invented or substituted.
+DECISION_OUTCOMES = ("answered", "duplicate", "cancelled", "unavailable", "older_host", "refused")
 # The assignment outcome a new dispatch asks the worker to state, so a finished
 # turn is never read as a successful assignment. The registry reads the label
 # line itself (_report_outcome); this text only asks the worker for it.
@@ -368,6 +377,18 @@ class Dispatches(EventSubscriptions):
                 # reads as never steered.
                 ("steer_state", "TEXT"), ("steer_delivery", "TEXT"),
                 ("steer_turn_id", "TEXT"), ("steer_at", "REAL"), ("steer_reason", "TEXT"),
+                # The durable decision-pause a dispatch is riding, when Control Room holds one.
+                # ``decision_id``/``decision_state``/``decision_question`` are the host's own
+                # ``pendingDecision`` fields; ``decision_turn_id`` is the paused turn the answer
+                # route is addressed by (the decision survives a successor, so the dispatch's
+                # ``current_turn_id`` alone cannot address it), ``decision_successor_id`` the one
+                # successor an answer started, ``decision_message`` Control Room's own reason text
+                # and ``decision_created_at`` the host's ISO stamp. Nullable and additive: a row
+                # written before this change reads as never paused, and nothing is back-filled.
+                ("decision_id", "TEXT"), ("decision_state", "TEXT"), ("decision_question", "TEXT"),
+                ("decision_turn_id", "TEXT"), ("decision_successor_id", "TEXT"),
+                ("decision_message", "TEXT"), ("decision_created_at", "TEXT"),
+                ("decision_at", "REAL"),
             ):
                 self._add_column(db, name, definition)
             db.execute("""CREATE TABLE IF NOT EXISTS host_capabilities(
@@ -1053,7 +1074,58 @@ def _chain_outcome(record, head_turn, conversation_id):
         "turn_id": last.get("id") or record.get("session_id"),
         "last_state": last_state, "mapped_status": TURN_STATES.get(last_state),
         "terminal": bool(last.get("terminal")),
+        # The host's own durable decision a paused turn is holding, or None. Carried verbatim from
+        # the turn row so the settle stores exactly what Control Room reports and no decision is
+        # ever synthesised from a state name.
+        "pending_decision": (last.get("pendingDecision")
+                             if isinstance(last.get("pendingDecision"), dict) else None),
     }
+
+
+def _decision_fields(record, outcome):
+    """The registry's decision columns for one chain read, or None to leave them as stored.
+
+    While a turn holds a pending decision the host's own fields are stored verbatim (its id,
+    state, question, the paused turn and the successor it names). When the recorded decision is no
+    longer pending — the host resolved it outside Mercury — it is reconciled honestly from the
+    chain by reading the PAUSED turn itself: a ``started`` continuation there is an answered
+    decision naming its one successor, and ``failed``/``cancelled`` or a terminal flag is a
+    cancellation carrying Control Room's own continuation message. Only the paused turn decides —
+    the PREDECESSOR turn keeps a ``started`` continuation of its own pointing at the paused turn,
+    so scanning the chain for any started continuation would name the wrong successor (or read an
+    answer where the host recorded a cancellation). Nothing is invented, and the columns are left
+    untouched for a dispatch that never held a decision or whose paused turn cannot be found.
+    """
+    pending = outcome["pending_decision"]
+    if pending:
+        return {"decision_id": pending.get("id"),
+                "decision_state": str(pending.get("state") or "pending"),
+                "decision_question": pending.get("question"),
+                "decision_turn_id": pending.get("turnId"),
+                "decision_successor_id": pending.get("successorId"),
+                "decision_message": pending.get("message"),
+                "decision_created_at": pending.get("createdAt"),
+                "decision_at": time.time()}
+    if str(record.get("decision_state") or "") not in ("pending", "starting"):
+        return None
+    paused_id = str(record.get("decision_turn_id") or "")
+    if not paused_id:
+        return None
+    for turn in outcome["chain"]:
+        if str(turn.get("id") or "") != paused_id:
+            continue
+        continuation = turn.get("continuation") if isinstance(turn.get("continuation"), dict) else {}
+        state = str(continuation.get("state") or "")
+        if state == "started" and continuation.get("sessionId"):
+            return {"decision_state": "answered",
+                    "decision_successor_id": str(continuation["sessionId"]),
+                    "decision_message": None, "decision_at": time.time()}
+        if state in ("failed", "cancelled") or turn.get("terminal"):
+            return {"decision_state": "cancelled",
+                    "decision_message": (str(continuation.get("message") or "").strip() or None),
+                    "decision_at": time.time()}
+        return None
+    return None
 
 
 def _settle_chain(record, outcome):
@@ -1067,15 +1139,23 @@ def _settle_chain(record, outcome):
     """
     last, state, owner = outcome["last"], outcome["state"], outcome["owner"]
     message, current_turn_id = outcome["message"], outcome["turn_id"]
+    decision = _decision_fields(record, outcome) or {}
     if not (outcome["complete"] and outcome["terminal"]):
         DISPATCHES.update(
             record["id"],
             status=("cancelling" if record["status"] == "cancelling" else "running"),
             current_turn_id=current_turn_id, continuation_state=state or None,
-            continuation_owner=owner, continuation_message=message, chain_terminal=0)
+            continuation_owner=owner, continuation_message=message, chain_terminal=0, **decision)
         if not outcome["complete"]:
             note = ("the continuation chain could not be read to its end; showing the stored "
                     "registry state until it can.")
+        elif outcome["pending_decision"]:
+            # A durable pause is a nonterminal hold on purpose: the dispatch stays running with no
+            # result until the user answers, and the hold is reported as exactly that.
+            question = _short_question(outcome["pending_decision"].get("question"))
+            note = ("the worker is waiting for the user's answer to a durable decision"
+                    + (f" ({question})" if question else "")
+                    + "; the dispatch stays running and stores no result until it is answered.")
         else:
             note = ("the continuation chain has not resolved yet; only the chain's last turn "
                     "becomes the stored result.")
@@ -1100,7 +1180,7 @@ def _settle_chain(record, outcome):
                       continuation_owner=owner, continuation_message=message, chain_terminal=1,
                       # The chain's last turn carries its own host completion time; update()
                       # records the first one and never overwrites a later refresh.
-                      executed_at=_host_turn_completed_at(last))
+                      executed_at=_host_turn_completed_at(last), **decision)
     return DISPATCHES.get(record["id"]), None
 
 
@@ -1465,6 +1545,189 @@ def lantern_steer(dispatch_id, message):
                         "Delivery is unconfirmed: " + STEER_DELIVERY_NOTE)}
 
 
+def _decision_refusal(record, decision_id, reason, *, state="refused", turn_id=None):
+    """An answer that started no successor, as an explicit payload carrying its own outcome.
+
+    ``refused`` is true for every such outcome — an obstacle before the host, a decision the host
+    already resolved, or none held at all — so a caller can tell a request that did nothing from one
+    that started a turn. Unlike a steer, nothing is written to the dispatch: the decision columns
+    hold Control Room's own pause state, and a local refusal must never overwrite what the host
+    reports. Returns the successor it already names when the host resolved the decision earlier.
+    """
+    return {"id": record["id"], "status": record.get("status"), "decision_id": decision_id,
+            "outcome": state, "refused": True, "turn_id": turn_id,
+            "successor_id": (record.get("decision_successor_id")
+                             if state in ("answered", "cancelled") else None),
+            "message": reason}
+
+
+def _paused_decision(record, decision_id):
+    """The paused turn holding *decision_id*, or an explicit refusal (see ``_decision_refusal``).
+
+    Reads the turn Mercury is following, walks Control Room's continuation chain to its end — the
+    paused turn carries no successor — and requires the host's own ``pendingDecision`` to name the
+    requested id. A host without the continuation contract, an unreachable host, a turn the host has
+    no record of, a chain that cannot be read to its end, a decision the host no longer holds
+    pending (answered or cancelled outside Mercury) and a decision this dispatch never held are each
+    reported as their own honest outcome. Returns ``(record, pending, refusal)``.
+    """
+    conversation_id = record.get("conversation_id")
+    turn_id = record.get("current_turn_id") or record.get("session_id")
+    if not conversation_id or not turn_id:
+        return record, None, _decision_refusal(
+            record, decision_id, "This dispatch records no Control Room conversation or turn, so no "
+                                 "paused decision can be found. No answer was sent.")
+    try:
+        turn = WORKER.turn(WORKER_MIND, conversation_id, turn_id, timeout=15)
+    except ControlRoomError as error:
+        return record, None, _decision_refusal(
+            record, decision_id, f"Control Room could not be reached to read this dispatch's "
+                                 f"decision ({error}); no answer was sent, and nothing was redirected.")
+    DISPATCHES.note_contact(record["id"], activity=(turn or {}).get("activity"))
+    record = DISPATCHES.get(record["id"]) or record
+    if turn is None:
+        return record, None, _decision_refusal(
+            record, decision_id, f"Control Room has no record of turn {turn_id} for this dispatch, "
+                                 "so no paused decision can be found. No answer was sent.")
+    if not carries_contract(turn):
+        return record, None, _decision_refusal(
+            record, decision_id, "This dispatch's host carries no durable-decision continuation "
+                                 "contract (its turn row has no pendingDecision), so there is no "
+                                 "answer route to use. No answer was sent.", state="older_host")
+    outcome = _chain_outcome(record, turn, conversation_id)
+    record, _ = _settle_chain(record, outcome)
+    if not outcome["complete"]:
+        return record, None, _decision_refusal(
+            record, decision_id, "This dispatch's continuation chain could not be read to its end, "
+                                 "so Mercury cannot tell which turn holds the decision; refusing "
+                                 "rather than answering a turn that may not hold it. No answer was "
+                                 "sent.")
+    pending = outcome["pending_decision"]
+    if pending and str(pending.get("id") or "") == decision_id:
+        held = str(pending.get("conversationId") or "")
+        if held and held != str(conversation_id):
+            return record, None, _decision_refusal(
+                record, decision_id, "Control Room's pending decision names a different conversation "
+                                     "than this dispatch, so it is not this dispatch's decision. No "
+                                     "answer was sent.")
+        return record, pending, None
+    if pending:
+        return record, None, _decision_refusal(
+            record, decision_id, f"Control Room holds a different pending decision "
+                                 f"({pending.get('id')}) for this dispatch, not {decision_id}; no "
+                                 "answer was sent for the one asked about.",
+            state="unavailable", turn_id=str(pending.get("turnId") or "") or None)
+    # The requested decision is no longer pending. Report what the chain honestly shows rather than
+    # answering a pause that is not there.
+    state = str(record.get("decision_state") or "")
+    if str(record.get("decision_id") or "") == decision_id and state == "answered":
+        successor = str(record.get("decision_successor_id") or "") or None
+        return record, None, _decision_refusal(
+            record, decision_id, "Control Room shows this decision as already answered and its one "
+                                 f"successor {successor or 'turn'} started; this call started "
+                                 "nothing.", state="answered")
+    if str(record.get("decision_id") or "") == decision_id and state == "cancelled":
+        return record, None, _decision_refusal(
+            record, decision_id, "Control Room shows this decision as cancelled, with no successor "
+                                 "to start; this call started nothing.", state="cancelled")
+    return record, None, _decision_refusal(
+        record, decision_id, f"Control Room holds no pending decision {decision_id} for this "
+                             "dispatch; no answer was sent.", state="unavailable")
+
+
+def lantern_answer_decision(dispatch_id, decision_id, answer, memory_grant=None):
+    """Answer the durable decision a paused Control Room turn is holding, by the dispatch's id.
+
+    A durable pause is Control Room's own: a checkpoint turn stops, seals its question, and the
+    dispatch stays running with no result. This posts the user's own answer — verbatim, never
+    polished, summarised or invented — to the paused turn's own answer route, named by the
+    dispatch's original id and the decision id the notice carried, and Control Room starts the one
+    successor turn that continues the work. No new dispatch, conversation or worker turn is created
+    by Mercury, and a dispatch with no such pending pause is refused with its own outcome rather
+    than answered.
+
+    The returned ``outcome`` (see ``DECISION_OUTCOMES``) is one honest fact, and ``refused`` is true
+    for everything but a fresh answer: a duplicate returns Control Room's already-started successor
+    without starting a second, and a decision already answered or cancelled outside Mercury is
+    reported as exactly that. Nothing is ever answered on the user's behalf.
+    """
+    record, problem = _resolve_or_error(dispatch_id)
+    if problem is not None:
+        problem.update({"decision_id": decision_id, "outcome": "refused", "refused": True})
+        return problem
+    # The answer is the user's own text and is sent exactly as given: whitespace, newlines and
+    # unicode are its content, not formatting. Only a blank answer — no user text at all — is
+    # refused, and nothing is ever substituted for it.
+    if not isinstance(answer, str) or not answer.strip():
+        return _decision_refusal(record, decision_id,
+                                 "Enter the answer to send to this paused decision; Mercury never "
+                                 "answers a decision itself.")
+    if record["surface"] != "ide":
+        return _decision_refusal(
+            record, decision_id, "Durable decision pauses are held on an IDE dispatch's "
+                                 "continuation turn; the Workbench card route is synchronous and "
+                                 "holds none. No answer was sent.")
+    record, paused, refusal = _paused_decision(record, decision_id)
+    if refusal is not None:
+        return refusal
+    paused_turn = str(paused.get("turnId") or "").strip()
+    if not paused_turn:
+        return _decision_refusal(record, decision_id,
+                                 "Control Room's pending decision names no paused turn, so its "
+                                 "answer route cannot be addressed. No answer was sent.")
+    # Authorisation is the dispatch's own, checked exactly as a new dispatch and a steer are: the
+    # workspace it ran in must still be one Control Room grants, so an answer can never reach a
+    # workspace the caller could not dispatch to. The bound workspace is never substituted.
+    try:
+        workspaces = SURFACES.workspaces()
+    except ControlRoomError as error:
+        return _decision_refusal(
+            record, decision_id, f"Control Room's granted workspaces could not be read to authorise "
+                                 f"this answer ({error}); no answer was sent.")
+    target_workspace = record.get("workspace_id") or WORKER_WORKSPACE
+    if not any(row.get("id") == target_workspace for row in workspaces):
+        return _decision_refusal(
+            record, decision_id, f"This dispatch ran in workspace {target_workspace}, which Control "
+                                 "Room no longer grants; no answer was sent, and no other workspace "
+                                 "was substituted.")
+    body = {"decisionId": decision_id, "answer": answer}
+    if isinstance(memory_grant, str) and memory_grant:
+        body["memoryGrant"] = memory_grant
+    try:
+        result = WORKER.request(
+            "POST", f"/api/mycelia/{WORKER_MIND}/native/{paused_turn}/answer", body, timeout=30)
+    except ControlRoomError as error:
+        if getattr(error, "status", None) == 404:
+            return _decision_refusal(
+                record, decision_id, f"Control Room has no answer route for turn {paused_turn} "
+                                     "(404): this host does not carry the durable decision-answer "
+                                     "API. No answer was sent.", state="older_host",
+                turn_id=paused_turn)
+        return _decision_refusal(
+            record, decision_id, f"Control Room refused the answer for decision {decision_id} "
+                                 f"({error}); nothing was sent and no successor was started.",
+            turn_id=paused_turn)
+    result = result if isinstance(result, dict) else {}
+    duplicate = bool(result.get("duplicate"))
+    successor = str(result.get("sessionId") or paused.get("successorId") or "").strip() or None
+    DISPATCHES.update(record["id"], decision_state="answered", decision_successor_id=successor,
+                      decision_message=None, decision_at=time.time(),
+                      current_turn_id=successor or record.get("current_turn_id"))
+    payload = {"id": record["id"], "status": record.get("status"), "decision_id": decision_id,
+               "outcome": "duplicate" if duplicate else "answered", "refused": duplicate,
+               "turn_id": paused_turn, "successor_id": successor, "host": result}
+    if duplicate:
+        payload["message"] = (
+            f"Control Room already had decision {decision_id} answered and returned its successor "
+            f"turn {successor or 'unknown'} without starting a second; no new turn was created.")
+    else:
+        payload["message"] = (
+            f"Control Room accepted the answer to decision {decision_id} and started successor turn "
+            f"{successor or 'unknown'} of dispatch {record['id']}; no new dispatch or conversation "
+            "was created.")
+    return payload
+
+
 def lantern_worker_notify(dispatch_id, origin_question, events=None):
     """Register one durable completion notification for *dispatch_id*.
 
@@ -1566,6 +1829,9 @@ def _run_internal_tool(name, arguments):
             result = lantern_cancel(args.get("dispatch_id", ""))
         elif name == "lantern_worker_steer":
             result = lantern_steer(args.get("dispatch_id", ""), args.get("message", ""))
+        elif name == "lantern_worker_answer_decision":
+            result = lantern_answer_decision(args.get("dispatch_id", ""), args.get("decision_id", ""),
+                                             args.get("answer"), args.get("memory_grant"))
         elif name == "lantern_worker_notify":
             result = lantern_worker_notify(args.get("dispatch_id", ""), args.get("_origin_question"),
                                            args.get("events"))

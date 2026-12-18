@@ -30,16 +30,20 @@ from __future__ import annotations
 import json
 import time
 
-# Control Room's closed lifecycle-event vocabulary. A subscription names only these; an unknown
-# value is refused with the allowed set, never silently dropped. The seven kinds and their shapes
-# are fixed by the host: checkpoint.accepted (state null, {"waitingForUser"}), checkpoint.
-# decision_requested (state null), continuation.started (the only kind setting succTurnId, detail
-# {"owner"}), continuation.failed (state "failed", detail {"reason", "restart"?}), steer.accepted
-# (state "accepted", detail {"pending"}), steer.delivered (state "injected") and steer.failed
-# (state = the outcome verbatim).
+# Control Room's closed lifecycle-event vocabulary, in the host's own order. A subscription names
+# only these; an unknown value is refused with the allowed set, never silently dropped. The kinds
+# and their shapes are fixed by the host: checkpoint.accepted (state null, {"waitingForUser"}),
+# checkpoint.decision_requested (state "awaiting_decision", detail {"decisionId", "question"}),
+# decision.answered (state "answered", succTurnId = the single successor, detail {"decisionId"}),
+# decision.cancelled (state "cancelled", detail {"decisionId", "reason"}), continuation.started
+# (the other kind setting succTurnId, detail {"owner"}), continuation.failed (state "failed",
+# detail {"reason", "restart"?}), steer.accepted (state "accepted", detail {"pending"}),
+# steer.delivered (state "injected") and steer.failed (state = the outcome verbatim).
 LIFECYCLE_KINDS = (
     "checkpoint.accepted",
     "checkpoint.decision_requested",
+    "decision.answered",
+    "decision.cancelled",
     "continuation.started",
     "continuation.failed",
     "steer.accepted",

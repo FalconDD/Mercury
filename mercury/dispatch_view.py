@@ -35,6 +35,11 @@ def _summary(message, limit=200):
     return ""
 
 
+def _short_question(question, limit=200):
+    """A one-line rendering of a decision's question for a plain note (whitespace collapsed)."""
+    return " ".join(str(question or "").split())[:limit]
+
+
 def _execution_state(status):
     """Transport/execution state: did the worker process or turn run and produce a result?"""
     status = str(status or "")
@@ -115,6 +120,35 @@ def _continuation_brief(record):
             "owner": owner,
             "message": record.get("continuation_message") or None,
             "current_turn_id": record.get("current_turn_id") or record.get("session_id")}
+
+
+def _pending_decision_brief(record):
+    """The durable decision this dispatch holds, or None when it never held one.
+
+    The fields are Control Room's own — its decision id, state, question, the paused turn and the
+    one successor an answer started — plus, once resolved, the outcome Mercury recorded from the
+    chain. ``awaiting_decision`` (on the brief) is the one fact that says the hold is live; a
+    decision whose state is ``answered`` or ``cancelled`` is history, kept so a later read does not
+    have to guess what happened.
+    """
+    decision_id = record.get("decision_id")
+    if not decision_id:
+        return None
+    return {
+        "id": decision_id,
+        "state": record.get("decision_state"),
+        "question": record.get("decision_question"),
+        # The paused turn the answer route is addressed by, and the one successor an answer
+        # started (both Control Room's own ids; a successor is a turn of this same dispatch).
+        "turn_id": record.get("decision_turn_id"),
+        "successor_id": record.get("decision_successor_id"),
+        "message": record.get("decision_message") or None,
+        # The host's ISO stamp of when the pause was created, and when Mercury last read it.
+        "created_at": record.get("decision_created_at"),
+        "created_at_jst": format_jst(record.get("decision_created_at")),
+        "at": record.get("decision_at"),
+        "at_jst": format_jst(record.get("decision_at")),
+    }
 
 
 def _host_turn_completed_at(turn):
@@ -209,6 +243,11 @@ def _dispatch_brief(record):
         # chain of one turn.
         "continuation": _continuation_brief(record),
         "chain_terminal": bool(record.get("chain_terminal")),
+        # The durable decision-pause this dispatch is holding, when Control Room holds one, and
+        # the one fact that says the hold is live: a paused dispatch stays running and terminal is
+        # never true for it, so a holder shows awaiting_decision while its state is still pending.
+        "pending_decision": _pending_decision_brief(record),
+        "awaiting_decision": str(record.get("decision_state") or "") in ("pending", "starting"),
         # The last steering attempt, when a steer was ever sent or refused: the host's own
         # acceptance state and, separately, whether delivery to the live turn is confirmed (a
         # refusal the host never saw reads as ``not_attempted``, never as delivery).

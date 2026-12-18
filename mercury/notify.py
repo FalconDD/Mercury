@@ -171,7 +171,35 @@ def lifecycle_notice_text(record, event):
         if detail.get("waitingForUser"):
             line += "; waitingForUser: true"
     elif kind == "checkpoint.decision_requested":
+        # A durable pause: the host holds the sealed checkpoint until the user answers. The
+        # decision id and question are the host's own detail, and the answer tool is named because
+        # this notice exists to be acted on — no answer is ever invented here.
+        decision_id = _trim(detail.get("decisionId"), 64)
+        question = _trim(detail.get("question"), 300)
         line = "the worker requested a decision"
+        if decision_id:
+            line += f"; decisionId: {decision_id}"
+        if question:
+            line += f"; question: {question}"
+        if decision_id:
+            line += (f"; answer it with lantern_worker_answer_decision dispatch_id={dispatch_id} "
+                     f"decision_id={decision_id} answer=<your answer>")
+    elif kind == "decision.answered":
+        decision_id = _trim(detail.get("decisionId"), 64)
+        successor = _trim(event.get("succTurnId"), 64)
+        line = "decision answered; its single successor started"
+        if decision_id:
+            line += f"; decisionId: {decision_id}"
+        if successor:
+            line += f"; successor turn: {successor}"
+    elif kind == "decision.cancelled":
+        decision_id = _trim(detail.get("decisionId"), 64)
+        reason = _trim(detail.get("reason"))
+        line = "decision cancelled; no successor will run"
+        if decision_id:
+            line += f"; decisionId: {decision_id}"
+        if reason:
+            line += f"; reason: {reason}"
     elif kind == "continuation.started":
         owner = _trim(detail.get("owner"))
         line = "continuation started" + (f"; owner: {owner}" if owner else "")
