@@ -19,15 +19,80 @@ from mercury.local_tasks import MercuryTaskService
 
 
 def _insert(db_path, dispatch_id, *, surface="ide", status="running", answer=None,
-            message="task", session_id=None, created=None, core_id="core-1"):
+            message="task", session_id=None, conversation_id=None, created=None, core_id="core-1"):
     now = created if created is not None else time.time()
     with sqlite3.connect(db_path) as db:
         db.execute(
             "INSERT INTO dispatches(id,surface,status,worker_mind,conversation_id,session_id,"
             "message,answer,error,created,updated,core_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (dispatch_id, surface, status, "mind", None, session_id, message, answer, None,
+            (dispatch_id, surface, status, "mind", conversation_id, session_id, message, answer, None,
              now, now, core_id),
         )
+
+
+CARD = {"id": "worker-card-1", "name": "Worker Core", "provider": "openai-compatible",
+        "cli": "oh-my-pi", "model": "m"}
+
+
+class FakeWorkerHost:
+    """A Control Room worker host: granted workspaces, agent runtimes and turn rows.
+
+    ``request`` serves only the configuration and start endpoints; anything else
+    (notably the ``/native/<id>/events`` event stream the registry used to read)
+    is a test failure, so a test can prove which path the capture took.
+    """
+
+    def __init__(self, *, workspaces=None, runtimes=None, turns=None,
+                 failure=None, turn_failure=None):
+        self.workspaces = ([{"id": proxy.WORKER_WORKSPACE, "name": "mercury"}]
+                           if workspaces is None else workspaces)
+        self.runtimes = ([{"id": "oh-my-pi", "name": "oh-my-pi", "available": True}]
+                         if runtimes is None else runtimes)
+        self.turns = turns or {}
+        self.failure = failure
+        self.turn_failure = turn_failure
+        self.paths = []
+        self.questions = []
+
+    def request(self, method, path, body=None, timeout=None):
+        self.paths.append((method, path))
+        if self.failure is not None:
+            raise self.failure
+        if path == "/api/workspaces":
+            return {"workspaces": self.workspaces}
+        if path == "/api/ide-runtimes":
+            return {"runtimes": self.runtimes}
+        if path.endswith("/native/start"):
+            self.questions.append(body.get("question"))
+            return {"sessionId": "s-1", "conversationId": "c-1"}
+        raise AssertionError(f"unexpected worker request {method} {path}")
+
+    def turn(self, mind_id, conversation_id, turn_id, timeout=30):
+        self.paths.append(("TURN", conversation_id))
+        if self.turn_failure is not None:
+            raise self.turn_failure
+        if self.failure is not None:
+            raise self.failure
+        return self.turns.get((conversation_id, turn_id))
+
+    def simple_chat(self, mind_id, preset_id, question, conversation_id=None, remember=False):
+        self.paths.append(("CHAT", preset_id))
+        self.questions.append(question)
+        return {"conversationId": conversation_id or "chat-1", "reply": "ok"}
+
+    def started(self):
+        return [path for _, path in self.paths if path.endswith("/native/start")]
+
+
+def _long_report(pages=3):
+    lines = []
+    for page in range(pages):
+        lines.append(f"## Page {page + 1}")
+        for index in range(60):
+            lines.append(f"[{page:02d}:{index:03d}] " + "x" * 120)
+    lines.append("Café ✓ — § round-trip")
+    lines.append("Outcome: success")
+    return "\n".join(lines)
 
 
 class DispatchRegistryTests(unittest.TestCase):
@@ -97,7 +162,8 @@ class DispatchRegistryTests(unittest.TestCase):
         self.assertIn("No dispatch matches", proxy.lantern_result("nope")["error"])
 
     def test_status_reads_while_worker_is_busy_or_ide_occupied(self):
-        dispatch_id = self.registry.create(surface="ide", message="delegated", session_id="session-1")
+        dispatch_id = self.registry.create(surface="ide", message="delegated",
+                                           session_id="session-1", conversation_id="conv-1")
         with patch.object(proxy.WORKER, "request",
                           side_effect=ControlRoomError(409, "The IDE workspace is occupied by an active turn.")):
             result = proxy.lantern_status(dispatch_id)
@@ -112,8 +178,8 @@ class DispatchRegistryTests(unittest.TestCase):
         self.assertEqual(listing["count"], 1)
         self.assertEqual(fetched["total_length"], 0)
 
-    def test_terminal_dispatch_reads_never_call_the_worker(self):
-        dispatch_id = self.registry.create(surface="ide", message="done", session_id="session-2")
+    def test_terminal_dispatch_without_turn_ids_is_a_registry_read(self):
+        dispatch_id = self.registry.create(surface="ide", message="done")
         self.registry.update(dispatch_id, status="completed", answer="finished")
         with patch.object(proxy.WORKER, "request",
                           side_effect=AssertionError("a read must not touch the worker")):
@@ -368,6 +434,292 @@ class StatusCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Read probe", reply)
         self.assertIn("Delegated tasks", reply)
         self.assertIn(dispatch_id, reply)
+
+
+class CapabilityValidationTests(unittest.TestCase):
+    """A dispatch is admitted for the target named, or refused with what it can do."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.registry = proxy.Dispatches(Path(tmp.name) / "dispatch.sqlite3")
+        patcher = patch.object(proxy, "DISPATCHES", self.registry)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.host = FakeWorkerHost()
+        for target, value in (("WORKER", self.host), ("SURFACES", proxy.Surfaces(self.host)),
+                              ("_resolve_worker_card", lambda core=None: CARD)):
+            patcher = patch.object(proxy, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _settle(self, dispatch_id, timeout=5.0):
+        """Wait out the workbench route's background thread before teardown.
+
+        The synchronous card chat runs in its own thread, so a test that starts
+        one must not tear the registry down while that thread still writes.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            record = self.registry.get(dispatch_id)
+            if record["status"] != "running":
+                return record
+            time.sleep(0.01)
+        self.fail("the workbench dispatch never left the running state")
+
+    def test_workbench_refuses_repository_shell_and_git_work_before_any_inference(self):
+        for capability in ("repository_edit", "shell", "git"):
+            with self.subTest(capability=capability):
+                result = proxy.lantern_start("Do the work", surface="workbench", requires=[capability])
+                self.assertNotIn("dispatch_id", result)
+                self.assertEqual(result["surface"], "workbench")
+                self.assertEqual(result["missing"], [capability])
+                self.assertEqual(result["capabilities"], ["research"])
+                self.assertIn(f"workbench surface cannot {capability}", result["error"])
+                self.assertIn("Nothing was started", result["error"])
+        # Nothing was created and no worker was ever asked to run a turn.
+        self.assertEqual(self.registry.list(), [])
+        self.assertEqual(self.host.questions, [])
+        self.assertEqual(self.host.started(), [])
+
+    def test_explicitly_capable_targets_are_admitted(self):
+        ide = proxy.lantern_start("Edit the repository", surface="ide",
+                                  requires=["repository_edit", "shell", "git"])
+        self.assertEqual(ide["surface"], "ide")
+        self.assertEqual(self.registry.get(ide["dispatch_id"])["surface"], "ide")
+        self.assertEqual(len(self.host.started()), 1)
+
+        workbench = proxy.lantern_start("Read the design notes", surface="workbench", requires=["research"])
+        self.assertEqual(workbench["surface"], "workbench")
+        settled = self._settle(workbench["dispatch_id"])
+        self.assertEqual(settled["surface"], "workbench")
+        self.assertEqual(settled["status"], "completed")
+        self.assertEqual(settled["answer"], "ok")
+
+    def test_refusal_never_reroutes_to_another_surface(self):
+        result = proxy.lantern_start("Edit the repository", surface="workbench", requires=["repository_edit"])
+        self.assertIn("error", result)
+        self.assertNotIn("dispatch_id", result)
+        self.assertEqual(self.registry.list(), [])
+        # The caller's surface is reported back, and no other target was started.
+        self.assertEqual(result["surface"], "workbench")
+        self.assertEqual(self.host.started(), [])
+        self.assertEqual(self.host.questions, [])
+
+    def test_ide_refused_when_the_workspace_or_runtime_is_not_available(self):
+        ungranted = FakeWorkerHost(workspaces=[{"id": "other", "name": "Other"}])
+        with patch.object(proxy, "SURFACES", proxy.Surfaces(ungranted)):
+            result = proxy.lantern_start("Edit the repository", surface="ide", requires=["repository_edit"])
+        self.assertEqual(result["missing"], ["repository_edit"])
+        self.assertIn("not granted", result["note"])
+        self.assertEqual(result["capabilities"], [])
+
+        unavailable = FakeWorkerHost(runtimes=[{"id": "oh-my-pi", "name": "oh-my-pi", "available": False}])
+        with patch.object(proxy, "SURFACES", proxy.Surfaces(unavailable)):
+            result = proxy.lantern_start("Edit the repository", surface="ide", requires=["repository_edit"])
+        self.assertEqual(result["capabilities"], [])
+        self.assertIn("unavailable", result["note"])
+        self.assertEqual(self.registry.list(), [])
+        self.assertEqual(self.host.started(), [])
+
+    def test_capability_declaration_is_required_and_closed(self):
+        missing = proxy.lantern_start("Do the work", surface="workbench")
+        self.assertIn("requires", missing["error"])
+        unknown = proxy.lantern_start("Do the work", surface="workbench", requires=["telepathy"])
+        self.assertIn("Unknown required capability", unknown["error"])
+        self.assertNotIn("dispatch_id", unknown)
+        self.assertEqual(self.registry.list(), [])
+
+    def test_surface_report_comes_from_control_room_configuration(self):
+        report = proxy.lantern_surfaces()
+        surfaces = {row["surface"]: row for row in report["surfaces"]}
+        self.assertEqual(surfaces["workbench"]["capabilities"], ["research"])
+        self.assertEqual(surfaces["ide"]["capabilities"],
+                         ["research", "repository_edit", "shell", "git"])
+        self.assertEqual(surfaces["ide"]["workspace"]["id"], proxy.WORKER_WORKSPACE)
+        self.assertEqual(surfaces["ide"]["core"]["name"], CARD["name"])
+        self.assertEqual(report["required_capabilities"], list(proxy.REQUIRED_CAPABILITIES))
+
+        with patch.object(proxy, "SURFACES", proxy.Surfaces(FakeWorkerHost(workspaces=[]))):
+            report = json.loads(proxy._run_internal_tool("lantern_worker_surfaces", {}))
+        surfaces = {row["surface"]: row for row in report["surfaces"]}
+        self.assertEqual(surfaces["ide"]["capabilities"], [])
+        self.assertIn("not granted", surfaces["ide"]["note"])
+
+
+class ResultCaptureTests(unittest.TestCase):
+    """The stored artefact is the worker's whole report, captured before presentation."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.registry = proxy.Dispatches(Path(tmp.name) / "dispatch.sqlite3")
+        patcher = patch.object(proxy, "DISPATCHES", self.registry)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.dispatch_id = self.registry.create(surface="ide", message="long assignment",
+                                                session_id="s-1", conversation_id="c-1")
+
+    def test_long_report_round_trips_byte_identically_through_pagination(self):
+        report = _long_report()
+        self.assertGreater(len(report), proxy.MAX_RESULT_PAGE * 2)
+        host = FakeWorkerHost(turns={("c-1", "s-1"): {"state": "complete", "answer": report, "error": None}})
+        with patch.object(proxy.WORKER, "turn", host.turn):
+            status = proxy.lantern_status(self.dispatch_id)
+            stored = self.registry.get(self.dispatch_id)["answer"]
+            self.assertEqual(stored.encode("utf-8"), report.encode("utf-8"))
+            self.assertEqual(status["status"], "completed")
+            self.assertEqual(status["execution"], "succeeded")
+            self.assertEqual(status["assignment"], "succeeded")
+            self.assertEqual(status["result_length"], len(report))
+            # The inline view is a bounded presentation of the stored whole.
+            self.assertEqual(status["answer"], report[:proxy.MAX_RESULT_PAGE])
+            self.assertTrue(status["answer_truncated"])
+
+            pages, offset = [], 0
+            while True:
+                raw = proxy._run_internal_tool("lantern_worker_result",
+                                               {"dispatch_id": self.dispatch_id, "offset": offset})
+                self.assertLess(len(raw), proxy.MAX_TOOL_RESULT)
+                self.assertNotIn("[truncated]", raw)
+                page = json.loads(raw)
+                self.assertEqual(page["total_length"], len(report))
+                pages.append(page["text"])
+                if not page["has_more"]:
+                    break
+                offset = page["offset"] + page["length"]
+        self.assertGreaterEqual(len(pages), 3)
+        self.assertEqual("".join(pages), report)
+
+    def test_running_turn_is_never_captured_as_the_result(self):
+        host = FakeWorkerHost(turns={("c-1", "s-1"): {"state": "running", "answer": "half a sen",
+                                                      "error": None}})
+        with patch.object(proxy.WORKER, "turn", host.turn):
+            status = proxy.lantern_status(self.dispatch_id)
+        self.assertEqual(status["status"], "running")
+        self.assertIsNone(self.registry.get(self.dispatch_id)["answer"])
+        self.assertEqual(status["result_length"], 0)
+        self.assertFalse(status["result_available"])
+        self.assertIn("still running", status["refresh_note"])
+        self.assertEqual(proxy.lantern_result(self.dispatch_id)["total_length"], 0)
+        # The event stream is never the source: only Control Room's turn row is.
+        self.assertNotIn("/events", "".join(path for _, path in host.paths))
+
+    def test_turn_row_missing_or_unreachable_is_a_note_not_a_failure(self):
+        host = FakeWorkerHost()
+        with patch.object(proxy.WORKER, "turn", host.turn):
+            absent = proxy.lantern_status(self.dispatch_id)
+        self.assertEqual(absent["id"], self.dispatch_id)
+        self.assertEqual(absent["status"], "running")
+        self.assertIn("no record of this turn", absent["refresh_note"])
+
+        busy = FakeWorkerHost(turn_failure=ControlRoomError(409, "The IDE workspace is occupied."))
+        with patch.object(proxy.WORKER, "turn", busy.turn):
+            occupied = proxy.lantern_status(self.dispatch_id)
+        self.assertEqual(occupied["status"], "running")
+        self.assertIsNone(occupied.get("error"))
+        self.assertIn("live refresh unavailable", occupied["refresh_note"])
+
+    def test_finished_dispatch_is_reconciled_with_the_whole_turn_row(self):
+        report = _long_report()
+        # What the old event-stream capture stored: the report's tail, its head
+        # dropped by the 256-event window — the historical 7be0301 row's shape.
+        self.registry.update(self.dispatch_id, status="completed", answer=report[1000:])
+        host = FakeWorkerHost(turns={("c-1", "s-1"): {"state": "complete", "answer": report, "error": None}})
+        with patch.object(proxy.WORKER, "turn", host.turn):
+            status = proxy.lantern_status(self.dispatch_id)
+            stored = self.registry.get(self.dispatch_id)["answer"]
+            fetched = proxy.lantern_result(self.dispatch_id)
+        self.assertEqual(stored.encode("utf-8"), report.encode("utf-8"))
+        self.assertEqual(status["status"], "completed")
+        self.assertEqual(status["assignment"], "succeeded")
+        self.assertEqual(fetched["total_length"], len(report))
+        self.assertEqual(fetched["text"].encode("utf-8"),
+                         report[:proxy.MAX_RESULT_PAGE].encode("utf-8"))
+
+    def test_finished_dispatch_read_survives_an_unreachable_host(self):
+        self.registry.update(self.dispatch_id, status="completed", answer="stored report")
+        busy = FakeWorkerHost(turn_failure=ControlRoomError(503, "Control Room is unreachable."))
+        with patch.object(proxy.WORKER, "turn", busy.turn):
+            status = proxy.lantern_status(self.dispatch_id)
+        self.assertEqual(status["status"], "completed")
+        self.assertEqual(status["answer"], "stored report")
+        self.assertIn("live refresh unavailable", status["refresh_note"])
+        # List and paginated result stay registry-only reads.
+        with patch.object(proxy.WORKER, "turn",
+                          side_effect=AssertionError("a registry read must not touch the host")):
+            self.assertEqual(proxy.lantern_dispatches()["count"], 1)
+            self.assertEqual(proxy.lantern_result(self.dispatch_id)["text"], "stored report")
+
+    def test_historical_queries_stay_available_while_a_turn_runs(self):
+        historical = self.registry.create(surface="ide", message="older task",
+                                          session_id="s-0", conversation_id="c-0")
+        self.registry.update(historical, status="completed", answer=_long_report())
+        busy = FakeWorkerHost(turn_failure=ControlRoomError(409, "The IDE workspace is occupied."))
+        with patch.object(proxy.WORKER, "turn", busy.turn), \
+             patch.object(proxy, "_resolve_worker_card", return_value=CARD), \
+             patch.object(proxy, "SURFACES", proxy.Surfaces(busy)):
+            listing = proxy.lantern_dispatches()
+            active = proxy.lantern_status(self.dispatch_id)
+            done = proxy.lantern_status(historical)
+            page = proxy.lantern_result(historical, offset=0, length=1000)
+            report = proxy.lantern_surfaces()
+        self.assertEqual(listing["count"], 2)
+        self.assertEqual(active["status"], "running")
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(page["total_length"], len(_long_report()))
+        self.assertEqual({row["surface"] for row in report["surfaces"]}, {"workbench", "ide"})
+
+
+class OutcomeMarkerTests(unittest.TestCase):
+    """A finished turn is never read as a successful assignment."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.registry = proxy.Dispatches(Path(tmp.name) / "dispatch.sqlite3")
+        patcher = patch.object(proxy, "DISPATCHES", self.registry)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_new_dispatch_instructs_the_worker_to_end_with_the_marker(self):
+        host = FakeWorkerHost()
+        with patch.object(proxy, "WORKER", host), \
+             patch.object(proxy, "SURFACES", proxy.Surfaces(host)), \
+             patch.object(proxy, "_resolve_worker_card", lambda core=None: CARD):
+            started = proxy.lantern_start("Fix the parser", surface="ide", requires=["repository_edit"])
+            question = self.registry.get(started["dispatch_id"])["message"]
+        self.assertEqual(question, host.questions[0])
+        self.assertIn("Outcome: success", question)
+        self.assertIn("Outcome: failed", question)
+
+    def test_marker_distinguishes_success_failure_and_no_report(self):
+        cases = {
+            "Done.\n\nOutcome: success": ("succeeded", "succeeded"),
+            "Outcome: failed - no evidence found": ("succeeded", "failed"),
+            "Here is a plain report with no marker.": ("succeeded", "unreported"),
+        }
+        for answer, (execution, assignment) in cases.items():
+            with self.subTest(answer=answer):
+                dispatch_id = self.registry.create(surface="workbench", message="commissioned work")
+                self.registry.update(dispatch_id, status="completed", answer=answer)
+                status = proxy.lantern_status(dispatch_id)
+                self.assertEqual(status["execution"], execution)
+                self.assertEqual(status["assignment"], assignment)
+                # The marker line stays part of the stored report.
+                self.assertEqual(self.registry.get(dispatch_id)["answer"], answer)
+
+    def test_captured_turn_report_keeps_its_marker_for_the_registry(self):
+        dispatch_id = self.registry.create(surface="ide", message="commissioned work",
+                                           session_id="s-1", conversation_id="c-1")
+        host = FakeWorkerHost(turns={("c-1", "s-1"): {
+            "state": "complete", "answer": "Worked through it.\n\nOutcome: failed - two tests still red",
+            "error": None}})
+        with patch.object(proxy.WORKER, "turn", host.turn):
+            status = proxy.lantern_status(dispatch_id)
+        self.assertEqual(status["execution"], "succeeded")
+        self.assertEqual(status["assignment"], "failed")
+        self.assertIn("two tests still red", self.registry.get(dispatch_id)["answer"])
 
 
 if __name__ == "__main__":

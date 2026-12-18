@@ -118,6 +118,21 @@ class ControlRoomClient:
         path = f"/api/mycelia/{mind_id}/simple-chat/{preset_id}?conversationId={conversation_id}"
         return self.request("GET", path)
 
+    def conversation(self, mind_id: str, conversation_id: str, timeout: int = 30):
+        return self.request("GET", f"/api/mycelia/{mind_id}/conversations/{conversation_id}",
+                            timeout=timeout)
+
+    def turn(self, mind_id: str, conversation_id: str, turn_id: str, timeout: int = 30):
+        """One turn of a conversation, or None when the host has no record of it yet.
+
+        The turn row is the host's own record of the exchange: its state, and the
+        whole final answer the runtime captured before any presentation.
+        """
+        for turn in self.conversation(mind_id, conversation_id, timeout=timeout).get("turns") or []:
+            if isinstance(turn, dict) and turn.get("id") == turn_id:
+                return turn
+        return None
+
     def memory_access_check(self, preset_id: str):
         return self.request("POST", "/api/memory-access/check", {"presetId": preset_id})
 
