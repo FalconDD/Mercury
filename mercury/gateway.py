@@ -83,6 +83,57 @@ def _review_service(runner):
     return service
 
 
+def _notify_service(runner):
+    service = getattr(runner, "_mercury_notifier", None)
+    if service is None:
+        from .notify import MercuryNotifier
+        service = MercuryNotifier()
+        runner._mercury_notifier = service
+    return service
+
+
+def _notifier_origin(source):
+    """The originating conversation's identity, read from the verified inbound source.
+
+    The host captures this itself so a notice can only ever go back to the conversation that
+    asked; it is never taken from model-supplied tool arguments.
+    """
+    platform = getattr(source, "platform", None)
+    return {
+        "platform": getattr(platform, "value", None) or str(platform or ""),
+        "chat_id": str(getattr(source, "chat_id", "") or ""),
+        "thread_id": str(getattr(source, "thread_id", "") or ""),
+        "scope_id": str(getattr(source, "scope_id", "") or ""),
+        "user_id": str(getattr(source, "user_id", "") or ""),
+        "profile": str(getattr(source, "profile", "") or ""),
+    }
+
+
+async def _notify_turn_claim(runner, reply, text, thread_key, source, result):
+    """Bind this turn's completion-notification requests to the conversation that asked.
+
+    The requests themselves were recorded by the proxy process while the model ran the turn; the
+    host adds the origin here, delivers immediately for a dispatch that ended in the meantime, and
+    leaves the wait to the notifier's inference-free sweep. Never a turn, never a queued message.
+    """
+    try:
+        conversation_uid = ""
+        if isinstance(result, dict):
+            conversation_uid = str(result.get("conversationUid") or result.get("conversationId") or "")
+        await _notify_service(runner).bind_requests(
+            runner, question=text, thread_key=thread_key, origin=_notifier_origin(source),
+            conversation_uid=conversation_uid)
+    except Exception:
+        logger.exception("Mercury completion-notification binding failed after chat turn")
+    return reply
+
+
+def spawn_mercury_notifier(runner):
+    """Start the host's completion-notification sweep (Mercury chat gateways only, zero inference)."""
+    notifier = _notify_service(runner)
+    runner._spawn_supervised(lambda: notifier.watch(runner), "mercury_notify_watcher")
+
+
 def _recover_review_job(runner):
     """Resume a review job whose worker died with the host (its thread does not survive)."""
     try:
@@ -465,5 +516,6 @@ async def handle_mercury_event(runner, event, source):
                 )
     except Exception:
         logger.exception("Mercury local-task request handling failed after chat turn")
+    reply = await _notify_turn_claim(runner, reply, text, thread_key, source, result)
     reply += chat.provenance_footer(host_answer)
     return reply

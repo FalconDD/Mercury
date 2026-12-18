@@ -1647,6 +1647,11 @@ class GatewayStartupMixin:
         if not is_pool_unclaimed():
             self._start_owner_watchers()
         self._spawn_supervised(self._drain_control_watcher, "drain_control_watcher")
+        if os.environ.get("MERCURY_CHAT_ENABLED", "").strip() == "1":
+            # Mercury's completion-notification sweep: inference-free, and the reconciler that
+            # delivers watches which ended while the gateway was down (mercury/notify.py).
+            from mercury.gateway import spawn_mercury_notifier
+            spawn_mercury_notifier(self)
 
     def _start_owner_watchers(self: Any) -> None:
         """Owner-only watchers belong here: a warm claim calls this without rerunning startup."""
