@@ -36,6 +36,10 @@ WORKER_ROOT = Path(os.environ.get("MERCURY_WORKER_ROOT", HOME / ".local/share/co
 WORKER_PORT = int(os.environ.get("MERCURY_WORKER_PORT", "8765"))
 PERSONAL_PORT = int(os.environ.get("MERCURY_PERSONAL_PORT", "8877"))
 WORKER_MIND = os.environ.get("MERCURY_WORKER_MIND", "2369150e28ed41c6b5573cfcf77e6896")
+# The workspace a dispatch runs in when the caller names none: the surface binding's own
+# implicit default. A dispatch may name another workspace Control Room granted, and then that
+# explicit choice — not this default — is what runs and what the registry records. This is
+# never used as a fallback for a refused selection.
 WORKER_WORKSPACE = os.environ.get("MERCURY_WORKER_WORKSPACE", "9e3cdbc3392e109be211035a")
 SKILLS_CONFIG = HOME / ".local/share/mercury/config.json"
 
@@ -112,7 +116,10 @@ MERCURY_PROMPT = (
     "Every lantern_worker_start must declare the capabilities the task needs in requires; a task "
     "needing repository editing, shell execution or Git is refused up front when the surface you "
     "named cannot do it, and a refused dispatch is never rerouted — name a capable surface "
-    "yourself or narrow the task. request_local_task only "
+    "yourself or narrow the task. An IDE dispatch may name the workspace to run in through "
+    "workspace (exact id or name from lantern_worker_surfaces; a selection that is not exactly one "
+    "granted workspace is refused, prefixes are not accepted, and the bound workspace is never "
+    "substituted). request_local_task only "
     "when Andi explicitly commissions a genuinely "
     "local maintenance task in Mercury's disposable local workspace. A successful skill invocation "
     "NEVER requires a skill edit: learning from an experience belongs in Mycelium with no procedural "
@@ -214,12 +221,13 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "lantern_worker_start",
-            "description": "Dispatch an agreed task to a Control Room worker. Returns a dispatch id; the worker owns execution and runs independently of this conversation. The task's required capabilities are validated against the named surface before anything starts; a task the surface cannot do is refused with what it can do, and the dispatch is never rerouted to another surface, core or workspace.",
+            "description": "Dispatch an agreed task to a Control Room worker. Returns a dispatch id; the worker owns execution and runs independently of this conversation. The named workspace and the task's required capabilities are validated against Control Room's own configuration before anything starts; a task the target cannot do is refused with what it can do, and the dispatch is never rerouted to another surface, core or workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message": {"type": "string"},
                     "surface": {"type": "string", "enum": ["workbench", "ide"], "description": "The surface to run on, named explicitly: workbench is Control Room's card chat (research; no workspace), ide is a turn inside a granted workspace (repository editing, shell, Git)."},
+                    "workspace": {"type": "string", "description": "Optional explicit Control Room workspace for an IDE task, by exact id or name (lantern_worker_surfaces lists the granted workspaces). Omit to use the surface binding's bound workspace. A value that is not exactly one granted workspace is refused — the bound workspace is never substituted and prefixes are not accepted."},
                     "requires": {"type": "array", "items": {"type": "string", "enum": ["research", "repository_edit", "shell", "git"]}, "description": "The capabilities this task actually needs; [] for a research-only task. Required: a task needing repository editing, shell or Git is refused up front on a surface that cannot do it."},
                     "conversation_id": {"type": "string"},
                     "core": {"type": "string", "description": "Optional explicit worker core card name or id; omit to use the selected worker core."},
@@ -232,7 +240,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "lantern_worker_status",
-            "description": "One Mercury worker dispatch's state from the operational dispatch registry, read-only and independent of any worker or IDE activity. Returns execution state (did the worker turn run), the worker's own reported assignment outcome, and whether a result is stored. The dispatch id may be a unique prefix; an ambiguous prefix returns the candidates instead of guessing.",
+            "description": "One Mercury worker dispatch's state from the operational dispatch registry, read-only and independent of any worker or IDE activity. Returns execution state (did the worker turn run), the worker's own reported assignment outcome, the workspace it ran in (id and name; null for a record written before workspaces were recorded), and whether a result is stored. The dispatch id may be a unique prefix; an ambiguous prefix returns the candidates instead of guessing.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -247,7 +255,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "lantern_worker_dispatches",
-            "description": "List recent Mercury worker dispatches from the operational dispatch registry (read-only): id, surface, core, state, outcome, timestamps and whether a result is stored. Use this to find a dispatch id before fetching its result.",
+            "description": "List recent Mercury worker dispatches from the operational dispatch registry (read-only): id, surface, core, the workspace it ran in, state, outcome, timestamps and whether a result is stored. Use this to find a dispatch id before fetching its result.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -368,11 +376,14 @@ class Surfaces:
     * The IDE channel is a native turn inside a workspace Control Room granted and
       driven by an agent runtime Control Room can launch there, so it can edit
       that repository and run its commands — exactly while that workspace is
-      granted and that runtime is available, which Control Room reports.
+      granted and that runtime is available, which Control Room reports. A dispatch
+      names the granted workspace it runs in, or leaves it implicit and gets the
+      surface binding's bound default.
 
     This class only reports and validates. It never chooses a surface, core or
     workspace: a dispatch is admitted for the target the caller named, or refused
-    with what that target can actually do right now.
+    with what that target can actually do right now. ``select`` resolves an
+    explicit workspace choice and never falls back to the bound one.
     """
 
     def __init__(self, client, *, workspace_id=WORKER_WORKSPACE):
@@ -383,6 +394,49 @@ class Surfaces:
         """Control Room's granted workspace directories (id and name)."""
         rows = self.client.request("GET", "/api/workspaces", timeout=30).get("workspaces") or []
         return [row for row in rows if isinstance(row, dict) and row.get("id")]
+
+    @staticmethod
+    def as_selection(row):
+        """One granted row as the (id, name) pair the registry records and refusals list."""
+        return {"id": row["id"], "name": str(row.get("name") or row["id"])}
+
+    def select(self, value, *, workspaces=None):
+        """Resolve an explicit workspace selection to exactly one granted workspace.
+
+        Accepted forms are an exact workspace id and an exact name (compared without
+        case): prefixes are NOT accepted, so nothing is ever guessed from a partial
+        value. A value that matches more than one granted workspace, or none, is
+        refused with the whole granted list — this never falls back to the bound
+        workspace. Returns ``(workspace, None)`` or ``(None, refusal_payload)``.
+        """
+        value = str(value or "").strip()
+        rows = self.workspaces() if workspaces is None else workspaces
+        granted = [self.as_selection(row) for row in rows]
+        if not granted:
+            return None, {
+                "error": f"Control Room has granted no workspaces, so '{value}' cannot be selected. "
+                         "Nothing was started.",
+                "selection": value, "granted_workspaces": granted,
+            }
+        chosen = next((row for row in granted if row["id"] == value), None)
+        if chosen is None:
+            folded = value.casefold()
+            named = [row for row in granted if row["name"].casefold() == folded]
+            if len(named) > 1:
+                return None, {
+                    "error": f"Ambiguous workspace selection '{value}': {len(named)} granted "
+                             "workspaces share that name. Use the exact workspace id.",
+                    "selection": value, "candidates": named, "granted_workspaces": granted,
+                }
+            chosen = named[0] if named else None
+        if chosen is None:
+            return None, {
+                "error": f"No Control Room workspace is named or identified by '{value}'. Give a "
+                         "granted workspace exactly by id or by name (prefixes are not accepted). "
+                         "Nothing was started and the bound workspace was not substituted.",
+                "selection": value, "granted_workspaces": granted,
+            }
+        return chosen, None
 
     def runtimes(self):
         """Control Room's agent runtimes, as it declares them."""
@@ -395,8 +449,13 @@ class Surfaces:
         wanted.discard("")
         return next((row for row in runtimes if row["id"] in wanted), None)
 
-    def describe(self, surface, card=None, *, workspaces=None, runtimes=None):
-        """One surface's real reach now: capabilities, channel, workspace, runtime."""
+    def describe(self, surface, card=None, *, workspaces=None, runtimes=None, workspace_id=None):
+        """One surface's real reach now: capabilities, channel, workspace, runtime.
+
+        ``workspace_id`` names the granted workspace a dispatch targets; omitted, it is
+        the binding's bound workspace. The id always comes from the caller — this never
+        picks a workspace — and an id Control Room has not granted yields no capability.
+        """
         surface = str(surface or "").strip().lower()
         if surface == "workbench":
             return {
@@ -409,11 +468,12 @@ class Surfaces:
             raise ControlRoomError(400, f"Unknown worker surface '{surface}'.")
         workspaces = self.workspaces() if workspaces is None else workspaces
         runtimes = self.runtimes() if runtimes is None else runtimes
-        granted = next((row for row in workspaces if row["id"] == self.workspace_id), None)
+        wanted = str(workspace_id or self.workspace_id)
+        granted = next((row for row in workspaces if row["id"] == wanted), None)
         runtime = self._runtime_for(card, runtimes)
         capabilities, note = [], ""
         if granted is None:
-            note = (f"Control Room has not granted workspace {self.workspace_id}; "
+            note = (f"Control Room has not granted workspace {wanted}; "
                     f"granted workspaces: {_workspace_names(workspaces)}.")
         elif runtime is None:
             note = (f"Control Room has no agent runtime for card "
@@ -447,6 +507,7 @@ class Surfaces:
             described["core"] = {"id": card.get("id"), "name": card.get("name")}
             surfaces.append(described)
         return {"surfaces": surfaces, "workspaces": workspaces,
+                "bound_workspace": self.workspace_id,
                 "required_capabilities": list(REQUIRED_CAPABILITIES),
                 "source": "Control Room configuration (/api/workspaces, /api/ide-runtimes, /api/core-presets)"}
 
@@ -485,20 +546,29 @@ class Dispatches:
             dispatch_columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatches)")}
             if "core_id" not in dispatch_columns:
                 db.execute("ALTER TABLE dispatches ADD COLUMN core_id TEXT")
+            # Additive and safe on an existing database: a row written before this change keeps
+            # NULL here and reads as unassigned. It is never back-filled with the bound workspace,
+            # which such a dispatch never named.
+            if "workspace_id" not in dispatch_columns:
+                db.execute("ALTER TABLE dispatches ADD COLUMN workspace_id TEXT")
+            if "workspace_name" not in dispatch_columns:
+                db.execute("ALTER TABLE dispatches ADD COLUMN workspace_name TEXT")
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=8)
         db.row_factory = sqlite3.Row
         return db
 
-    def create(self, *, surface, message, conversation_id=None, session_id=None, core_id=None):
+    def create(self, *, surface, message, conversation_id=None, session_id=None, core_id=None,
+               workspace_id=None, workspace_name=None):
         dispatch_id = uuid4().hex
         now = time.time()
         with self.lock, self._connect() as db:
             db.execute(
-                "INSERT INTO dispatches(id,surface,status,worker_mind,conversation_id,session_id,message,created,updated,core_id) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (dispatch_id, surface, "running", WORKER_MIND, conversation_id, session_id, message[:12000], now, now, core_id),
+                "INSERT INTO dispatches(id,surface,status,worker_mind,conversation_id,session_id,message,"
+                "created,updated,core_id,workspace_id,workspace_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (dispatch_id, surface, "running", WORKER_MIND, conversation_id, session_id,
+                 message[:12000], now, now, core_id, workspace_id, workspace_name),
             )
         return dispatch_id
 
@@ -771,12 +841,12 @@ def lantern_surfaces():
         return {"error": str(error)}
 
 
-def _capability_problem(surface, requires, card):
+def _capability_problem(surface, requires, card, *, workspace_id=None, workspaces=None):
     """Refuse a dispatch the named surface cannot do, before any inference starts.
 
-    Validation only: it admits or refuses the surface the caller named and never
-    chooses another one. A task needing repository editing, shell execution or Git
-    is refused here when the target cannot reach it, with what that surface can
+    Validation only: it admits or refuses the surface and workspace the caller named
+    and never chooses another one. A task needing repository editing, shell execution
+    or Git is refused here when the target cannot reach it, with what that surface can
     actually do and how the caller can make the target capable.
     """
     if requires is None:
@@ -797,7 +867,7 @@ def _capability_problem(surface, requires, card):
         return {"error": f"Unknown required capability '{unknown[0]}'. Known capabilities: "
                          f"{', '.join(REQUIRED_CAPABILITIES)}. Nothing was started."}
     try:
-        reach = SURFACES.describe(surface, card)
+        reach = SURFACES.describe(surface, card, workspace_id=workspace_id, workspaces=workspaces)
     except ControlRoomError as error:
         return {"error": f"Could not read {surface} capabilities from Control Room ({error}); "
                          f"nothing was started."}
@@ -810,7 +880,7 @@ def _capability_problem(surface, requires, card):
     else:
         fix = ("Grant that workspace in Control Room or choose a core card bound to an available "
                "agent runtime, then dispatch again.")
-    return {
+    payload = {
         "error": f"The {surface} surface cannot {', '.join(missing)}: {reach['note']} Nothing was "
                  f"started, and no other surface, core or workspace was chosen for you. {fix}",
         "surface": surface,
@@ -821,9 +891,13 @@ def _capability_problem(surface, requires, card):
         "runtime": reach.get("runtime"),
         "note": reach["note"],
     }
+    if workspaces is not None:
+        payload["granted_workspaces"] = [Surfaces.as_selection(row) for row in workspaces]
+    return payload
 
 
-def lantern_start(message, surface="workbench", conversation_id=None, core=None, requires=None):
+def lantern_start(message, surface="workbench", conversation_id=None, core=None, requires=None,
+                  workspace=None):
     question = _worker_question(message)
     surface = (surface or "workbench").strip().lower()
     if surface not in ("workbench", "ide"):
@@ -832,11 +906,30 @@ def lantern_start(message, surface="workbench", conversation_id=None, core=None,
         card = _resolve_worker_card(core)
     except ControlRoomError as error:
         return {"error": str(error)}
-    problem = _capability_problem(surface, requires, card)
-    if problem is not None:
-        return problem
     if surface == "ide":
-        body = {"workspaceId": WORKER_WORKSPACE, "presetId": card["id"], "question": question}
+        # Read the granted set once, at call time, and use it both to resolve the
+        # caller's explicit choice and to validate the target. A selection is refused,
+        # never substituted with the bound workspace.
+        try:
+            workspaces = SURFACES.workspaces()
+        except ControlRoomError as error:
+            return {"error": f"Could not read Control Room's granted workspaces ({error}); "
+                             f"nothing was started."}
+        selection = str(workspace or "").strip()
+        if selection:
+            selected, refusal = SURFACES.select(selection, workspaces=workspaces)
+            if refusal is not None:
+                return refusal
+            target, workspace_name = selected["id"], selected["name"]
+        else:
+            target = WORKER_WORKSPACE
+            row = next((r for r in workspaces if r["id"] == WORKER_WORKSPACE), None)
+            workspace_name = str(row.get("name") or WORKER_WORKSPACE) if row else None
+        problem = _capability_problem(surface, requires, card, workspace_id=target,
+                                      workspaces=workspaces)
+        if problem is not None:
+            return problem
+        body = {"workspaceId": target, "presetId": card["id"], "question": question}
         if conversation_id:
             body["conversationId"] = conversation_id
         try:
@@ -845,9 +938,24 @@ def lantern_start(message, surface="workbench", conversation_id=None, core=None,
             return {"error": str(error)}
         sid, cid = result.get("sessionId"), result.get("conversationId")
         dispatch_id = DISPATCHES.create(surface="ide", message=question, conversation_id=cid,
-                                        session_id=sid, core_id=card["id"])
+                                        session_id=sid, core_id=card["id"],
+                                        workspace_id=target, workspace_name=workspace_name)
         return {"dispatch_id": dispatch_id, "surface": "ide", "status": "running",
-                "conversation_id": cid, "session_id": sid, "card": card["name"], "core_id": card["id"]}
+                "conversation_id": cid, "session_id": sid, "card": card["name"],
+                "core_id": card["id"], "workspace": {"id": target, "name": workspace_name}}
+    if str(workspace or "").strip():
+        refusal = {"error": "The workbench surface runs Control Room's card chat with no workspace, "
+                            "so it cannot run in one. Nothing was started; the bound workspace was not "
+                            "substituted.",
+                   "selection": str(workspace).strip()}
+        try:  # the refusal stands on its own; listing the granted set is best effort
+            refusal["granted_workspaces"] = [Surfaces.as_selection(row) for row in SURFACES.workspaces()]
+        except ControlRoomError:
+            pass
+        return refusal
+    problem = _capability_problem(surface, requires, card)
+    if problem is not None:
+        return problem
     # Workbench card chat is synchronous in Control Room. Run the established
     # route in its own thread so Mercury can keep chatting; only a dispatch
     # record lives here, not a polling loop.
@@ -943,10 +1051,16 @@ def _assignment_state(outcome):
 def _dispatch_brief(record):
     answer = str(record.get("answer") or "")
     outcome = _report_outcome(answer)
+    workspace_id = record.get("workspace_id")
     return {
         "id": record.get("id"),
         "surface": record.get("surface"),
         "core_id": record.get("core_id"),
+        # The workspace the dispatch actually ran in, as resolved when it was dispatched.
+        # A record written before this was recorded names none and reads as unknown; it is
+        # never back-filled with the bound workspace.
+        "workspace": ({"id": workspace_id, "name": record.get("workspace_name") or workspace_id}
+                      if workspace_id else None),
         "status": record.get("status"),
         "execution": _execution_state(record.get("status")),
         "outcome": outcome,
@@ -1095,8 +1209,10 @@ def dispatch_status_text(limit=5):
     for record in records:
         brief = _dispatch_brief(record)
         outcome = brief["outcome"] if brief["assignment"] != "unreported" else "outcome unreported"
+        workspace = brief["workspace"]
         lines.append(
-            f"- {brief['id']} {brief['surface']} core={brief['core_id'] or '-'} "
+            f"- {brief['id']} {brief['surface']} "
+            f"core={brief['core_id'] or '-'} ws={workspace['name'] if workspace else 'unreported'} "
             f"{brief['status']}/{brief['assignment']} ({outcome}) "
             f"result={'yes' if brief['result_available'] else 'no'}"
             + (f" — {brief['message'][:80]}" if brief["message"] else "")
@@ -1179,7 +1295,8 @@ def _run_internal_tool(name, arguments):
             result = lantern_surfaces()
         elif name == "lantern_worker_start":
             result = lantern_start(args.get("message", ""), args.get("surface", "workbench"),
-                                   args.get("conversation_id"), args.get("core"), args.get("requires"))
+                                   args.get("conversation_id"), args.get("core"), args.get("requires"),
+                                   args.get("workspace"))
         elif name == "lantern_worker_status":
             result = lantern_status(args.get("dispatch_id", ""), refresh=args.get("refresh", True))
         elif name == "lantern_worker_dispatches":

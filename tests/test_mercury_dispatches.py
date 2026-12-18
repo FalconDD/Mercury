@@ -53,6 +53,7 @@ class FakeWorkerHost:
         self.turn_failure = turn_failure
         self.paths = []
         self.questions = []
+        self.bodies = []
 
     def request(self, method, path, body=None, timeout=None):
         self.paths.append((method, path))
@@ -64,6 +65,7 @@ class FakeWorkerHost:
             return {"runtimes": self.runtimes}
         if path.endswith("/native/start"):
             self.questions.append(body.get("question"))
+            self.bodies.append(body)
             return {"sessionId": "s-1", "conversationId": "c-1"}
         raise AssertionError(f"unexpected worker request {method} {path}")
 
@@ -720,6 +722,177 @@ class OutcomeMarkerTests(unittest.TestCase):
         self.assertEqual(status["execution"], "succeeded")
         self.assertEqual(status["assignment"], "failed")
         self.assertIn("two tests still red", self.registry.get(dispatch_id)["answer"])
+
+
+class WorkspaceSelectionTests(unittest.TestCase):
+    """An IDE dispatch may name the workspace it runs in; the choice is validated or refused.
+
+    The granted set is read from Control Room at call time, so the same workspace may be
+    named by its exact id or its exact name — and nothing else is ever substituted.
+    """
+
+    # The three workspaces Control Room granted in the observed deployment, by id and name.
+    CONTROL_ROOM = {"id": "d568a805f6db99783c068393", "name": "Control-Room"}
+    MERCURY = {"id": "0720230b2835776086d526ca", "name": "mercury"}
+    SANCTUARY = {"id": "9e3cdbc3392e109be211035a", "name": "Sanctuary"}
+    GRANTED = [CONTROL_ROOM, MERCURY, SANCTUARY]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.registry = proxy.Dispatches(Path(tmp.name) / "dispatch.sqlite3")
+        patcher = patch.object(proxy, "DISPATCHES", self.registry)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.host = FakeWorkerHost(workspaces=list(self.GRANTED))
+        for target, value in (("WORKER", self.host), ("SURFACES", proxy.Surfaces(self.host)),
+                              ("_resolve_worker_card", lambda core=None: CARD)):
+            patcher = patch.object(proxy, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _start(self, workspace=None, requires=("repository_edit",)):
+        return proxy.lantern_start("Edit the repository", surface="ide",
+                                  requires=list(requires), workspace=workspace)
+
+    def test_selection_by_exact_name_and_id_runs_there_and_is_recorded(self):
+        named = self._start(self.SANCTUARY["name"])
+        self.assertEqual(named["workspace"], {"id": self.SANCTUARY["id"], "name": self.SANCTUARY["name"]})
+        self.assertEqual(self.host.bodies[-1]["workspaceId"], self.SANCTUARY["id"])
+        record = self.registry.get(named["dispatch_id"])
+        self.assertEqual(record["workspace_id"], self.SANCTUARY["id"])
+        self.assertEqual(record["workspace_name"], self.SANCTUARY["name"])
+
+        by_id = self._start(self.MERCURY["id"])
+        self.assertEqual(self.host.bodies[-1]["workspaceId"], self.MERCURY["id"])
+        record = self.registry.get(by_id["dispatch_id"])
+        self.assertEqual((record["workspace_id"], record["workspace_name"]),
+                         (self.MERCURY["id"], self.MERCURY["name"]))
+
+        # Both are exposed by the listing and by single-dispatch status.
+        listing = {row["id"]: row["workspace"] for row in proxy.lantern_dispatches()["dispatches"]}
+        self.assertEqual(listing[by_id["dispatch_id"]], {"id": self.MERCURY["id"], "name": "mercury"})
+        self.assertEqual(proxy.lantern_status(by_id["dispatch_id"], refresh=False)["workspace"],
+                         {"id": self.MERCURY["id"], "name": "mercury"})
+        self.assertEqual(proxy.lantern_result(by_id["dispatch_id"])["workspace"],
+                         {"id": self.MERCURY["id"], "name": "mercury"})
+
+    def test_unknown_selection_is_refused_with_the_granted_list_and_never_substituted(self):
+        for value in ("nope", "merc"):  # prefixes are not accepted
+            with self.subTest(value=value):
+                result = self._start(value)
+                self.assertIn("error", result)
+                self.assertNotIn("dispatch_id", result)
+                self.assertEqual(result["granted_workspaces"], self.GRANTED)
+                self.assertIn(self.CONTROL_ROOM["id"], result["error"] + json.dumps(result))
+        self.assertEqual(self.registry.list(), [])
+        self.assertEqual(self.host.started(), [])
+        self.assertEqual(self.host.bodies, [])
+
+    def test_ambiguous_name_is_refused_with_candidates(self):
+        twin = {"id": "ws-twin", "name": "mercury"}
+        host = FakeWorkerHost(workspaces=list(self.GRANTED) + [twin])
+        with patch.object(proxy, "WORKER", host), patch.object(proxy, "SURFACES", proxy.Surfaces(host)):
+            result = self._start("mercury")
+        self.assertIn("Ambiguous", result["error"])
+        self.assertEqual({row["id"] for row in result["candidates"]},
+                         {self.MERCURY["id"], "ws-twin"})
+        self.assertEqual(result["granted_workspaces"], list(self.GRANTED) + [twin])
+        self.assertEqual(self.registry.list(), [])
+        self.assertEqual(host.started(), [])
+
+    def test_selection_on_a_surface_with_no_workspace_is_refused(self):
+        result = proxy.lantern_start("Read the notes", surface="workbench", requires=["research"],
+                                     workspace=self.MERCURY["name"])
+        self.assertIn("no workspace", result["error"])
+        self.assertNotIn("dispatch_id", result)
+        self.assertEqual(result["granted_workspaces"], self.GRANTED)
+        self.assertEqual(self.registry.list(), [])
+        self.assertEqual(self.host.questions, [])
+
+    def test_capability_mismatch_with_a_selection_is_refused_not_substituted(self):
+        unavailable = FakeWorkerHost(workspaces=list(self.GRANTED),
+                                     runtimes=[{"id": "oh-my-pi", "name": "oh-my-pi", "available": False}])
+        with patch.object(proxy, "SURFACES", proxy.Surfaces(unavailable)):
+            result = self._start(self.CONTROL_ROOM["name"])
+        self.assertEqual(result["missing"], ["repository_edit"])
+        # The refusal reports the target the caller chose, never the bound workspace.
+        self.assertEqual(result["workspace"], self.CONTROL_ROOM)
+        self.assertIn("unavailable", result["note"])
+        self.assertEqual(result["granted_workspaces"], self.GRANTED)
+        self.assertNotIn("dispatch_id", result)
+        self.assertEqual(unavailable.started(), [])
+        self.assertEqual(self.registry.list(), [])
+
+    def test_no_selection_keeps_the_bound_workspace_and_names_it(self):
+        host = FakeWorkerHost()  # grants only the bound workspace
+        with patch.object(proxy, "WORKER", host), patch.object(proxy, "SURFACES", proxy.Surfaces(host)):
+            started = self._start(None)
+        self.assertEqual(host.bodies[0]["workspaceId"], proxy.WORKER_WORKSPACE)
+        record = self.registry.get(started["dispatch_id"])
+        self.assertEqual(record["workspace_id"], proxy.WORKER_WORKSPACE)
+        self.assertEqual(record["workspace_name"], "mercury")
+
+    def test_the_tool_plumbs_the_selection_and_enumerates_the_granted_set(self):
+        surfaces = json.loads(proxy._run_internal_tool("lantern_worker_surfaces", {}))
+        self.assertEqual(surfaces["workspaces"], self.GRANTED)
+        self.assertEqual(surfaces["bound_workspace"], proxy.WORKER_WORKSPACE)
+        started = json.loads(proxy._run_internal_tool("lantern_worker_start", {
+            "message": "Edit the repository", "surface": "ide",
+            "requires": ["repository_edit"], "workspace": self.CONTROL_ROOM["id"]}))
+        self.assertEqual(self.host.bodies[-1]["workspaceId"], self.CONTROL_ROOM["id"])
+        self.assertEqual(self.registry.get(started["dispatch_id"])["workspace_name"], "Control-Room")
+
+    def test_workspace_stays_visible_while_the_worker_is_busy(self):
+        busy = FakeWorkerHost(workspaces=list(self.GRANTED),
+                              turn_failure=ControlRoomError(409, "The IDE workspace is occupied."))
+        with patch.object(proxy, "WORKER", busy), patch.object(proxy, "SURFACES", proxy.Surfaces(busy)):
+            started = self._start(self.CONTROL_ROOM["name"])
+            status = proxy.lantern_status(started["dispatch_id"])
+        self.assertIn("live refresh unavailable", status["refresh_note"])
+        self.assertEqual(status["workspace"], {"id": self.CONTROL_ROOM["id"], "name": "Control-Room"})
+
+
+class WorkspacePersistenceTests(unittest.TestCase):
+    """The registry change is additive on an existing database; old rows stay unassigned."""
+
+    def test_legacy_rows_read_as_unassigned_and_are_never_back_filled(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db_path = Path(tmp.name) / "dispatch.sqlite3"
+        registry = proxy.Dispatches(db_path)
+        _insert(db_path, "e" * 32, surface="ide", status="completed", message="old task")
+        record = registry.get("e" * 32)
+        self.assertIsNone(record["workspace_id"])
+        self.assertIsNone(record["workspace_name"])
+        with patch.object(proxy, "DISPATCHES", registry):
+            brief = proxy.lantern_dispatches()["dispatches"][0]
+            status = proxy.lantern_status("e" * 32, refresh=False)
+            text = proxy.dispatch_status_text()
+        self.assertIsNone(brief["workspace"])
+        self.assertIsNone(status["workspace"])
+        self.assertIn("ws=unreported", text)
+
+    def test_existing_database_gains_the_columns_without_losing_rows(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db_path = Path(tmp.name) / "legacy.sqlite3"
+        with sqlite3.connect(db_path) as db:  # the pre-change schema, without workspace columns
+            db.execute("""CREATE TABLE dispatches(
+                id TEXT PRIMARY KEY, surface TEXT NOT NULL, status TEXT NOT NULL,
+                worker_mind TEXT, conversation_id TEXT, session_id TEXT,
+                message TEXT, answer TEXT, error TEXT, created REAL, updated REAL, core_id TEXT)""")
+            db.execute("INSERT INTO dispatches(id,surface,status,message,created,updated,core_id) "
+                       "VALUES('legacy','ide','completed','kept',1.0,1.0,'core-1')")
+        registry = proxy.Dispatches(db_path)
+        with registry._connect() as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatches)")}
+        self.assertLessEqual({"workspace_id", "workspace_name"}, columns)
+        legacy = registry.get("legacy")
+        self.assertEqual(legacy["message"], "kept")
+        self.assertIsNone(legacy["workspace_id"])
+        created = registry.create(surface="ide", message="new", workspace_id="ws-1", workspace_name="One")
+        self.assertEqual(registry.get(created)["workspace_name"], "One")
 
 
 if __name__ == "__main__":
