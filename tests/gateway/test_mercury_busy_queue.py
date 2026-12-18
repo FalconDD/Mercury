@@ -380,13 +380,13 @@ class MercuryQueuedInputSurvivesRestartTest(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(any("Queued for the next turn" in c for c in delivered_first),
                                     delivered_first)
                     rows = _queue_rows(db)
-                    self.assertEqual([row["text"] for row in rows], ["second"])
-                    self.assertEqual(rows[0]["thread_key"], self._thread())
-                    self.assertEqual(rows[0]["message_id"], "m-2")
-                    self.assertEqual(rows[0]["user_id"], "busy-queue-user")
-                    self.assertEqual([f["name"] for f in json.loads(rows[0]["files_json"])],
+                    self.assertEqual([row["text"] for row in rows], ["first", "second"])
+                    self.assertEqual([row["status"] for row in rows], ["started", "queued"])
+                    self.assertEqual(rows[1]["thread_key"], self._thread())
+                    self.assertEqual(rows[1]["message_id"], "m-2")
+                    self.assertEqual(rows[1]["user_id"], "busy-queue-user")
+                    self.assertEqual([f["name"] for f in json.loads(rows[1]["files_json"])],
                                      ["shot.png"])
-                    self.assertEqual(rows[0]["status"], "queued")
                     # The host dies here: the row is on disk, the in-memory FIFO dies with it.
                     abandoned = adapter
 
@@ -397,8 +397,10 @@ class MercuryQueuedInputSurvivesRestartTest(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(any(c.startswith("reply:second") for c in delivered_second),
                                         delivered_second)
                         await _replay_queued_input(runner)  # a second pass finds nothing to run
+                    # The turn the dead host started is reported, never re-run; the follow-up runs.
                     self.assertEqual([(row["status"], row["processed"])
-                                      for row in _queue_rows(db)], [("done", 1)])
+                                      for row in _queue_rows(db)],
+                                     [("interrupted", 1), ("done", 1)])
                 self.assertEqual([q for _, q, _ in calls], ["first", "second"])
                 self.assertEqual(calls[1][0], self._thread())
                 self.assertEqual([f["name"] for f in calls[1][2]], ["shot.png"])
@@ -471,9 +473,9 @@ class MercuryQueuedInputSurvivesRestartTest(unittest.IsolatedAsyncioTestCase):
                     if tasks:
                         await asyncio.gather(*tasks, return_exceptions=True)
             rows = _queue_rows(db)
-            self.assertEqual([row["text"] for row in rows], ["second", "third"])
-            self.assertEqual([row["message_id"] for row in rows], ["m-2", "m-3"])
-            self.assertEqual([row["processed"] for row in rows], [1, 1])
+            self.assertEqual([row["text"] for row in rows], ["first", "second", "third"])
+            self.assertEqual([row["message_id"] for row in rows], ["m-1", "m-2", "m-3"])
+            self.assertEqual([row["processed"] for row in rows], [1, 1, 1])
 
 
 class MercuryChatErrorTextTest(unittest.TestCase):

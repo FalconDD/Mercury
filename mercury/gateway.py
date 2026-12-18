@@ -455,36 +455,76 @@ def _continue_busy_queue(runner, event, source):
     stage(session_key_of(event), adapter)
 
 
+def _record_inflight(service, thread_key, event, source):
+    """Durably mark the message about to start a Mercury turn; return its row id or ``None``.
+
+    The busy follow-up is recorded before it waits (``persist_busy_input``); the message that STARTS
+    the turn left no local trace, so a host that died inside it could not tell an interrupted turn
+    from one that never ran. Best-effort at the same boundary: a store that cannot take the row must
+    not stop the turn, and a store without the method (a host faking the durable queue) has nothing
+    to record into.
+    """
+    start = getattr(service.store, "start_inflight", None)
+    if start is None:
+        return None
+    try:
+        return start(thread_key, str(event.text or ""), _attachment_entries(event),
+                     event.message_id, getattr(source, "user_id", None))
+    except Exception:
+        logger.exception("Mercury could not record an in-flight message before its turn")
+        return None
+
+
 async def handle_mercury_inbound(runner, event, source, is_internal=False):
     """Early Mercury entry point: no native Hermes session/prompt/compression path."""
     if is_internal:
         return None
     service = _task_service(runner)
+    thread_key = _thread_key(source)
     queue_id = getattr(event, "_mercury_queue_id", None)
-    claimed = None
+    claimed_id = None
     if queue_id is not None:
         # A busy follow-up recorded durably before it waited in memory: claim it now, so a replay of
         # a restarted host can never run the same message twice. Nothing claimable means the row is
         # already settled — the answer went out from whoever claimed it, so this event stays silent.
-        claimed = service.store.claim_queued(_thread_key(source), queue_id)
+        claimed = service.store.claim_queued(thread_key, queue_id)
         if claimed is None:
             return None
+        claimed_id = claimed["id"]
+    # Filled by ``_mercury_inbound_turn`` only when the message actually starts a chat turn: a
+    # command or a message queued behind a local task runs no model turn and must leave no row for
+    # the next boot to report as interrupted.
+    inflight: dict[str, int | None] = {"id": None}
     served = False
+    cancelled = False
     try:
-        reply = await _mercury_inbound_turn(runner, event, source)
+        reply = await _mercury_inbound_turn(runner, event, source, inflight)
         served = True
         return reply
+    except asyncio.CancelledError:
+        # A graceful shutdown cancels the turn inside its work: the message was started and never
+        # finished, which is exactly what the next boot must report as interrupted rather than
+        # replay. So the row keeps its ``started`` claim — settling it (``failed``) would erase the
+        # only trace of a turn the host may have partly actioned.
+        cancelled = True
+        raise
     finally:
-        if claimed is not None:
+        settled_id = claimed_id if claimed_id is not None else inflight["id"]
+        if settled_id is not None and not cancelled:
             service.store.finish_queued(
-                claimed["id"],
-                error=None if served else "Mercury turn failed after the queued message was claimed",
+                settled_id,
+                error=None if served else "Mercury turn failed after the message was claimed",
                 status="done" if served else "failed")
-        _continue_busy_queue(runner, event, source)
-        await _drain_queue_when_idle(runner, service, event, source)
+        if not cancelled:
+            # And a shutting-down process must not start the next queued message only to cancel it:
+            # every Mercury message the in-memory FIFO holds is in the durable queue, so leaving it
+            # queued is what lets the restart replay it exactly once.
+            _continue_busy_queue(runner, event, source)
+            await _drain_queue_when_idle(runner, service, event, source)
 
 
-async def _mercury_inbound_turn(runner, event, source):
+async def _mercury_inbound_turn(runner, event, source, inflight):
+    """Dispatch one inbound message; ``inflight`` receives the row of a chat turn it starts."""
     thread_key = _thread_key(source)
     service = _task_service(runner)
     await service.recover(runner, source, thread_key)
@@ -499,6 +539,11 @@ async def _mercury_inbound_turn(runner, event, source):
             runner, service, event, source, thread_key, task, command, args, text)
     if command:
         return await _chat_command(runner, event, source, command, args)
+    # A chat turn that starts here leaves a durable, already-claimed row, so a restart that finds it
+    # still started reports it interrupted instead of running it a second time. A follow-up already
+    # has its row: the caller claimed it, and recording another would queue the same message twice.
+    if getattr(event, "_mercury_queue_id", None) is None:
+        inflight["id"] = _record_inflight(service, thread_key, event, source)
     return await handle_mercury_event(runner, event, source)
 
 

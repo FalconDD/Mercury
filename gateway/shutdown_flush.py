@@ -107,13 +107,32 @@ def _source_dict(value: Any) -> Optional[dict[str, Any]]:
     return source if isinstance(source, dict) and _json_safe(source) else None
 
 
+def is_durably_queued(value: Any) -> bool:
+    """True when Mercury already holds this inbound message in its own durable queue.
+
+    ``persist_busy_input`` stamps the event with its queue row id before the message waits in
+    memory, so it already survives a restart through Mercury's queue — with its attachments, which
+    the queue keeps as ``files_json``. Spooling it as well replays it twice on the next boot: once
+    into the native transcript that Mercury's inbound path never reads, and once through the queue.
+    The native spool path carries no such marker, so native traffic is unaffected.
+    """
+    queue_id = getattr(value, "_mercury_queue_id", None)
+    # The row id is the store's integer primary key; a test double that answers every attribute
+    # must not read as a Mercury event.
+    return isinstance(queue_id, int) and not isinstance(queue_id, bool)
+
+
 def flush_pending_to_file(pending: dict[str, Any], *, reason: str = "shutdown") -> int:
-    """Serialise non-empty ``_pending_messages`` slots (``MessageEvent`` or str); return count."""
+    """Serialise non-empty ``_pending_messages`` slots (``MessageEvent`` or str); return count.
+
+    A slot Mercury has already recorded in its durable queue (:func:`is_durably_queued`) is skipped:
+    the queue is its durable copy, and a second one only duplicates the message.
+    """
     if not pending:
         return 0
     flush_dir, ts, flushed = _get_flush_dir(), int(time.time()), 0
     for session_key, value in list(pending.items()):
-        if value is not None:
+        if value is not None and not is_durably_queued(value):
             flushed += _flush_value(flush_dir, "pending", session_key, value, reason=reason, ts=ts)
     if flushed:
         logger.info("Flushed %d pending message(s) to %s (reason=%s)", flushed, flush_dir, reason)
@@ -126,6 +145,8 @@ def flush_overflow_to_file(overflow_by_session: dict[str, Any], *, reason: str =
     The adapter slot holds the queue head and ``SessionState.conversation.queued_events`` the
     tail; both must survive restart. Each event is its own payload in the slot-flush shape so
     ``recover_pending_to_db`` replays them unchanged; ``seq`` preserves arrival order per session.
+    A Mercury-held event (:func:`is_durably_queued`) is skipped as in :func:`flush_pending_to_file`:
+    the queue already holds it, and spooling it too replays it twice.
     """
     if not overflow_by_session:
         return 0
@@ -134,7 +155,7 @@ def flush_overflow_to_file(overflow_by_session: dict[str, Any], *, reason: str =
         if not session_key or not events:
             continue
         for seq, value in enumerate(list(events)):
-            if value is not None:
+            if value is not None and not is_durably_queued(value):
                 flushed += _flush_value(flush_dir, "overflow", session_key, value, reason=reason,
                                         ts=ts, seq=seq)
     if flushed:

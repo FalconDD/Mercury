@@ -4218,6 +4218,18 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         late_pending = self._pending_messages.pop(session_key, None)
         current_task = asyncio.current_task()
         if late_pending is not None:
+            if (current_task is not None and current_task in self._expected_cancelled_tasks
+                    and self._session_tasks.get(session_key) is current_task):
+                # Graceful shutdown (cancel_background_tasks) cancelled this turn on purpose and
+                # left it the session owner. Starting the queued follow-up now would only begin a
+                # turn the next cancel round kills, which reports it interrupted instead of letting
+                # it run. Leave it in the slot: the shutdown flush then spools it for native traffic
+                # and skips a Mercury event the queue already holds, so the restart replays it
+                # exactly once. The owner check keeps ordinary cancellation (/stop, /new) out:
+                # cancel_session_processing pops the owner before cancelling, and its
+                # discard_pending would otherwise silently drop a follow-up left in the slot.
+                self._pending_messages[session_key] = late_pending
+                return
             existing_task = self._session_tasks.get(session_key)
             if existing_task is not None and existing_task is not current_task:
                 # The in-band drain (or an earlier late-arrival drain) already spawned a follow-up task that

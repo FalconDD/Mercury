@@ -225,3 +225,39 @@ async def test_no_pending_cleans_up_normally():
     assert sk not in adapter._pending_messages
 
     await adapter.cancel_background_tasks()
+
+
+@pytest.mark.asyncio
+async def test_ordinary_cancel_still_drains_late_arrival_pending():
+    """The graceful-shutdown hold-back must not fire for an ordinary cancellation:
+    ``cancel_session_processing`` (/stop, /new) pops the session owner before it cancels, so
+    its own ``discard_pending`` would silently drop a follow-up left in the slot.  The
+    late-arrival drain must still hand it to a fresh task."""
+    adapter = _make_adapter()
+    sk = _sk()
+
+    turn_started = asyncio.Event()
+    late_processed = asyncio.Event()
+
+    async def handler(event):
+        if event.text == "M1":
+            turn_started.set()
+            await asyncio.sleep(3600)  # cancelled by cancel_session_processing
+        late_processed.set()
+        return "ok"
+
+    adapter._message_handler = handler
+
+    await adapter.handle_message(_make_event(text="M1"))
+    await asyncio.wait_for(turn_started.wait(), timeout=5.0)
+
+    adapter._pending_messages[sk] = _make_event(text="LATE")
+    await adapter.cancel_session_processing(sk, discard_pending=False)
+
+    assert sk not in adapter._pending_messages, (
+        "a cancelled turn left the follow-up in the slot; cancel_session_processing's "
+        "discard_pending would drop it"
+    )
+    await asyncio.wait_for(late_processed.wait(), timeout=5.0)
+
+    await adapter.cancel_background_tasks()

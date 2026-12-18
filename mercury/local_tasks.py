@@ -278,6 +278,26 @@ class LocalStore:
             )
         return cur.lastrowid
 
+    def start_inflight(self, thread_key, text, files, message_id, user_id):
+        """Record a message that is about to start a turn, already claimed (``started``).
+
+        A busy follow-up is recorded before it waits and claimed when its turn runs
+        (:meth:`claim_queued`); the message that STARTS a turn used to leave no local trace, so a
+        host that died inside it could not tell an interrupted turn from one that never ran. The row
+        goes in ``started`` — never ``queued`` — so no claimer takes it for a run and this message
+        can never be delivered twice; a restart reports it interrupted (:meth:`started_queued`)
+        instead of re-running it.
+        """
+        with self.lock, self._db() as db:
+            cur = db.execute(
+                "INSERT INTO local_task_queue(thread_key,text,files_json,message_id,user_id,created_at,"
+                "status,started_at) VALUES(?,?,?,?,?,?,'started',?)",
+                (thread_key, text, json.dumps(files or [], ensure_ascii=False), message_id, user_id,
+                 _now(), _now()),
+            )
+            self._inflight.add(cur.lastrowid)
+        return cur.lastrowid
+
     def queued_head(self, thread_key):
         """The oldest message still queued for *thread_key* (read-only; the claim follows it)."""
         with self._db() as db:
