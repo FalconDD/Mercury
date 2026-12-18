@@ -188,12 +188,16 @@ async def _drain_queue_when_idle(runner, service, event, source):
     follow-up the depth cap dropped, or one recorded before a restart) then runs in its own order
     instead of jumping ahead of a turn already waiting.
     """
-    adapter = runner._delivery_adapter_for(source)
+    resolve = getattr(runner, "_delivery_adapter_for", None)
+    overflow = getattr(runner, "_overflow_queue", None)
+    if resolve is None or overflow is None:
+        return  # a host without the gateway queueing machinery: nothing here owns the order
+    adapter = resolve(source)
     session_key_of = getattr(adapter, "_event_session_key", None)
     if session_key_of is None:
-        return  # a host without the gateway queueing machinery: nothing here owns the order
+        return
     session_key = session_key_of(event)
-    if runner._overflow_queue(session_key):
+    if overflow(session_key):
         return
     if session_key in getattr(adapter, "_pending_messages", {}):
         return
