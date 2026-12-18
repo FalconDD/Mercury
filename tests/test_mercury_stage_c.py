@@ -87,9 +87,18 @@ class LocalStoreTests(unittest.TestCase):
         self.assertIsNone(self.store.active_task("thread"))
         queue_id = self.store.enqueue("thread", "queued question", [], "m1", "u1")
         self.assertEqual(self.store.queue_count("thread"), 1)
-        self.assertEqual(self.store.next_queued("thread")["id"], queue_id)
-        self.store.mark_queued(queue_id, error="retry")
+        self.assertEqual(self.store.queued_head("thread")["id"], queue_id)
+        # Exactly once: the claim takes the row, a second claimer gets nothing, and settling a
+        # failed turn leaves the queue empty rather than retrying it forever.
+        claimed = self.store.claim_queued("thread")
+        self.assertEqual(claimed["id"], queue_id)
+        self.assertIsNotNone(claimed["started_at"])
+        self.assertIsNone(self.store.claim_queued("thread"))
+        # A row this process still holds is no stale claim: only a dead host's started row is replayed.
+        self.assertEqual(self.store.started_queued("thread"), [])
+        self.store.finish_queued(queue_id, error="retry", status="failed")
         self.assertEqual(self.store.queue_count("thread"), 0)
+        self.assertEqual(self.store.started_queued("thread"), [])
         steer_id = self.store.add_steer(task["task_id"], "steer text")
         self.assertEqual(self.store.next_steer(task["task_id"])["id"], steer_id)
         self.store.mark_steer(steer_id)

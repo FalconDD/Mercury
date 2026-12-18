@@ -17,6 +17,7 @@ concurrently with the running turn and the host's per-conversation single-flight
 """
 import asyncio
 import contextlib
+import json
 import os
 import sqlite3
 import tempfile
@@ -31,11 +32,19 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from mercury.control_room import ControlRoomClient, ControlRoomError
-from mercury.gateway import _chat_error_reply
+from mercury.gateway import _chat_error_reply, _replay_queued_input, _thread_key
+from mercury.local_tasks import LocalStore
 from plugins.platforms.discord.adapter import DiscordAdapter
 
 
 class _Store:
+    """Mercury's durable queue with real claim semantics, kept in memory for the ordering tests."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._rows = {}
+        self._next_id = 0
+
     def active_task(self, thread_key):
         return None
 
@@ -45,12 +54,55 @@ class _Store:
     def consume_request(self, *args):
         pass
 
+    def enqueue(self, thread_key, text, files, message_id, user_id):
+        with self._lock:
+            self._next_id += 1
+            self._rows[self._next_id] = {
+                "id": self._next_id, "thread_key": thread_key, "text": text,
+                "files_json": json.dumps(files or []), "message_id": message_id,
+                "user_id": user_id, "status": "queued", "processed": 0, "error": None,
+            }
+            return self._next_id
+
+    def queued_head(self, thread_key):
+        with self._lock:
+            queued = [row for row in self._rows.values()
+                      if row["thread_key"] == thread_key and row["status"] == "queued"]
+            return dict(min(queued, key=lambda row: row["id"])) if queued else None
+
+    def claim_queued(self, thread_key, queue_id=None):
+        with self._lock:
+            row = self._rows.get(queue_id)
+            if row is None or row["thread_key"] != thread_key or row["status"] != "queued":
+                return None
+            row["status"] = "started"
+            return dict(row)
+
+    def finish_queued(self, queue_id, error=None, status="done"):
+        with self._lock:
+            row = self._rows.get(queue_id)
+            if row is not None and row["status"] == "started":
+                row.update(status=status, processed=1, error=error)
+
+    def started_queued(self, thread_key):
+        with self._lock:
+            return [dict(row) for row in self._rows.values()
+                    if row["thread_key"] == thread_key and row["status"] == "started"]
+
+    def queued_thread_keys(self):
+        with self._lock:
+            return sorted({row["thread_key"] for row in self._rows.values() if not row["processed"]})
+
 
 class _TaskService:
     def __init__(self):
         self.store = _Store()
 
     async def recover(self, runner, source, thread_key):
+        return None
+
+    async def recover_queued(self, runner, source, thread_key):
+        """The rows here mirror the in-memory FIFO, which runs every turn itself."""
         return None
 
 
@@ -85,16 +137,19 @@ async def _wait_for(predicate, timeout=10.0):
 
 
 @contextlib.contextmanager
-def _mercury_runner(tmp, *, authority=False):
-    """The real Discord entry path on a Mercury runner, yielding ``(adapter, delivered)``.
+def _mercury_runner(tmp, *, authority=False, real_state=False):
+    """The real Discord entry path on a Mercury runner, yielding ``(adapter, delivered, runner)``.
 
     *authority* mirrors the live gateway, which builds a session authority at startup
-    (``initialize_gateway_runtime``); a bare test runner has none."""
+    (``initialize_gateway_runtime``); a bare test runner has none. *real_state* leaves the durable
+    task service alone, so ``MERCURY_STATE_DB`` holds a real ``LocalStore``: the queue and its
+    claims are exercised, not simulated."""
     env = {
         "HERMES_HOME": tmp,
         "MERCURY_CHAT_ENABLED": "1",
         "MERCURY_PERSONAL_ROOT": os.path.join(tmp, "personal-root"),
         "MERCURY_PRESET_ID": "test-preset",
+        "MERCURY_STATE_DB": os.path.join(tmp, "mercury.sqlite3"),
     }
     with patch.dict(os.environ, env):
         runner = GatewayRunner(GatewayConfig(platforms={
@@ -116,22 +171,23 @@ def _mercury_runner(tmp, *, authority=False):
         adapter.send_typing = no_typing
         runner.adapters = {Platform.DISCORD: adapter}
         runner._is_user_authorized = lambda source, **kwargs: True
-        runner._mercury_task_service = _TaskService()
+        if not real_state:
+            runner._mercury_task_service = _TaskService()
         runner._mercury_review_service = _ReviewService()
         adapter.set_message_handler(runner._handle_message)
         adapter.set_busy_session_handler(runner._primary_busy_session_handler())
-        yield adapter, delivered
+        yield adapter, delivered, runner
 
 
-def _event(text, message_id, media=None):
+def _event(text, message_id, media=None, filename="shot.png"):
     return MessageEvent(
-        text=text, message_type=MessageType.TEXT,
+        text=text, message_type=MessageType.PHOTO if media else MessageType.TEXT,
         source=SessionSource(platform=Platform.DISCORD, chat_type="dm",
                              chat_id="busy-queue-chat", user_id="busy-queue-user"),
         message_id=message_id,
         media_urls=[media] if media else [],
         media_types=["image/png"] if media else [],
-        media_filenames=["shot.png"] if media else [],
+        media_filenames=[filename] if media else [],
     )
 
 
@@ -140,7 +196,7 @@ class MercuryBusyQueueTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             shot = os.path.join(tmp, "shot.png")
             _write_shot(shot)
-            with _mercury_runner(tmp) as (adapter, delivered):
+            with _mercury_runner(tmp) as (adapter, delivered, _runner):
                 seen = []
                 release_first = threading.Event()
 
@@ -182,6 +238,45 @@ class MercuryBusyQueueTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(any("Queued for the next turn" in ack for ack in acks), acks)
                 self.assertFalse(any("Interrupting" in ack for ack in acks), acks)
 
+    async def test_a_queued_photo_burst_takes_one_turn_each_instead_of_merging(self):
+        """A durably recorded follow-up must not merge into another queued turn.
+
+        The album path merges a PHOTO burst into the slot's head. A Mercury follow-up now owns a
+        durable row, so a merge would answer it from the slot while its row still waited to be
+        replayed — the same message answered twice after a restart.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            one = os.path.join(tmp, "one.png")
+            two = os.path.join(tmp, "two.png")
+            _write_shot(one)
+            _write_shot(two)
+            with _mercury_runner(tmp) as (adapter, _delivered, _runner):
+                seen = []
+                release_first = threading.Event()
+
+                def fake_send_chat(self, thread_key, question, files=None):
+                    seen.append((question, [f["name"] for f in (files or [])]))
+                    if question == "first":
+                        release_first.wait(10)  # hold the first turn open while the burst arrives
+                    return {"reply": f"reply:{question}", "conversationId": "conv-1", "memoryWarning": False}
+
+                with patch("mercury.gateway.MercuryChat.send", new=fake_send_chat):
+                    await adapter.handle_message(_event("first", "m-1"))
+                    self.assertTrue(await _wait_for(lambda: seen and seen[0][0] == "first"), seen)
+                    await adapter.handle_message(_event("second", "m-2", media=one, filename="one.png"))
+                    await adapter.handle_message(_event("third", "m-3", media=two, filename="two.png"))
+                    release_first.set()
+                    self.assertTrue(await _wait_for(lambda: len(seen) == 3),
+                                    f"a photo in the burst was merged away or never run: {seen}")
+                    tasks = [t for t in list(getattr(adapter, "_session_tasks", {}).values())
+                             if not t.done()]
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+
+                self.assertEqual([question for question, _ in seen], ["first", "second", "third"])
+                # Each photo kept its own turn and its own attachment.
+                self.assertEqual([names for _, names in seen], [[], ["one.png"], ["two.png"]])
+
     async def test_a_follow_up_is_queued_when_a_session_authority_owns_the_runtime(self):
         """The live gateway has a session authority; a Mercury follow-up must still be queued.
 
@@ -193,7 +288,7 @@ class MercuryBusyQueueTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             shot = os.path.join(tmp, "shot.png")
             _write_shot(shot)
-            with _mercury_runner(tmp, authority=True) as (adapter, delivered):
+            with _mercury_runner(tmp, authority=True) as (adapter, delivered, _runner):
                 seen = []
                 lock = threading.Lock()
                 state = {"inflight": 0, "max_inflight": 0}
@@ -240,6 +335,145 @@ class MercuryBusyQueueTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(any("already running" in c for c in delivered), delivered)
                 acks = [c for c in delivered if not c.startswith("reply:")]
                 self.assertTrue(any("Queued for the next turn" in ack for ack in acks), acks)
+
+
+def _queue_rows(db_path):
+    """The durable queue as the database holds it — the only thing a restarted host can read."""
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        return [dict(row) for row in conn.execute("SELECT * FROM local_task_queue ORDER BY id")]
+
+
+class MercuryQueuedInputSurvivesRestartTest(unittest.IsolatedAsyncioTestCase):
+    """The busy ack says "Queued for the next turn"; that promise has to survive a restart.
+
+    The in-memory FIFO (the adapter's pending slot and the runner's overflow) only orders the turns
+    the RUNNING process takes. A follow-up used to exist there alone, so a restart dropped it while
+    the user had been told it was queued. It is now recorded in Mercury's own durable queue before
+    it waits, claimed before its turn and settled after it, and replayed once by a restarted host.
+    """
+
+    def _thread(self):
+        return _thread_key(_event("first", "m-1").source)
+
+    async def test_a_busy_follow_up_survives_a_restart_and_runs_once_with_its_attachment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shot = os.path.join(tmp, "shot.png")
+            _write_shot(shot)
+            db = os.path.join(tmp, "mercury.sqlite3")
+            release_first = threading.Event()
+            calls = []
+
+            def fake_send(self, thread_key, question, files=None):
+                calls.append((thread_key, question, list(files or [])))
+                if question == "first":
+                    release_first.wait(10)  # the turn still runs when the follow-up arrives
+                return {"reply": f"reply:{question}", "conversationId": "conv-1",
+                        "memoryWarning": False}
+
+            with patch("mercury.gateway.MercuryChat.send", new=fake_send):
+                with _mercury_runner(tmp, real_state=True) as (adapter, delivered_first, _runner):
+                    await adapter.handle_message(_event("first", "m-1"))
+                    self.assertTrue(await _wait_for(lambda: [q for _, q, _ in calls] == ["first"]),
+                                    calls)
+                    await adapter.handle_message(_event("second", "m-2", media=shot))
+                    self.assertTrue(any("Queued for the next turn" in c for c in delivered_first),
+                                    delivered_first)
+                    rows = _queue_rows(db)
+                    self.assertEqual([row["text"] for row in rows], ["second"])
+                    self.assertEqual(rows[0]["thread_key"], self._thread())
+                    self.assertEqual(rows[0]["message_id"], "m-2")
+                    self.assertEqual(rows[0]["user_id"], "busy-queue-user")
+                    self.assertEqual([f["name"] for f in json.loads(rows[0]["files_json"])],
+                                     ["shot.png"])
+                    self.assertEqual(rows[0]["status"], "queued")
+                    # The host dies here: the row is on disk, the in-memory FIFO dies with it.
+                    abandoned = adapter
+
+                with _mercury_runner(tmp, real_state=True) as (adapter, delivered_second, runner):
+                    with patch("mercury.gateway.QUEUE_REPLAY_STARTUP_DELAY", 0), \
+                            patch("mercury.gateway.QUEUE_REPLAY_RETRY_DELAY", 0):
+                        await _replay_queued_input(runner)
+                        self.assertTrue(any(c.startswith("reply:second") for c in delivered_second),
+                                        delivered_second)
+                        await _replay_queued_input(runner)  # a second pass finds nothing to run
+                    self.assertEqual([(row["status"], row["processed"])
+                                      for row in _queue_rows(db)], [("done", 1)])
+                self.assertEqual([q for _, q, _ in calls], ["first", "second"])
+                self.assertEqual(calls[1][0], self._thread())
+                self.assertEqual([f["name"] for f in calls[1][2]], ["shot.png"])
+
+                # The abandoned process's own event must not answer the same message again.
+                release_first.set()
+                pending = [t for t in list(getattr(abandoned, "_session_tasks", {}).values())
+                           if not t.done()]
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            self.assertEqual([q for _, q, _ in calls], ["first", "second"])
+            self.assertEqual([c.splitlines()[0] for c in delivered_first if c.startswith("reply:")],
+                             ["reply:first"])
+
+    async def test_a_message_the_host_died_inside_is_reported_and_never_run_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "mercury.sqlite3")
+            dead = LocalStore(db)  # the process that claimed the row, then died before settling it
+            row_id = dead.enqueue(self._thread(), "half-actioned", [], "m-9", "u1")
+            self.assertEqual(dead.claim_queued(self._thread(), row_id)["status"], "started")
+            calls = []
+
+            def fake_send(self, thread_key, question, files=None):
+                calls.append(question)
+                return {"reply": f"reply:{question}", "conversationId": "conv-1",
+                        "memoryWarning": False}
+
+            with patch("mercury.gateway.MercuryChat.send", new=fake_send):
+                with _mercury_runner(tmp, real_state=True) as (_adapter, delivered, runner):
+                    with patch("mercury.gateway.QUEUE_REPLAY_STARTUP_DELAY", 0), \
+                            patch("mercury.gateway.QUEUE_REPLAY_RETRY_DELAY", 0):
+                        await _replay_queued_input(runner)
+                        await _replay_queued_input(runner)
+            # Never re-run: the host may have partly actioned it, and the user is told so.
+            self.assertEqual(calls, [])
+            self.assertTrue(any("may have been partly actioned" in c for c in delivered), delivered)
+            self.assertEqual([(row["status"], row["processed"]) for row in _queue_rows(db)],
+                             [("interrupted", 1)])
+
+    async def test_a_follow_up_the_memory_queue_drops_at_its_cap_is_still_delivered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shot = os.path.join(tmp, "shot.png")
+            _write_shot(shot)
+            db = os.path.join(tmp, "mercury.sqlite3")
+            release_first = threading.Event()
+            seen = []
+
+            def fake_send(self, thread_key, question, files=None):
+                seen.append(question)
+                if question == "first":
+                    release_first.wait(10)
+                return {"reply": f"reply:{question}", "conversationId": "conv-1",
+                        "memoryWarning": False}
+
+            with patch("mercury.gateway.MercuryChat.send", new=fake_send):
+                with _mercury_runner(tmp, real_state=True) as (adapter, delivered, runner):
+                    runner._BUSY_QUEUE_MAX_PENDING = 1
+                    await adapter.handle_message(_event("first", "m-1"))
+                    self.assertTrue(await _wait_for(lambda: seen == ["first"]), seen)
+                    await adapter.handle_message(_event("second", "m-2", media=shot))
+                    # Over the cap: dropped from memory, but recorded durably, so it is still owed.
+                    await adapter.handle_message(_event("third", "m-3"))
+                    release_first.set()
+                    self.assertTrue(await _wait_for(lambda: seen == ["first", "second", "third"],
+                                                    15), seen)
+                    self.assertTrue(await _wait_for(lambda: any(c.startswith("reply:third")
+                                                                for c in delivered)), delivered)
+                    tasks = [t for t in list(getattr(adapter, "_session_tasks", {}).values())
+                             if not t.done()]
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+            rows = _queue_rows(db)
+            self.assertEqual([row["text"] for row in rows], ["second", "third"])
+            self.assertEqual([row["message_id"] for row in rows], ["m-2", "m-3"])
+            self.assertEqual([row["processed"] for row in rows], [1, 1])
 
 
 class MercuryChatErrorTextTest(unittest.TestCase):

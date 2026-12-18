@@ -57,6 +57,24 @@ def _thread_key(source):
     ))
 
 
+def _source_for_thread_key(thread_key):
+    """Rebuild a conversation's source from its ``_thread_key`` (the inverse of ``_thread_key``).
+
+    The durable queue stores a conversation as its key alone; replaying a row after a restart needs
+    the source again. Same shape ``MercuryNotifier._origin_source`` reconstructs, so the answer goes
+    back to the bot and conversation that queued the message and to no other.
+    """
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    platform, chat_id, thread_id, user_id = (list(str(thread_key or "").split("|")) + [""] * 4)[:4]
+    return SessionSource(
+        platform=Platform(platform or "discord"),
+        chat_id=chat_id or "",
+        thread_id=thread_id or None,
+        user_id=user_id or None,
+    )
+
+
 def _parse_command(text):
     stripped = str(text or "").lstrip()
     if not stripped.startswith("/"):
@@ -132,6 +150,77 @@ def spawn_mercury_notifier(runner):
     """Start the host's completion-notification sweep (Mercury chat gateways only, zero inference)."""
     notifier = _notify_service(runner)
     runner._spawn_supervised(lambda: notifier.watch(runner), "mercury_notify_watcher")
+    runner._spawn_supervised(lambda: _replay_queued_input(runner), "mercury_queue_replay")
+
+
+QUEUE_REPLAY_STARTUP_DELAY = 5.0
+QUEUE_REPLAY_RETRY_DELAY = 15.0
+QUEUE_REPLAY_ATTEMPTS = 20
+
+
+def persist_busy_input(runner, event):
+    """Record a busy follow-up in Mercury's durable queue before it waits in memory.
+
+    The in-memory FIFO (the adapter's pending slot and the runner's overflow) orders the turns the
+    RUNNING process will take; this row is what makes the busy ack's "Queued for the next turn" true
+    across a restart. The event keeps the row id, claims it before its turn and settles it when that
+    turn ends, so a restart that replays the row cannot run the same message twice.
+    """
+    try:
+        source = event.source
+        row_id = _task_service(runner).store.enqueue(
+            _thread_key(source), str(event.text or ""), _attachment_entries(event),
+            event.message_id, getattr(source, "user_id", None))
+    except Exception:
+        # Durability is best-effort at this boundary: the message still waits in memory, and a store
+        # failure must never swallow it.
+        logger.exception("Mercury could not record a busy follow-up in its durable queue")
+        return None
+    event._mercury_queue_id = row_id
+    return row_id
+
+
+async def _drain_queue_when_idle(runner, service, event, source):
+    """Run what the durable queue still holds once nothing in memory is left to run it.
+
+    The in-memory FIFO (the adapter's pending slot and the runner's overflow) owns arrival order
+    for this process, so the durable queue is drained only after it empties — a row left behind (a
+    follow-up the depth cap dropped, or one recorded before a restart) then runs in its own order
+    instead of jumping ahead of a turn already waiting.
+    """
+    adapter = runner._delivery_adapter_for(source)
+    session_key_of = getattr(adapter, "_event_session_key", None)
+    if session_key_of is None:
+        return  # a host without the gateway queueing machinery: nothing here owns the order
+    session_key = session_key_of(event)
+    if runner._overflow_queue(session_key):
+        return
+    if session_key in getattr(adapter, "_pending_messages", {}):
+        return
+    await service.recover_queued(runner, source, _thread_key(source))
+
+
+async def _replay_queued_input(runner):
+    """Run what the durable queue kept for conversations this restart found no live event for.
+
+    Without this a row left by a crash would wait for the conversation's next user message; drained
+    as soon as the transport is connected, a restart delivers the promised next turn by itself.
+    """
+    await asyncio.sleep(QUEUE_REPLAY_STARTUP_DELAY)  # let late startup steps record their rows first
+    service = _task_service(runner)
+    for _ in range(QUEUE_REPLAY_ATTEMPTS):
+        unresolved = False
+        for thread_key in service.store.queued_thread_keys():
+            if service.store.active_task(thread_key) is not None:
+                continue  # the link-local task owns the conversation and drains its queue when it ends
+            source = _source_for_thread_key(thread_key)
+            if runner._delivery_adapter_for(source) is None:
+                unresolved = True  # transport not connected yet, so nothing can be delivered
+                continue
+            await service.recover_queued(runner, source, thread_key)
+        if not unresolved:
+            return
+        await asyncio.sleep(QUEUE_REPLAY_RETRY_DELAY)
 
 
 def _recover_review_job(runner):
@@ -366,10 +455,29 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
     """Early Mercury entry point: no native Hermes session/prompt/compression path."""
     if is_internal:
         return None
+    service = _task_service(runner)
+    queue_id = getattr(event, "_mercury_queue_id", None)
+    claimed = None
+    if queue_id is not None:
+        # A busy follow-up recorded durably before it waited in memory: claim it now, so a replay of
+        # a restarted host can never run the same message twice. Nothing claimable means the row is
+        # already settled — the answer went out from whoever claimed it, so this event stays silent.
+        claimed = service.store.claim_queued(_thread_key(source), queue_id)
+        if claimed is None:
+            return None
+    served = False
     try:
-        return await _mercury_inbound_turn(runner, event, source)
+        reply = await _mercury_inbound_turn(runner, event, source)
+        served = True
+        return reply
     finally:
+        if claimed is not None:
+            service.store.finish_queued(
+                claimed["id"],
+                error=None if served else "Mercury turn failed after the queued message was claimed",
+                status="done" if served else "failed")
         _continue_busy_queue(runner, event, source)
+        await _drain_queue_when_idle(runner, service, event, source)
 
 
 async def _mercury_inbound_turn(runner, event, source):

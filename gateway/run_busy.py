@@ -733,6 +733,16 @@ class GatewayBusySessionMixin:
         adapter = self._delivery_adapter_for(event.source)
         if not adapter:
             return
+        # A Mercury follow-up is also recorded in Mercury's durable queue: the FIFO below orders the
+        # turns the RUNNING process takes, the row is what survives a restart and what makes the busy
+        # ack's "Queued for the next turn" true. Recorded before the depth cap, so a follow-up the cap
+        # drops is delivered at the next replay instead of vanishing behind one log line. Once per
+        # event: the row is the event's own identity from here on.
+        if (os.environ.get("MERCURY_CHAT_ENABLED", "").strip() == "1"
+                and not getattr(event, "internal", False) and not event.get_command()
+                and getattr(event, "_mercury_queue_id", None) is None):
+            from mercury.gateway import persist_busy_input
+            persist_busy_input(self, event)
         # FIFO so each follow-up gets its own turn in arrival order (the single pending slot used to
         # be silently OVERWRITTEN). Photo bursts still merge into the head slot (album semantics).
         pending_slot = getattr(adapter, "_pending_messages", None)
@@ -762,6 +772,11 @@ class GatewayBusySessionMixin:
         }
         if (
             same_security_context
+            # A durably queued message owns its own row and one row runs one turn, so a Mercury
+            # follow-up takes its own turn even in a photo burst: a merge would answer its text from
+            # this slot while its row still waits to be replayed — the same message twice.
+            and getattr(existing, "_mercury_queue_id", None) is None
+            and getattr(event, "_mercury_queue_id", None) is None
             and not existing.reply_context_conflicts(event)  # one merged event keeps one reply
             and MessageType.PHOTO in merge_types
             and merge_types <= {MessageType.TEXT, MessageType.PHOTO}

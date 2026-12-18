@@ -66,6 +66,7 @@ class LocalStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self._inflight: set = set()  # queue rows this process claimed and has not settled
         with self._db() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("""CREATE TABLE IF NOT EXISTS local_task_requests (
@@ -136,6 +137,10 @@ class LocalStore:
                 processed INTEGER NOT NULL DEFAULT 0,
                 error TEXT
             )""")
+            queue_columns = {row["name"] for row in db.execute("PRAGMA table_info(local_task_queue)")}
+            for name, definition in (("status", "TEXT NOT NULL DEFAULT 'queued'"), ("started_at", "REAL")):
+                if name not in queue_columns:
+                    db.execute(f"ALTER TABLE local_task_queue ADD COLUMN {name} {definition}")
             db.execute("""CREATE TABLE IF NOT EXISTS local_task_steers (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 task_id TEXT NOT NULL,
@@ -273,17 +278,65 @@ class LocalStore:
             )
         return cur.lastrowid
 
-    def next_queued(self, thread_key):
+    def queued_head(self, thread_key):
+        """The oldest message still queued for *thread_key* (read-only; the claim follows it)."""
         with self._db() as db:
             row = db.execute(
-                "SELECT * FROM local_task_queue WHERE thread_key=? AND processed=0 ORDER BY id LIMIT 1",
+                "SELECT * FROM local_task_queue WHERE thread_key=? AND status='queued' ORDER BY id LIMIT 1",
                 (thread_key,),
             ).fetchone()
         return dict(row) if row else None
 
-    def mark_queued(self, queue_id, error=None):
+    def claim_queued(self, thread_key, queue_id=None):
+        """Claim one queued message for *thread_key*: the named row, or the oldest.
+
+        The write lock is held across the read and the claim, so two claimers — a conversation's
+        next turn and the restart replay — can never both claim the same row. ``None`` means it was
+        not claimable: another claimer took it, it was already settled, or it does not exist.
+        """
         with self.lock, self._db() as db:
-            db.execute("UPDATE local_task_queue SET processed=1, error=? WHERE id=?", (error, queue_id))
+            db.execute("BEGIN IMMEDIATE")
+            if queue_id is None:
+                head = db.execute(
+                    "SELECT id FROM local_task_queue WHERE thread_key=? AND status='queued' ORDER BY id LIMIT 1",
+                    (thread_key,)).fetchone()
+                queue_id = head["id"] if head else None
+            if queue_id is None:
+                db.rollback()
+                return None
+            claimed = db.execute(
+                "UPDATE local_task_queue SET status='started', started_at=? "
+                "WHERE id=? AND thread_key=? AND status='queued'",
+                (_now(), queue_id, thread_key)).rowcount
+            if claimed != 1:
+                db.rollback()
+                return None
+            row = db.execute("SELECT * FROM local_task_queue WHERE id=?", (queue_id,)).fetchone()
+            self._inflight.add(queue_id)
+        return dict(row) if row else None
+
+    def finish_queued(self, queue_id, error=None, status="done"):
+        """Settle a claimed message. ``interrupted`` marks one the host died inside — reported,
+        never re-run; a failed turn is settled too, so it is not retried forever."""
+        with self.lock, self._db() as db:
+            db.execute("UPDATE local_task_queue SET status=?, processed=1, error=? WHERE id=? AND status='started'",
+                       (status, error, queue_id))
+        self._inflight.discard(queue_id)
+
+    def started_queued(self, thread_key):
+        """Messages claimed by a process that then died: started, and not claimed by this one."""
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM local_task_queue WHERE thread_key=? AND status='started' ORDER BY id",
+                              (thread_key,)).fetchall()
+        return [dict(row) for row in rows if row["id"] not in self._inflight]
+
+    def queued_thread_keys(self):
+        """Conversations still owed a queued turn (the restart replay reads this)."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT DISTINCT thread_key FROM local_task_queue WHERE processed=0 ORDER BY thread_key"
+            ).fetchall()
+        return [row["thread_key"] for row in rows]
 
     def queue_count(self, thread_key):
         with self._db() as db:
@@ -912,29 +965,43 @@ class MercuryTaskService:
         return "Continuing the local task with your reply."
 
     # -- finalization and return to chat ----------------------------------------
-    async def _process_queue(self, runner, source, thread_key, thread_store):
+    async def recover_queued(self, runner, source, thread_key):
+        """Run what the durable queue still holds for this conversation, oldest first.
+
+        A message the host died inside (claimed, never settled) is reported and retired rather than
+        re-run — it may have been partly actioned. Every message that never started runs, exactly
+        once: each row is claimed atomically before its turn, so a second pass finds nothing.
+        """
         from .gateway import MercuryChat
         chat = MercuryChat()
+        for stale in self.store.started_queued(thread_key):
+            await self._send(runner, source,
+                             "A message queued before the restart may have been partly actioned, so I "
+                             "did not run it again. Send it again if the answer never arrived.")
+            self.store.finish_queued(stale["id"], error="Host restarted during this queued message",
+                                     status="interrupted")
         while True:
-            queued = self.store.next_queued(thread_key)
+            queued = self.store.claim_queued(thread_key)
             if queued is None:
                 return
-            try:
-                files = json.loads(queued.get("files_json") or "[]")
-                result = await asyncio.to_thread(
-                    chat.send, thread_key, queued["text"], files,
-                )
-                reply = str(result.get("reply") or "")
-                if result.get("memoryWarning") and reply:
-                    reply += "\n\n*(Note: this exchange could not be saved to memory.)*"
-                if not reply.strip():
-                    reply = "I couldn't produce a reply to the queued message. Nothing was claimed as saved."
-                await self._send(runner, source, reply)
-                self.store.mark_queued(queued["id"])
-            except (ControlRoomError, OSError, RuntimeError, ValueError) as error:
-                self.store.mark_queued(queued["id"], error=str(error)[:2000])
-                await self._send(runner, source,
-                                 f"I couldn't answer the queued message; it was not saved: {error}")
+            await self._run_queued(runner, source, chat, queued)
+
+    async def _run_queued(self, runner, source, chat, queued):
+        try:
+            files = json.loads(queued.get("files_json") or "[]")
+            result = await asyncio.to_thread(chat.send, queued["thread_key"], queued["text"], files)
+            reply = str(result.get("reply") or "")
+            if result.get("memoryWarning") and reply:
+                reply += "\n\n*(Note: this exchange could not be saved to memory.)*"
+            if not reply.strip():
+                reply = "I couldn't produce a reply to the queued message. Nothing was claimed as saved."
+            await self._send(runner, source, reply)
+        except (ControlRoomError, OSError, RuntimeError, ValueError) as error:
+            await self._send(runner, source,
+                             f"I couldn't answer the queued message; it was not saved: {error}")
+            self.store.finish_queued(queued["id"], error=str(error)[:2000], status="failed")
+            return
+        self.store.finish_queued(queued["id"])
 
     async def _finalize(self, runner, source, task_id):
         task = self.store.get_task(task_id)
@@ -962,7 +1029,7 @@ class MercuryTaskService:
         lines.append("Returned to chat.")
         await self._send(runner, source, "\n\n".join(lines))
         self.store.update(task_id, state="CHAT", finished_at=_now())
-        await self._process_queue(runner, source, task["thread_key"], self.store)
+        await self.recover_queued(runner, source, task["thread_key"])
 
     async def recover(self, runner, source, thread_key):
         task = self.store.active_task(thread_key)
