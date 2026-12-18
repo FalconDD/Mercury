@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from . import proxy
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory
 
@@ -30,6 +31,10 @@ DEFAULT_STATE_DB = HOME / ".local/share/mercury/mercury.sqlite3"
 ACTIVE_STATES = ("STARTING_LOCAL_TASK", "LOCAL_TASK_ACTIVE", "FINALIZING_LOCAL_TASK")
 TERMINAL_STATUS = ("completed", "cancelled", "blocked", "failed")
 RESUME_QUESTION = "Resume from your verified checkpoint."
+# Control Room's continuation ownership. A local task's continuation is Mercury's own ripcord
+# resume, so Mercury declares itself the owner of every rollover it asks for; a Control Room that
+# does not carry the field is never sent it.
+CALLER_OWNER = "caller"
 
 
 def _now():
@@ -212,6 +217,21 @@ class LocalStore:
             rows = db.execute("SELECT * FROM local_tasks WHERE state IN (?,?,?)", ACTIVE_STATES).fetchall()
         return [dict(row) for row in rows]
 
+    def recorded_turn(self):
+        """A task turn Control Room can be asked about, newest first, or None.
+
+        Used only to learn whether the personal Control Room carries the checkpoint continuation
+        contract: a task that recorded both a conversation and a turn is one Control Room can be
+        asked for by id, and its row answers whether the field exists on that host.
+        """
+        with self._db() as db:
+            row = db.execute(
+                "SELECT task_conversation_id, turn_id FROM local_tasks "
+                "WHERE task_conversation_id IS NOT NULL AND task_conversation_id <> '' "
+                "AND turn_id IS NOT NULL AND turn_id <> '' "
+                "ORDER BY created_at DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
     def update(self, task_id, **fields):
         allowed = {
             "state", "answer", "outcome", "verified_results", "outstanding_items", "final_status",
@@ -337,7 +357,65 @@ class MercuryTaskService:
                 raise ControlRoomError(503, "Personal Control Room is unavailable; local agentic mode cannot start. Mercury chat is temporarily unavailable until the personal instance is restored. (" + str(error) + ")") from None
             raise ValueError(f"Local agentic mode needs an explicit local core selection: {error}")
 
+    def _host_key(self):
+        """The personal Control Room this service talks to, as the capability cache key."""
+        return f"{self.config['personal_root']}:{self.config['personal_port']}"
+
+    def _host_continuation(self):
+        """Whether this host is known to carry the continuation contract: True/False/None.
+
+        ``None`` is "not known right now" — no evidence yet, or a verdict old enough to re-check —
+        and every caller then keeps the previous behaviour: no field this Mercury has not seen the
+        host speak is ever sent to it.
+        """
+        known = proxy.DISPATCHES.host_capability(self._host_key())
+        if known is None:
+            return None
+        supported, checked = known
+        if supported or (time.time() - checked) < proxy.CONTINUATION_RETRY_AFTER:
+            return supported
+        return None
+
+    def _learn_host_continuation(self):
+        """Settle this host's verdict from one recorded turn row. Blocking: run it off the loop."""
+        verdict = self._host_continuation()
+        if verdict is not None:
+            return verdict
+        recorded = self.store.recorded_turn()
+        if recorded is None:
+            return None
+        try:
+            turn = self.client.turn(self._mind_id(), recorded["task_conversation_id"],
+                                    recorded["turn_id"])
+        except ControlRoomError:
+            return None
+        if turn is None:
+            return None
+        supported = proxy.carries_contract(turn)
+        proxy.DISPATCHES.set_host_capability(self._host_key(), supported)
+        return supported
+
+    def _note_host_contract(self, response):
+        """Positive evidence from a start or rollover response: the host reports continuationOwner.
+
+        Only a Control Room that carries the continuation contract reports that key, and its absence
+        is no evidence at all, so this only ever records a host as supporting it.
+        """
+        if not isinstance(response, dict) or "continuationOwner" not in response:
+            return
+        if self._host_continuation() is True:
+            return
+        proxy.DISPATCHES.set_host_capability(self._host_key(), True)
+
     def _native_start_body(self, task, question, *, conversation_id=None, rollover=True, resume_from=None):
+        """One Control Room start body for a Mercury-managed local task.
+
+        Mercury drives this task's own continuation — the ripcord resume below — so every request
+        that asks for a rollover declares Mercury the continuation owner: the host never arms a
+        competing continuation of its own for these turns. The owner travels only with a rollover
+        or resumeFrom request (Control Room refuses an owner without one) and only to a host that
+        has shown it knows the field.
+        """
         route = {"workspaceId": self.config["local_workspace_id"]}
         if task.get("core_id"):
             route["presetId"] = task["core_id"]
@@ -350,6 +428,8 @@ class MercuryTaskService:
             body["conversationId"] = conversation_id
         if resume_from:
             body["resumeFrom"] = resume_from
+        if (body["rollover"] or resume_from) and self._host_continuation() is True:
+            body["continuationOwner"] = CALLER_OWNER
         return body
 
     def _native_path(self, scope, suffix=""):
@@ -395,6 +475,8 @@ class MercuryTaskService:
             "End your final reply with labelled lines exactly: "
             "Outcome: ... / Verified: ... / Outstanding: ... (write none if nothing remains)."
         )
+        if self._host_continuation() is None:
+            self._learn_host_continuation()
         body = self._native_start_body(task, question)
         try:
             response = self.client.request("POST", self._native_path(scope_id, "start"), body, timeout=60)
@@ -404,6 +486,7 @@ class MercuryTaskService:
                               finished_at=_now(), completion_sent=1)
             self.store.consume_request(request["id"], thread_key)
             raise
+        self._note_host_contract(response)
         self.store.consume_request(request["id"], thread_key)
         self.store.update(
             task["task_id"], state="LOCAL_TASK_ACTIVE",
@@ -493,6 +576,9 @@ class MercuryTaskService:
                 self.store.update(task["task_id"], error=f"Ripcord verification failed: {error}")
                 return False
             if result.get("ready") is True:
+                self._note_host_contract(result)
+                if self._host_continuation() is None:
+                    await asyncio.to_thread(self._learn_host_continuation)
                 try:
                     resume = self._native_start_body(
                         current, RESUME_QUESTION,
@@ -509,6 +595,7 @@ class MercuryTaskService:
                 except ControlRoomError as error:
                     self.store.update(task["task_id"], error=f"Ripcord resume failed: {error}")
                     return False
+                self._note_host_contract(started)
                 self.store.update(
                     task["task_id"], session_id=started.get("sessionId"), turn_id=started.get("turnId"),
                     cursor=0, answer="", checkpoint_turn_id=None, checkpoint_state="resumed",

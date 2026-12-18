@@ -80,6 +80,19 @@ REQUIRED_CAPABILITIES = ("research", "repository_edit", "shell", "git")
 # writes the whole report into the turn row before any presentation.
 TURN_STATES = {"complete": "completed", "failed": "failed",
                "interrupted": "cancelled", "canceled": "cancelled"}
+# Control Room's checkpoint continuation, as its native API reports it: a turn carries a computed
+# ``continuation`` {state, owner, sessionId, message} and a ``terminal`` flag that is true only
+# once that turn's whole successor chain in the same conversation has resolved. Mercury never
+# reads continuation progress off a stage event or a state name, only off these fields.
+# ``start`` accepts ``continuationOwner`` only together with a rollover (or resume) request, so an
+# IDE dispatch asks for host-owned adaptive rollover as one pair.
+HOST_OWNER = "host"
+# How long a negative capability verdict is trusted before the host is checked again, so a
+# Control Room that gains the contract is picked up without restarting Mercury.
+CONTINUATION_RETRY_AFTER = 600.0
+# Bound on one chain walk. Control Room nests continuations at most 8 deep and the walk stops at
+# the first turn without a successor, so this only ever ends a cycle.
+CHAIN_LIMIT = 16
 # The assignment outcome a new dispatch asks the worker to state, so a finished
 # turn is never read as a successful assignment. The registry reads the label
 # line itself (_report_outcome); this text only asks the worker for it.
@@ -553,6 +566,20 @@ class Dispatches:
                 db.execute("ALTER TABLE dispatches ADD COLUMN workspace_id TEXT")
             if "workspace_name" not in dispatch_columns:
                 db.execute("ALTER TABLE dispatches ADD COLUMN workspace_name TEXT")
+            # The continuation a dispatch rides. Control Room owns the chain; these columns keep
+            # the one dispatch id Mercury was given and track the turns of that same dispatch as
+            # attributes: the turn it is currently following, the continuation the host reported
+            # for that turn, and whether the whole chain has resolved. A row written before this
+            # change keeps NULL/0 and is read the previous way until a chain read settles it.
+            for name, definition in (
+                ("current_turn_id", "TEXT"), ("continuation_state", "TEXT"),
+                ("continuation_owner", "TEXT"), ("continuation_message", "TEXT"),
+                ("chain_terminal", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in dispatch_columns:
+                    db.execute(f"ALTER TABLE dispatches ADD COLUMN {name} {definition}")
+            db.execute("""CREATE TABLE IF NOT EXISTS host_capabilities(
+                host TEXT PRIMARY KEY, continuation INTEGER NOT NULL, checked REAL NOT NULL)""")
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=8)
@@ -582,6 +609,22 @@ class Dispatches:
         with self._connect() as db:
             row = db.execute("SELECT * FROM dispatches WHERE id=?", (dispatch_id,)).fetchone()
         return dict(row) if row else None
+
+    def host_capability(self, host):
+        """``(continuation, checked)`` for one Control Room host, or None when nothing is known."""
+        with self._connect() as db:
+            row = db.execute("SELECT continuation, checked FROM host_capabilities WHERE host=?",
+                             (str(host),)).fetchone()
+        return (bool(row["continuation"]), float(row["checked"])) if row else None
+
+    def set_host_capability(self, host, supported):
+        """Record whether a Control Room host carries the continuation contract."""
+        with self.lock, self._connect() as db:
+            db.execute(
+                "INSERT INTO host_capabilities(host,continuation,checked) VALUES(?,?,?) "
+                "ON CONFLICT(host) DO UPDATE SET continuation=excluded.continuation, "
+                "checked=excluded.checked",
+                (str(host), 1 if supported else 0, time.time()))
 
     def list(self, *, limit=10, state=None, surface=None):
         """Recent dispatches, newest first. Read-only; never touches a worker."""
@@ -896,6 +939,64 @@ def _capability_problem(surface, requires, card, *, workspace_id=None, workspace
     return payload
 
 
+def _worker_host_key():
+    """The worker Control Room this registry talks to, as the capability cache key."""
+    return f"{WORKER_ROOT}:{WORKER_PORT}"
+
+
+def carries_contract(turn):
+    """Whether one turn row comes from a Control Room that carries the continuation contract.
+
+    Read from Control Room's own row — a ``terminal`` flag and/or a ``continuation`` object —
+    never from a stage event and never from a state name.
+    """
+    return isinstance(turn, dict) and ("terminal" in turn or "continuation" in turn)
+
+
+def continuation_capability():
+    """Whether the worker Control Room carries the continuation contract: True/False/None.
+
+    ``None`` means no evidence, and every caller then runs the previous behaviour: a host that
+    does not speak the contract is never handed continuation ownership and never has a chain
+    assumed for it. The evidence is one turn row of an already recorded IDE dispatch (the newest
+    one) and it is cached per host in the registry; a negative verdict is re-checked after
+    ``CONTINUATION_RETRY_AFTER`` so a Control Room that gains the contract is picked up.
+    """
+    key = _worker_host_key()
+    known = DISPATCHES.host_capability(key)
+    if known is not None:
+        supported, checked = known
+        if supported or (time.time() - checked) < CONTINUATION_RETRY_AFTER:
+            return supported
+    source = next(((record.get("conversation_id"), record.get("session_id"))
+                   for record in DISPATCHES.list(limit=5, surface="ide")
+                   if record.get("conversation_id") and record.get("session_id")), None)
+    if source is None:
+        return None
+    try:
+        turn = WORKER.turn(WORKER_MIND, source[0], source[1], timeout=15)
+    except ControlRoomError:
+        return None
+    if turn is None:
+        return None
+    supported = carries_contract(turn)
+    DISPATCHES.set_host_capability(key, supported)
+    return supported
+
+
+def _remember_host_contract():
+    """Learn from a start response that this host carries the continuation contract.
+
+    Only a Control Room that carries the contract reports ``continuationOwner``, so the key is
+    positive evidence on either API version; nothing is written once the host is known, and a host
+    that never reports it is never sent the field.
+    """
+    key = _worker_host_key()
+    known = DISPATCHES.host_capability(key)
+    if known is None or known[0] is False:
+        DISPATCHES.set_host_capability(key, True)
+
+
 def lantern_start(message, surface="workbench", conversation_id=None, core=None, requires=None,
                   workspace=None):
     question = _worker_question(message)
@@ -932,10 +1033,20 @@ def lantern_start(message, surface="workbench", conversation_id=None, core=None,
         body = {"workspaceId": target, "presetId": card["id"], "question": question}
         if conversation_id:
             body["conversationId"] = conversation_id
+        # Adaptive rollover, host-owned: Control Room arms and starts the single continuation
+        # itself and Mercury follows that chain from this one dispatch. Both keys travel together
+        # — Control Room refuses an owner without a rollover request — and neither is sent to a
+        # host that has not shown it carries the contract: such a host keeps the previous
+        # behaviour (one turn, no continuation) instead of being told things it cannot honour.
+        if continuation_capability() is True:
+            body["rollover"] = True
+            body["continuationOwner"] = HOST_OWNER
         try:
             result = WORKER.request("POST", f"/api/mycelia/{WORKER_MIND}/native/start", body, timeout=60)
         except ControlRoomError as error:
             return {"error": str(error)}
+        if isinstance(result, dict) and "continuationOwner" in result:
+            _remember_host_contract()
         sid, cid = result.get("sessionId"), result.get("conversationId")
         dispatch_id = DISPATCHES.create(surface="ide", message=question, conversation_id=cid,
                                         session_id=sid, core_id=card["id"],
@@ -1048,6 +1159,24 @@ def _assignment_state(outcome):
     return "unreported"
 
 
+def _continuation_brief(record):
+    """The checkpoint continuation Control Room reported for this dispatch, or None.
+
+    ``current_turn_id`` is the turn of *this same dispatch* Mercury is following: a chain of
+    successor turns stays one dispatch, so a successor turn id is an attribute here and never a
+    new dispatch id. A settled chain keeps the owner that drove it and reports no state: the
+    continuation that carried the work is over, and only a legacy host reports none of this.
+    """
+    state = record.get("continuation_state")
+    owner = record.get("continuation_owner")
+    if not state and not owner and not record.get("continuation_message"):
+        return None
+    return {"state": state,
+            "owner": owner,
+            "message": record.get("continuation_message") or None,
+            "current_turn_id": record.get("current_turn_id") or record.get("session_id")}
+
+
 def _dispatch_brief(record):
     answer = str(record.get("answer") or "")
     outcome = _report_outcome(answer)
@@ -1070,6 +1199,11 @@ def _dispatch_brief(record):
         "created": record.get("created"),
         "updated": record.get("updated"),
         "message": _summary(record.get("message")),
+        # The continuation this dispatch rides, when Control Room reported one, and whether the
+        # whole chain has resolved. A single-turn dispatch reports no continuation and a terminal
+        # chain of one turn.
+        "continuation": _continuation_brief(record),
+        "chain_terminal": bool(record.get("chain_terminal")),
     }
 
 
@@ -1079,6 +1213,7 @@ def _status_payload(record, refresh_note=None):
     payload.update({
         "conversation_id": record.get("conversation_id"),
         "session_id": record.get("session_id"),
+        "current_turn_id": record.get("current_turn_id") or record.get("session_id"),
         "error": record.get("error"),
     })
     if answer.strip():
@@ -1115,50 +1250,169 @@ def lantern_dispatches(limit=10, state=None, surface=None):
     return {"count": len(records), "dispatches": [_dispatch_brief(record) for record in records]}
 
 
+def _follow_chain(head_turn, conversation_id):
+    """The continuation chain from a dispatch's own turn, deepest last.
+
+    Each successor is found through the turn's own ``continuation.sessionId`` — Control Room's own
+    link — never through a stage event and never through a state name. Returns
+    ``(chain, complete)``; ``complete`` is true only when the walk reached a turn with no
+    successor, so a chain that could not be read to its end is never settled from a partial walk.
+    """
+    chain, seen = [], set()
+    turn = head_turn
+    while isinstance(turn, dict) and len(chain) < CHAIN_LIMIT:
+        if turn.get("id") in seen:
+            break
+        seen.add(turn.get("id"))
+        chain.append(turn)
+        continuation = turn.get("continuation")
+        successor = continuation.get("sessionId") if isinstance(continuation, dict) else None
+        if not successor:
+            return chain, True
+        try:
+            turn = WORKER.turn(WORKER_MIND, conversation_id, successor, timeout=15)
+        except ControlRoomError:
+            break
+    return chain, False
+
+
+def _refresh_legacy_turn(record, turn):
+    """The previous live read: Control Room's own turn row, one turn, no chain.
+
+    Used verbatim for a host that does not carry the continuation contract, and for a contract
+    host whose turn row does not either (a dispatch started against the older host).
+    """
+    status = TURN_STATES.get(str(turn.get("state") or ""))
+    if status is None:
+        if record["status"] in TERMINAL_STATES:
+            return record, ("Control Room reports this turn as neither finished nor failed while the "
+                            "registry holds it as finished; showing the stored registry state.")
+        return record, ("the worker turn is still running; its report is stored whole once Control "
+                        "Room finishes the turn.")
+    DISPATCHES.update(record["id"], status=status, answer=str(turn.get("answer") or ""),
+                      error=str(turn.get("error") or "")[:2000] or None,
+                      current_turn_id=turn.get("id") or record.get("session_id"), chain_terminal=1)
+    return DISPATCHES.get(record["id"]), None
+
+
+def _refresh_chain(record, head_turn, conversation_id):
+    """Settle one IDE dispatch from Control Room's continuation chain.
+
+    The dispatch is settled on the chain's last turn and only when that turn's ``terminal`` flag
+    is true: while a successor is pending, starting, started or itself unresolved, the dispatch
+    keeps running, so no notice and no result can fire on an intermediate turn. The stored result
+    is that last turn's report — never a checkpoint handoff — and a chain that ended because the
+    continuation failed is a failure carrying Control Room's message.
+    """
+    chain, complete = _follow_chain(head_turn, conversation_id)
+    last = chain[-1]
+    continuation = last.get("continuation")
+    if not isinstance(continuation, dict):
+        continuation = {}
+    state = str(continuation.get("state") or "")
+    message = str(continuation.get("message") or "")[:2000] or None
+    current_turn_id = last.get("id") or record.get("session_id")
+    owner = str(continuation.get("owner") or "") or record.get("continuation_owner")
+    if not owner:
+        # A settled successor carries no continuation of its own, but the dispatch still rode a
+        # chain: its owner is the one the turn that armed the successor was given, and Control
+        # Room gives every continuation turn the owner of the predecessor it continues.
+        for turn in chain:
+            armed = turn.get("continuation")
+            if isinstance(armed, dict) and armed.get("owner"):
+                owner = str(armed["owner"])
+                break
+    if not (complete and last.get("terminal")):
+        DISPATCHES.update(
+            record["id"],
+            status=("cancelling" if record["status"] == "cancelling" else "running"),
+            current_turn_id=current_turn_id, continuation_state=state or None,
+            continuation_owner=owner, continuation_message=message, chain_terminal=0)
+        if not complete:
+            note = ("the continuation chain could not be read to its end; showing the stored "
+                    "registry state until it can.")
+        else:
+            note = ("the continuation chain has not resolved yet; only the chain's last turn "
+                    "becomes the stored result.")
+        return DISPATCHES.get(record["id"]), note
+    status = TURN_STATES.get(str(last.get("state") or ""))
+    if status is None:
+        return record, (f"Control Room reports the chain's last turn as terminal in state "
+                        f"'{last.get('state')}', which this registry does not map; showing the "
+                        f"stored registry state.")
+    answer, error = str(last.get("answer") or ""), str(last.get("error") or "")[:2000] or None
+    if state == "failed" and status == "completed":
+        # The chain ended because the continuation failed — a host restart, a timeout, a
+        # checkpoint error or a cancellation — even though the turn before it succeeded. The
+        # dispatch is that failure, with Control Room's own message; the preceding turn's
+        # checkpoint handoff is not the final report and is never stored as one.
+        status, answer = "failed", ""
+        error = message or "Control Room's continuation failed."
+    elif state == "failed" and not error:
+        error = message
+    DISPATCHES.update(record["id"], status=status, answer=answer, error=error,
+                      current_turn_id=current_turn_id, continuation_state=state or None,
+                      continuation_owner=owner, continuation_message=message, chain_terminal=1)
+    return DISPATCHES.get(record["id"]), None
+
+
+def _chain_pending(record):
+    """Whether a finished-looking dispatch may still have a live successor to cancel.
+
+    Only a host carrying the contract can have one, and only while a chain read has not settled
+    it (an unreachable host, or a row written before the chain was tracked). Everywhere else a
+    terminal dispatch has nothing left to cancel.
+    """
+    return not record.get("chain_terminal") and continuation_capability() is True
+
+
+def _refresh_ide_dispatch(record):
+    """Best-effort live read of an IDE dispatch, following Control Room's continuation chain.
+
+    Returns the refreshed record and a note (None when the read settled everything). Never
+    raises: an unreachable or wedged host is a note, so registry reads keep working.
+    """
+    conversation_id = record.get("conversation_id")
+    if not conversation_id:
+        return record, ("no conversation id was recorded for this dispatch; showing the stored "
+                        "registry state.")
+    turn_id = record.get("current_turn_id") or record.get("session_id")
+    if not turn_id:
+        return record, ("no turn id was recorded for this dispatch; showing the stored registry "
+                        "state.")
+    try:
+        turn = WORKER.turn(WORKER_MIND, conversation_id, turn_id, timeout=15)
+    except ControlRoomError as error:
+        return record, f"live refresh unavailable ({error}); showing the stored registry state."
+    if turn is None:
+        return record, ("Control Room's conversation has no record of this turn; showing the stored "
+                        "registry state.")
+    if not carries_contract(turn):
+        return _refresh_legacy_turn(record, turn)
+    return _refresh_chain(record, turn, conversation_id)
+
+
 def lantern_status(dispatch_id, refresh=True):
     """One dispatch's execution state and assignment outcome, from the registry.
 
     The stored record is authoritative and always returned. ``refresh`` only adds
     a best-effort live read of an IDE dispatch, and it reads Control Room's own
-    turn row for that dispatch: Control Room writes the worker's whole final
-    report there before any presentation, so that is the only text ever stored as
-    the result. A partial answer is never captured, and a finished dispatch whose
-    stored copy is short of the turn row is reconciled with it. An occupied,
-    unreachable or wedged worker is reported in ``refresh_note`` and never fails
-    the call, so status reads keep working while the IDE is busy.
+    turn rows: Control Room writes the worker's whole report there before any
+    presentation, so that — and only that — is the text ever stored as the result,
+    and a finished dispatch whose stored copy is short of the turn row is
+    reconciled with it. On a host that carries the continuation contract the read
+    follows the dispatch's whole continuation chain and settles it on the chain's
+    last turn, so an intermediate checkpoint handoff is never frozen as the result
+    and a chain that ended in a failed continuation is reported as a failure. An
+    occupied, unreachable or wedged worker is reported in ``refresh_note`` and
+    never fails the call, so status reads keep working while the IDE is busy.
     """
     record, problem = _resolve_or_error(dispatch_id)
     if problem is not None:
         return problem
     refresh_note = None
     if refresh and record["surface"] == "ide" and record.get("session_id"):
-        conversation_id = record.get("conversation_id")
-        if not conversation_id:
-            refresh_note = ("no conversation id was recorded for this dispatch; showing the stored "
-                            "registry state.")
-        else:
-            try:
-                turn = WORKER.turn(WORKER_MIND, conversation_id, record["session_id"], timeout=15)
-            except ControlRoomError as error:
-                refresh_note = f"live refresh unavailable ({error}); showing the stored registry state."
-            else:
-                status = TURN_STATES.get(str((turn or {}).get("state") or ""))
-                if turn is None:
-                    refresh_note = ("Control Room's conversation has no record of this turn; showing "
-                                    "the stored registry state.")
-                elif status is None:
-                    if record["status"] in TERMINAL_STATES:
-                        refresh_note = ("Control Room reports this turn as neither finished nor failed "
-                                        "while the registry holds it as finished; showing the stored "
-                                        "registry state.")
-                    else:
-                        refresh_note = ("the worker turn is still running; its report is stored whole "
-                                        "once Control Room finishes the turn.")
-                else:
-                    DISPATCHES.update(record["id"], status=status,
-                                      answer=str(turn.get("answer") or ""),
-                                      error=str(turn.get("error") or "")[:2000] or None)
-                    record = DISPATCHES.get(record["id"])
+        record, refresh_note = _refresh_ide_dispatch(record)
     return _status_payload(record, refresh_note=refresh_note)
 
 
@@ -1227,12 +1481,37 @@ def lantern_cancel(dispatch_id):
         return problem
     if record["surface"] != "ide":
         return {"error": "Cancellation is only exposed for IDE dispatches; the Workbench card route is synchronous."}
-    if record["status"] in ("completed", "failed", "cancelled"):
-        return {"id": record["id"], "status": record["status"]}
+    # A turn that looks finished may be the head of a chain whose successor is still live, so the
+    # chain is read first and the request goes to the turn Mercury is following: Control Room
+    # resolves a waiting or starting continuation as failed and stops a started one through its
+    # owning runtime, reporting both in `stopped` — a cancel aimed only at the first, already
+    # terminal turn would leave the live successor running.
+    record, refresh_note = _refresh_ide_dispatch(record)
+    if record["status"] in TERMINAL_STATES and not _chain_pending(record):
+        payload = {"id": record["id"], "status": record["status"],
+                   "message": "This dispatch had already resolved its whole chain; nothing was cancelled."}
+        if refresh_note:
+            payload["refresh_note"] = refresh_note
+        return payload
+    turn_id = record.get("current_turn_id") or record.get("session_id")
+    if not turn_id:
+        return {"error": f"Dispatch {record['id']} records no Control Room turn to cancel, so no "
+                         "cancellation was requested."}
     try:
-        result = WORKER.request("POST", f"/api/mycelia/{WORKER_MIND}/native/{record['session_id']}/cancel", {}, timeout=30)
+        result = WORKER.request("POST", f"/api/mycelia/{WORKER_MIND}/native/{turn_id}/cancel", {},
+                                timeout=30)
         DISPATCHES.update(record["id"], status="cancelling")
-        return {"id": record["id"], "status": "cancelling", "worker": result}
+        continuation = result.get("continuation") if isinstance(result, dict) else None
+        if isinstance(continuation, dict) and continuation.get("state"):
+            # Control Room's own account of the chain it just acted on, kept as this dispatch's
+            # continuation attributes; the next chain read settles the dispatch itself.
+            DISPATCHES.update(record["id"], continuation_state=str(continuation["state"]),
+                              continuation_owner=str(continuation.get("owner") or "") or None,
+                              continuation_message=str(continuation.get("message") or "")[:2000] or None)
+        return {"id": record["id"], "status": "cancelling", "turn_id": turn_id, "worker": result,
+                "continuation": continuation if isinstance(continuation, dict) else None,
+                "message": ("Control Room was asked to cancel this dispatch's continuation chain, "
+                            "starting at the turn Mercury is following.")}
     except ControlRoomError as error:
         return {"error": str(error)}
 
