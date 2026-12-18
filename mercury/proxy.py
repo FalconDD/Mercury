@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, CoreSelectionStore
+from .history import format_jst, parse_timestamp
 from .skills import SkillError, SkillLibrary
 
 HOME = Path.home()
@@ -71,6 +72,9 @@ MAX_LOOP = 8
 MAX_RESULT_PAGE = 8_000
 MAX_RESULT_PAGE_LIMIT = 16_000
 TERMINAL_STATES = ("completed", "failed", "cancelled")
+# How long a successful host contact is trusted before a dispatch's host status
+# reads as stale. Contact is not progress: only a newer live read moves it.
+HOST_STALE_AFTER = 600.0
 # Capability names a dispatch may declare as needed. The list is closed, so an
 # unknown name is rejected instead of silently skipping the check. Which surface
 # has which capability is Control Room's configuration, never assumed here.
@@ -253,7 +257,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "lantern_worker_status",
-            "description": "One Mercury worker dispatch's state from the operational dispatch registry, read-only and independent of any worker or IDE activity. Returns execution state (did the worker turn run), the worker's own reported assignment outcome, the workspace it ran in (id and name; null for a record written before workspaces were recorded), and whether a result is stored. The dispatch id may be a unique prefix; an ambiguous prefix returns the candidates instead of guessing.",
+            "description": "One Mercury worker dispatch's state from the operational dispatch registry, read-only and independent of any worker or IDE activity. Returns execution state (did the worker turn run), the worker's own reported assignment outcome, the workspace it ran in (id and name; null for a record written before workspaces were recorded), whether a result is stored, and the timing facts in both human JST and machine form: created (immutable — a dispatch's origin cannot be rewritten), executed_at (Control Room's own recorded turn completion time; null when the host supplied none, never fabricated), terminal_observed_at (when Mercury first saw the dispatch terminal, set once and not moved by a later refresh), last_contact_at (the last successful host contact) and last_activity (the host's own activity text). host_status says how much is actually known — contacted, stale, unreachable, unknown, or settled once terminal — and host_note states plainly when no worker activity was observed; a successful contact means the host answered, never that the worker made progress. The dispatch id may be a unique prefix; an ambiguous prefix returns the candidates instead of guessing.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -268,7 +272,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "lantern_worker_dispatches",
-            "description": "List recent Mercury worker dispatches from the operational dispatch registry (read-only): id, surface, core, the workspace it ran in, state, outcome, timestamps and whether a result is stored. Use this to find a dispatch id before fetching its result.",
+            "description": "List recent Mercury worker dispatches from the operational dispatch registry (read-only): id, surface, core, the workspace it ran in, state, outcome, whether a result is stored, and the timing/host facts — created, last successful host contact, and once terminal Control Room's own execution time and Mercury's first observation of the terminal state — with host_status. Last contact is contact, not progress; executed/observed are null where the host supplied no time and are never fabricated. Use this to find a dispatch id before fetching its result.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -556,16 +560,12 @@ class Dispatches:
                 requested_at REAL NOT NULL, claimed REAL, delivered REAL, closed INTEGER NOT NULL DEFAULT 0,
                 attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
                 PRIMARY KEY(dispatch_id, thread_key))""")
-            dispatch_columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatches)")}
-            if "core_id" not in dispatch_columns:
-                db.execute("ALTER TABLE dispatches ADD COLUMN core_id TEXT")
+            self._add_column(db, "core_id", "TEXT")
             # Additive and safe on an existing database: a row written before this change keeps
             # NULL here and reads as unassigned. It is never back-filled with the bound workspace,
             # which such a dispatch never named.
-            if "workspace_id" not in dispatch_columns:
-                db.execute("ALTER TABLE dispatches ADD COLUMN workspace_id TEXT")
-            if "workspace_name" not in dispatch_columns:
-                db.execute("ALTER TABLE dispatches ADD COLUMN workspace_name TEXT")
+            self._add_column(db, "workspace_id", "TEXT")
+            self._add_column(db, "workspace_name", "TEXT")
             # The continuation a dispatch rides. Control Room owns the chain; these columns keep
             # the one dispatch id Mercury was given and track the turns of that same dispatch as
             # attributes: the turn it is currently following, the continuation the host reported
@@ -575,11 +575,34 @@ class Dispatches:
                 ("current_turn_id", "TEXT"), ("continuation_state", "TEXT"),
                 ("continuation_owner", "TEXT"), ("continuation_message", "TEXT"),
                 ("chain_terminal", "INTEGER NOT NULL DEFAULT 0"),
+                # Dispatch timing and host activity. All nullable and additive: a row written
+                # before this change keeps NULL for every one and reads as unknown, and nothing
+                # is back-filled. ``executed_at`` is the host's own recorded turn completion time
+                # (from the turn's provenance ``completedAt``), ``terminal_observed_at`` when
+                # Mercury first saw the dispatch terminal, ``last_contact_at`` the last successful
+                # status/refresh call to the host API (contact, not progress) and ``last_activity``
+                # the host's own activity text read at that contact.
+                ("executed_at", "REAL"), ("terminal_observed_at", "REAL"),
+                ("last_contact_at", "REAL"), ("last_activity", "TEXT"),
             ):
-                if name not in dispatch_columns:
-                    db.execute(f"ALTER TABLE dispatches ADD COLUMN {name} {definition}")
+                self._add_column(db, name, definition)
             db.execute("""CREATE TABLE IF NOT EXISTS host_capabilities(
                 host TEXT PRIMARY KEY, continuation INTEGER NOT NULL, checked REAL NOT NULL)""")
+
+    @staticmethod
+    def _add_column(db, name, definition):
+        """Add an additive column, tolerating a migration that already ran.
+
+        Several per-file pytest subprocesses import this module in parallel against
+        the shared STATE_DB: two can read the table before either ALTERs, so the
+        loser sees "duplicate column name". That is the column already existing,
+        not a failure.
+        """
+        try:
+            db.execute(f"ALTER TABLE dispatches ADD COLUMN {name} {definition}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=8)
@@ -591,6 +614,8 @@ class Dispatches:
         dispatch_id = uuid4().hex
         now = time.time()
         with self.lock, self._connect() as db:
+            # ``created`` is the dispatch's creation time, recorded once here and never written
+            # again (``update`` refuses it), so a dispatch's origin cannot be rewritten later.
             db.execute(
                 "INSERT INTO dispatches(id,surface,status,worker_mind,conversation_id,session_id,message,"
                 "created,updated,core_id,workspace_id,workspace_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -600,10 +625,42 @@ class Dispatches:
         return dispatch_id
 
     def update(self, dispatch_id, **fields):
+        """Mutate a dispatch. ``created`` is immutable and never written here.
+
+        When the new status is terminal, Mercury's first observation of that
+        terminal state is recorded once and a time the host already supplied is
+        kept: a later refresh of an already-terminal dispatch moves neither.
+        """
+        fields.pop("created", None)
         fields["updated"] = time.time()
-        keys = ", ".join(f"{key}=?" for key in fields)
         with self.lock, self._connect() as db:
+            if fields.get("status") in TERMINAL_STATES:
+                row = db.execute("SELECT terminal_observed_at, executed_at FROM dispatches WHERE id=?",
+                                 (dispatch_id,)).fetchone()
+                if row is not None:
+                    if not row["terminal_observed_at"]:
+                        fields["terminal_observed_at"] = fields["updated"]
+                    # ``executed_at`` is only ever the host's own time: a refresh never
+                    # overwrites one already recorded, and a caller that supplies none leaves
+                    # the column untouched rather than fabricating it.
+                    if fields.get("executed_at") is None or row["executed_at"]:
+                        fields.pop("executed_at", None)
+            keys = ", ".join(f"{key}=?" for key in fields)
             db.execute(f"UPDATE dispatches SET {keys} WHERE id=?", (*fields.values(), dispatch_id))
+
+    def note_contact(self, dispatch_id, *, activity=None):
+        """Record one successful host contact (a status/refresh read) and the host's own
+        reported activity, kept distinct from progress. Never fabricates activity."""
+        text = None
+        if activity:
+            text = str(activity).strip()[:2000] or None
+        with self.lock, self._connect() as db:
+            if text is None:
+                db.execute("UPDATE dispatches SET last_contact_at=? WHERE id=?",
+                           (time.time(), dispatch_id))
+            else:
+                db.execute("UPDATE dispatches SET last_contact_at=?, last_activity=? WHERE id=?",
+                           (time.time(), text, dispatch_id))
 
     def get(self, dispatch_id):
         with self._connect() as db:
@@ -1177,6 +1234,54 @@ def _continuation_brief(record):
             "current_turn_id": record.get("current_turn_id") or record.get("session_id")}
 
 
+def _host_turn_completed_at(turn):
+    """Control Room's own completion time for one worker turn, or None.
+
+    Read from the turn's provenance snapshot (``completedAt``, written when the
+    runtime finished the turn). None when the host supplies none — never guessed.
+    """
+    provenance = turn.get("provenance") if isinstance(turn, dict) else None
+    value = provenance.get("completedAt") if isinstance(provenance, dict) else None
+    return parse_timestamp(value)
+
+
+def _host_status(record, *, unreachable=False):
+    """How much is actually known about the host, without implying progress.
+
+    ``settled`` the dispatch is terminal; ``unreachable`` the last refresh got no
+    answer from the host API; ``unknown`` no successful contact was ever recorded;
+    ``stale`` the last successful contact is older than ``HOST_STALE_AFTER``;
+    otherwise ``contacted``. A successful contact is contact, not progress — only
+    ``last_activity`` is the host's own record of what the worker was doing.
+    """
+    if str(record.get("status") or "") in TERMINAL_STATES:
+        return "settled"
+    if unreachable:
+        return "unreachable"
+    contact = record.get("last_contact_at")
+    if contact is None:
+        return "unknown"
+    try:
+        age = time.time() - float(contact)
+    except (TypeError, ValueError):
+        return "unknown"
+    return "stale" if age > HOST_STALE_AFTER else "contacted"
+
+
+def _host_note(status, record):
+    """A plain sentence for a host status that observed no worker progress."""
+    if status == "unreachable":
+        return ("No answer came back from the Control Room host API on the last refresh; no "
+                "worker activity was observed. This is not progress.")
+    if status == "unknown":
+        return ("No successful host contact has been recorded for this dispatch; the registry "
+                "shows no observed worker activity.")
+    if status == "stale":
+        return (f"The last successful host contact was {format_jst(record.get('last_contact_at'))}; "
+                "nothing later was observed, so no progress is implied.")
+    return None
+
+
 def _dispatch_brief(record):
     answer = str(record.get("answer") or "")
     outcome = _report_outcome(answer)
@@ -1197,7 +1302,24 @@ def _dispatch_brief(record):
         "result_available": bool(answer.strip()),
         "result_length": len(answer),
         "created": record.get("created"),
+        "created_jst": format_jst(record.get("created")),
         "updated": record.get("updated"),
+        "updated_jst": format_jst(record.get("updated")),
+        # The host's own terminal execution time for the worker turn, and when Mercury first
+        # observed the dispatch terminal. Each is recorded once and never moved by a later
+        # refresh; a host that supplies no time leaves executed_at unknown, never guessed.
+        "executed_at": record.get("executed_at"),
+        "executed_jst": format_jst(record.get("executed_at")),
+        "terminal_observed_at": record.get("terminal_observed_at"),
+        "terminal_observed_jst": format_jst(record.get("terminal_observed_at")),
+        # A successful host contact is not progress: last_contact_at is the last successful
+        # status/refresh call and last_activity the host's own record of what the worker was
+        # doing (null when the host reported none, or before any contact was made).
+        "last_contact_at": record.get("last_contact_at"),
+        "last_contact_jst": format_jst(record.get("last_contact_at")),
+        "last_activity": record.get("last_activity"),
+        "terminal": str(record.get("status") or "") in TERMINAL_STATES,
+        "host_status": _host_status(record),
         "message": _summary(record.get("message")),
         # The continuation this dispatch rides, when Control Room reported one, and whether the
         # whole chain has resolved. A single-turn dispatch reports no continuation and a terminal
@@ -1207,9 +1329,15 @@ def _dispatch_brief(record):
     }
 
 
-def _status_payload(record, refresh_note=None):
+def _status_payload(record, refresh_note=None, unreachable=False):
     answer = str(record.get("answer") or "")
     payload = _dispatch_brief(record)
+    # The refresh's own contact outcome decides host_status here (a terminal dispatch stays
+    # settled regardless); this is the one field that honestly reports an unreachable host.
+    payload["host_status"] = _host_status(record, unreachable=unreachable)
+    host_note = _host_note(payload["host_status"], record)
+    if host_note:
+        payload["host_note"] = host_note
     payload.update({
         "conversation_id": record.get("conversation_id"),
         "session_id": record.get("session_id"),
@@ -1291,7 +1419,10 @@ def _refresh_legacy_turn(record, turn):
                         "Room finishes the turn.")
     DISPATCHES.update(record["id"], status=status, answer=str(turn.get("answer") or ""),
                       error=str(turn.get("error") or "")[:2000] or None,
-                      current_turn_id=turn.get("id") or record.get("session_id"), chain_terminal=1)
+                      current_turn_id=turn.get("id") or record.get("session_id"), chain_terminal=1,
+                      # The host's own completion time for the turn; update() keeps it only on
+                      # the first terminal write and never fabricates one the host did not supply.
+                      executed_at=_host_turn_completed_at(turn))
     return DISPATCHES.get(record["id"]), None
 
 
@@ -1352,7 +1483,10 @@ def _refresh_chain(record, head_turn, conversation_id):
         error = message
     DISPATCHES.update(record["id"], status=status, answer=answer, error=error,
                       current_turn_id=current_turn_id, continuation_state=state or None,
-                      continuation_owner=owner, continuation_message=message, chain_terminal=1)
+                      continuation_owner=owner, continuation_message=message, chain_terminal=1,
+                      # The chain's last turn carries its own host completion time; update()
+                      # records the first one and never overwrites a later refresh.
+                      executed_at=_host_turn_completed_at(last))
     return DISPATCHES.get(record["id"]), None
 
 
@@ -1369,27 +1503,37 @@ def _chain_pending(record):
 def _refresh_ide_dispatch(record):
     """Best-effort live read of an IDE dispatch, following Control Room's continuation chain.
 
-    Returns the refreshed record and a note (None when the read settled everything). Never
-    raises: an unreachable or wedged host is a note, so registry reads keep working.
+    Returns ``(record, note, contacted)``. ``contacted`` is the fact a caller needs to report the
+    host honestly: True when the host answered this refresh (a successful API call), False when
+    it did not, and None when no host call was attempted (no conversation or turn id recorded).
+    A successful contact is recorded on the dispatch — ``last_contact_at`` and the host's own
+    activity text — so contact stays distinct from progress. Never raises: an unreachable or
+    wedged host is a note, so registry reads keep working.
     """
     conversation_id = record.get("conversation_id")
     if not conversation_id:
         return record, ("no conversation id was recorded for this dispatch; showing the stored "
-                        "registry state.")
+                        "registry state."), None
     turn_id = record.get("current_turn_id") or record.get("session_id")
     if not turn_id:
         return record, ("no turn id was recorded for this dispatch; showing the stored registry "
-                        "state.")
+                        "state."), None
     try:
         turn = WORKER.turn(WORKER_MIND, conversation_id, turn_id, timeout=15)
     except ControlRoomError as error:
-        return record, f"live refresh unavailable ({error}); showing the stored registry state."
+        return record, f"live refresh unavailable ({error}); showing the stored registry state.", False
+    # The host answered: record the contact and its own reported activity, then re-read the row so
+    # the note and the payload carry it. Contact is never progress.
+    DISPATCHES.note_contact(record["id"], activity=(turn or {}).get("activity"))
+    record = DISPATCHES.get(record["id"]) or record
     if turn is None:
         return record, ("Control Room's conversation has no record of this turn; showing the stored "
-                        "registry state.")
+                        "registry state."), True
     if not carries_contract(turn):
-        return _refresh_legacy_turn(record, turn)
-    return _refresh_chain(record, turn, conversation_id)
+        refreshed, note = _refresh_legacy_turn(record, turn)
+        return refreshed, note, True
+    refreshed, note = _refresh_chain(record, turn, conversation_id)
+    return refreshed, note, True
 
 
 def lantern_status(dispatch_id, refresh=True):
@@ -1411,9 +1555,11 @@ def lantern_status(dispatch_id, refresh=True):
     if problem is not None:
         return problem
     refresh_note = None
+    unreachable = False
     if refresh and record["surface"] == "ide" and record.get("session_id"):
-        record, refresh_note = _refresh_ide_dispatch(record)
-    return _status_payload(record, refresh_note=refresh_note)
+        record, refresh_note, contacted = _refresh_ide_dispatch(record)
+        unreachable = contacted is False
+    return _status_payload(record, refresh_note=refresh_note, unreachable=unreachable)
 
 
 def lantern_result(dispatch_id, offset=0, length=None):
@@ -1464,11 +1610,21 @@ def dispatch_status_text(limit=5):
         brief = _dispatch_brief(record)
         outcome = brief["outcome"] if brief["assignment"] != "unreported" else "outcome unreported"
         workspace = brief["workspace"]
+        # Timing and host activity on the same line: created is immutable, contact is the last
+        # successful host read (contact, not progress), and observed/executed appear only once the
+        # dispatch is terminal. None of these ever imply the worker made progress.
+        timing = (f"host={brief['host_status']} created={brief['created_jst']} "
+                  f"contact={brief['last_contact_jst']}")
+        if brief["terminal"]:
+            timing += f" observed={brief['terminal_observed_jst']} executed={brief['executed_jst']}"
+        if brief["last_activity"]:
+            activity = " ".join(str(brief["last_activity"]).split())[:60]
+            timing += f" activity={activity}"
         lines.append(
             f"- {brief['id']} {brief['surface']} "
             f"core={brief['core_id'] or '-'} ws={workspace['name'] if workspace else 'unreported'} "
             f"{brief['status']}/{brief['assignment']} ({outcome}) "
-            f"result={'yes' if brief['result_available'] else 'no'}"
+            f"result={'yes' if brief['result_available'] else 'no'} {timing}"
             + (f" — {brief['message'][:80]}" if brief["message"] else "")
         )
     lines.append("Full results: lantern_worker_result dispatch_id=<id> (paginated; has_more/next).")
@@ -1486,7 +1642,7 @@ def lantern_cancel(dispatch_id):
     # resolves a waiting or starting continuation as failed and stops a started one through its
     # owning runtime, reporting both in `stopped` — a cancel aimed only at the first, already
     # terminal turn would leave the live successor running.
-    record, refresh_note = _refresh_ide_dispatch(record)
+    record, refresh_note, _ = _refresh_ide_dispatch(record)
     if record["status"] in TERMINAL_STATES and not _chain_pending(record):
         payload = {"id": record["id"], "status": record["status"],
                    "message": "This dispatch had already resolved its whole chain; nothing was cancelled."}

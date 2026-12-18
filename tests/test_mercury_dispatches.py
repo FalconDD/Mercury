@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from mercury import proxy
 from mercury.control_room import ControlRoomError
+from mercury.history import parse_timestamp
 from mercury.gateway import handle_mercury_inbound, _thread_key
 from mercury.local_tasks import MercuryTaskService
 
@@ -286,6 +287,139 @@ class DispatchRegistryTests(unittest.TestCase):
         self.assertIn("investigate lantern", text)
         self.assertIn("lantern_worker_result", text)
         self.assertEqual(len(text.splitlines()), 3)
+
+
+class DispatchTimingTests(unittest.TestCase):
+    """Dispatch timing is the host's own, recorded once; contact is never progress."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.registry = proxy.Dispatches(Path(tmp.name) / "dispatch.sqlite3")
+        patcher = patch.object(proxy, "DISPATCHES", self.registry)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.db_path = self.registry.path
+
+    def _ide(self, **fields):
+        dispatch_id = self.registry.create(surface="ide", message="task",
+                                          conversation_id="c-1", session_id="s-1")
+        if fields:
+            self.registry.update(dispatch_id, **fields)
+        return dispatch_id
+
+    def test_created_is_immutable(self):
+        dispatch_id = self._ide()
+        original = self.registry.get(dispatch_id)["created"]
+        # update() refuses `created`: a dispatch's origin cannot be rewritten later.
+        self.registry.update(dispatch_id, created=1.0, status="running")
+        self.assertEqual(self.registry.get(dispatch_id)["created"], original)
+        self.assertEqual(proxy.lantern_status(dispatch_id, refresh=False)["created"], original)
+
+    def test_host_time_and_first_observation_are_recorded_once(self):
+        dispatch_id = self._ide()
+        host = FakeWorkerHost(turns={("c-1", "s-1"): {
+            "state": "complete", "answer": "done\nOutcome: success", "error": None,
+            "provenance": {"completedAt": "2026-01-02T03:04:05+00:00"}}})
+        with patch.object(proxy.WORKER, "turn", host.turn):
+            first = proxy.lantern_status(dispatch_id)
+        self.assertEqual(first["status"], "completed")
+        self.assertTrue(first["terminal"])
+        self.assertEqual(first["executed_at"], parse_timestamp("2026-01-02T03:04:05+00:00"))
+        observed = first["terminal_observed_at"]
+        self.assertIsNotNone(observed)
+        # A later refresh, with a different host time, moves neither: each was recorded once.
+        host.turns = {("c-1", "s-1"): dict(host.turns[("c-1", "s-1")],
+                                           provenance={"completedAt": "2026-05-06T07:08:09+00:00"})}
+        with patch.object(proxy.WORKER, "turn", host.turn):
+            second = proxy.lantern_status(dispatch_id)
+        self.assertEqual(second["executed_at"], first["executed_at"])
+        self.assertEqual(second["terminal_observed_at"], observed)
+
+    def test_contract_chain_records_the_last_turns_host_time(self):
+        dispatch_id = self._ide()
+        host = FakeWorkerHost(turns={
+            ("c-1", "s-1"): {"id": "s-1", "state": "complete", "answer": "Checkpoint handoff.",
+                             "terminal": False,
+                             "continuation": {"state": "started", "owner": "host", "sessionId": "s-2"},
+                             "provenance": {"completedAt": 100.0}},
+            ("c-1", "s-2"): {"id": "s-2", "state": "complete", "answer": "Final.\nOutcome: success",
+                             "terminal": True, "continuation": None, "provenance": {"completedAt": 200.0}},
+        })
+        with patch.object(proxy.WORKER, "turn", host.turn):
+            status = proxy.lantern_status(dispatch_id)
+        self.assertEqual(status["status"], "completed")
+        self.assertEqual(status["current_turn_id"], "s-2")
+        # The host's own time for the chain's last turn, not the intermediate one.
+        self.assertEqual(status["executed_at"], 200.0)
+
+    def test_host_time_is_never_fabricated(self):
+        dispatch_id = self._ide()
+        host = FakeWorkerHost(turns={("c-1", "s-1"): {
+            "state": "complete", "answer": "done", "error": None}})
+        with patch.object(proxy.WORKER, "turn", host.turn):
+            status = proxy.lantern_status(dispatch_id)
+        self.assertEqual(status["status"], "completed")
+        self.assertIsNone(status["executed_at"])
+        self.assertEqual(status["executed_jst"], "unknown")
+
+    def test_successful_contact_is_recorded_and_is_not_progress(self):
+        dispatch_id = self._ide()
+        host = FakeWorkerHost(turns={("c-1", "s-1"): {
+            "state": "running", "answer": "", "activity": "editing proxy.py"}})
+        before = time.time()
+        with patch.object(proxy.WORKER, "turn", host.turn):
+            status = proxy.lantern_status(dispatch_id)
+        self.assertEqual(status["status"], "running")
+        self.assertEqual(status["host_status"], "contacted")
+        self.assertGreaterEqual(status["last_contact_at"], before)
+        self.assertEqual(status["last_activity"], "editing proxy.py")
+        # Contact says the host answered; it carries no host_note implying activity.
+        self.assertNotIn("host_note", status)
+
+    def test_unreachable_host_is_reported_as_no_progress(self):
+        dispatch_id = self._ide()
+        host = FakeWorkerHost(turn_failure=ControlRoomError(503, "Control Room is unreachable."))
+        with patch.object(proxy.WORKER, "turn", host.turn):
+            status = proxy.lantern_status(dispatch_id)
+        self.assertEqual(status["host_status"], "unreachable")
+        self.assertIn("not progress", status["host_note"])
+        self.assertIsNone(status["last_contact_at"])
+        self.assertIn("live refresh unavailable", status["refresh_note"])
+
+    def test_historical_rows_keep_timing_null_and_read_as_unknown(self):
+        _insert(self.db_path, "e" * 32, surface="ide", status="completed", answer="old report",
+                session_id="s-0", conversation_id="c-0", created=100.0)
+        status = proxy.lantern_status("e" * 32, refresh=False)
+        self.assertIsNone(status["executed_at"])
+        self.assertEqual(status["executed_jst"], "unknown")
+        self.assertIsNone(status["terminal_observed_at"])
+        self.assertEqual(status["terminal_observed_jst"], "unknown")
+        self.assertIsNone(status["last_contact_at"])
+        self.assertIsNone(status["last_activity"])
+        self.assertEqual(status["host_status"], "settled")
+
+    def test_status_text_shows_jst_times_and_host_state_on_one_line(self):
+        dispatch_id = self._ide()
+        self.registry.note_contact(dispatch_id, activity="long\nrunning\nactivity")
+        text = proxy.dispatch_status_text()
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 3)  # header + one record line + footer
+        self.assertIn("host=contacted", lines[1])
+        self.assertIn("created=", lines[1])
+        self.assertIn("JST", lines[1])
+        self.assertIn("ws=unreported", lines[1])
+        self.assertIn("activity=long running activity", lines[1])
+
+    def test_status_text_shows_observed_and_executed_once_terminal(self):
+        dispatch_id = self._ide()
+        self.registry.update(dispatch_id, status="completed", answer="done",
+                             executed_at=1_700_000_000.0)
+        lines = proxy.dispatch_status_text().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertIn("host=settled", lines[1])
+        self.assertIn("observed=", lines[1])
+        self.assertIn("executed=", lines[1])
 
 
 class AuxiliaryGuardTests(unittest.TestCase):
