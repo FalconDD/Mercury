@@ -1048,7 +1048,15 @@ class MercuryTaskService:
             lines.append("Error: " + task["error"][:2000])
         lines.append("Returned to chat.")
         await self._send(runner, source, "\n\n".join(lines))
-        self.store.update(task_id, state="CHAT", finished_at=_now())
+        updates = {"state": "CHAT", "finished_at": _now()}
+        if status == "cancelled":
+            # A cancelled task is terminal: no decision is pending and no checkpoint will be
+            # continued, so none of that state may outlive it in the row a restart reads.
+            updates.update(
+                approval_request_id=None, approval_detail=None, approval_kind=None,
+                approval_notified=0, awaiting_user=0,
+                checkpoint_turn_id=None, checkpoint_state=None)
+        self.store.update(task_id, **updates)
         await self.recover_queued(runner, source, task["thread_key"])
 
     async def recover(self, runner, source, thread_key):

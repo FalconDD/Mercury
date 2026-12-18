@@ -202,7 +202,13 @@ async def _drain_queue_when_idle(runner, service, event, source):
     for this process, so the durable queue is drained only after it empties — a row left behind (a
     follow-up the depth cap dropped, or one recorded before a restart) then runs in its own order
     instead of jumping ahead of a turn already waiting.
+
+    A local task owns the conversation until it ends: ``_local_task_command`` queues an ordinary
+    message and promises it runs when the task finishes, and ``_finalize`` drains the queue then.
+    Draining here would answer it immediately, behind that promise.
     """
+    if service.store.active_task(_thread_key(source)) is not None:
+        return
     resolve = getattr(runner, "_delivery_adapter_for", None)
     overflow = getattr(runner, "_overflow_queue", None)
     if resolve is None or overflow is None:

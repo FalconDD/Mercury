@@ -179,14 +179,14 @@ def _mercury_runner(tmp, *, authority=False, real_state=False):
         yield adapter, delivered, runner
 
 
-def _event(text, message_id, media=None, filename="shot.png"):
+def _event(text, message_id, media=None, filename="shot.png", mime="image/png"):
     return MessageEvent(
         text=text, message_type=MessageType.PHOTO if media else MessageType.TEXT,
         source=SessionSource(platform=Platform.DISCORD, chat_type="dm",
                              chat_id="busy-queue-chat", user_id="busy-queue-user"),
         message_id=message_id,
         media_urls=[media] if media else [],
-        media_types=["image/png"] if media else [],
+        media_types=[mime] if media else [],
         media_filenames=[filename] if media else [],
     )
 
