@@ -12,7 +12,7 @@ import json
 import sqlite3
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
 PAIRING_APP_ID = 0x43525031
@@ -136,6 +136,22 @@ class ControlRoomClient:
             if isinstance(turn, dict) and turn.get("id") == turn_id:
                 return turn
         return None
+
+    def lifecycle_events(self, mind_id: str, *, conversation=None, turn=None, after=None,
+                         since=None, limit=None, order=None, timeout: int = 30):
+        """One page of Control Room's lifecycle event log (GET only; the host owns recording).
+
+        ``after`` is the exclusive sequence cursor, ``since`` an ISO lower bound and ``order``
+        ``asc`` (the only order a cursor read uses here). Only the parameters the caller actually
+        set are sent, so the host's own defaults stay the defaults.
+        """
+        params = {name: value for name, value in (
+            ("conversation", conversation), ("turn", turn), ("after", after), ("since", since),
+            ("limit", limit), ("order", order)) if value is not None}
+        path = f"/api/mycelia/{mind_id}/lifecycle-events"
+        if params:
+            path += "?" + urlencode(params)
+        return self.request("GET", path, timeout=timeout)
 
     def memory_access_check(self, preset_id: str):
         return self.request("POST", "/api/memory-access/check", {"presetId": preset_id})

@@ -34,10 +34,13 @@ notices for different conversations proceed independently.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
+from datetime import datetime, timezone
 
 from . import proxy
+from .history import parse_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +54,19 @@ CLAIM_GRACE_SECONDS = 60.0
 # Deliveries are retried by later sweeps; a permanently failing send is retired with the error
 # recorded rather than retried forever.
 MAX_DELIVERY_ATTEMPTS = 5
+# Lifecycle reads: one page is bounded, and a sweep reads at most this many pages so a long log
+# never holds the sweep open; the next sweep continues from the persisted cursor.
+EVENT_PAGE_LIMIT = 200
+MAX_EVENT_PAGES = 4
+# A steer event carries no request id, so it is correlated with Mercury's own recorded steer only
+# when the turn matches and the event time is this close to the recorded attempt.
+STEER_CORRELATION_WINDOW = 600.0
+# Registration backfills from the dispatch's own creation, with this margin for clock skew
+# between Control Room's event stamp and Mercury's stored created time.
+SINCE_MARGIN_SECONDS = 5.0
+# A host that answered 404 for the lifecycle-events route is not asked again for this long; after
+# that a host upgrade is allowed to be discovered.
+CAPABILITY_RECHECK_SECONDS = 3600.0
 
 
 def notice_text(payload):
@@ -84,6 +100,113 @@ def notice_text(payload):
                      f"lantern_worker_result dispatch_id={dispatch_id} (paginated).")
     lines.append("(Posted by the Mercury host when this dispatch ended; no polling was needed.)")
     return "\n".join(lines)
+
+
+def _trim(value, limit=200):
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _request_kinds(request):
+    """The opt-in kinds a recorded request carries; absent or unreadable is completion-only."""
+    raw = (request or {}).get("kinds")
+    if not raw:
+        return []
+    try:
+        values = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return []
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, (list, tuple)):
+        return []
+    return [str(value) for value in values]
+
+
+def _event_on_chain(event, chain):
+    """Whether an event belongs to this dispatch's own chain, not another turn's task."""
+    turns = {str(turn) for turn in chain or [] if turn}
+    return any(str(event.get(key) or "") in turns
+               for key in ("turnId", "predTurnId", "succTurnId"))
+
+
+def _extend_chain(event, chain):
+    """Grow the chain by the links the event itself reports (Control Room's own correlation)."""
+    turns = list(chain or [])
+    succ = str(event.get("succTurnId") or "").strip()
+    turn = str(event.get("turnId") or "").strip()
+    pred = str(event.get("predTurnId") or "").strip()
+    if succ and succ not in turns:
+        turns.append(succ)
+    if turn and pred in turns and turn not in turns:
+        turns.append(turn)
+    return turns
+
+
+def _steer_correlation(record, event, turn_id):
+    """Whether an event can be attributed to Mercury's recorded steer — stated honestly.
+
+    Control Room exposes no steer request id, so this is a turn-and-time correlation only. It
+    never claims the notice *is* the caller's steer when the evidence does not line up.
+    """
+    recorded_turn = str(record.get("steer_turn_id") or "")
+    recorded_at = parse_timestamp(record.get("steer_at"))
+    event_at = parse_timestamp(event.get("at"))
+    if (str(record.get("steer_state") or "") == "accepted" and recorded_turn
+            and recorded_turn == str(turn_id or "")
+            and recorded_at is not None and event_at is not None
+            and abs(event_at - recorded_at) <= STEER_CORRELATION_WINDOW):
+        return "correlates with the steer Mercury recorded for this turn"
+    return ("no steer request id is exposed; cannot be correlated with a specific steer request, "
+            "so this is not claimed as your steer")
+
+
+def lifecycle_notice_text(record, event):
+    """One plain line for one lifecycle event, stating only that event's own recorded detail."""
+    dispatch_id = record.get("id") or record.get("dispatch_id") or "unknown"
+    kind = str(event.get("kind") or "unknown")
+    detail = event.get("detail") if isinstance(event.get("detail"), dict) else {}
+    at = str(event.get("at") or "").strip()
+    if kind == "checkpoint.accepted":
+        line = "checkpoint accepted"
+        if detail.get("waitingForUser"):
+            line += "; waitingForUser: true"
+    elif kind == "checkpoint.decision_requested":
+        line = "the worker requested a decision"
+    elif kind == "continuation.started":
+        owner = _trim(detail.get("owner"))
+        line = "continuation started" + (f"; owner: {owner}" if owner else "")
+    elif kind == "continuation.failed":
+        reason = _trim(detail.get("reason"))
+        line = "continuation failed" + (f"; reason: {reason}" if reason else "")
+        if detail.get("restart"):
+            line += f"; restart: {_trim(detail.get('restart'))}"
+    elif kind == "steer.accepted":
+        pending = detail.get("pending")
+        line = "steer accepted" + ("" if pending is None else f"; pending: {bool(pending)}")
+        line += "; " + _steer_correlation(record, event, event.get("turnId"))
+    elif kind == "steer.delivered":
+        line = ("steer delivered (state: injected); "
+                + _steer_correlation(record, event, event.get("turnId")))
+    elif kind == "steer.failed":
+        state = _trim(event.get("state")) or "failed"
+        line = (f"steer failed (state: {state}); "
+                + _steer_correlation(record, event, event.get("turnId")))
+    else:
+        line = _trim(kind, 80)
+    suffix = f" (recorded by Control Room at {at})" if at else ""
+    return f"Dispatch {dispatch_id}: {line}.{suffix}"
+
+
+def unsupported_notice_text(sub):
+    return ("Lifecycle-event notifications are unavailable for dispatch "
+            f"{sub.get('dispatch_id')}: this Control Room host does not serve the lifecycle-events "
+            "route, so no lifecycle notices will be posted. The completion notification for the "
+            "dispatch is unaffected and is still delivered once when it ends.")
+
+
+def _worker_host():
+    """The identity the capability cache is keyed by: the Control Room host this worker reads."""
+    return str(getattr(proxy.WORKER, "data_root", "") or "control-room")
 
 
 class MercuryNotifier:
@@ -121,10 +244,22 @@ class MercuryNotifier:
             logger.info("Mercury completion notification for %s skipped: it ended before the request",
                         dispatch_id)
             return
+        kinds = _request_kinds(request)
+        chain = []
+        for turn in (payload.get("session_id"), payload.get("current_turn_id")):
+            turn = str(turn or "").strip()
+            if turn and turn not in chain:
+                chain.append(turn)
+        since = None
+        if kinds:
+            created = payload.get("created") or request.get("created_at") or time.time()
+            since = datetime.fromtimestamp(float(created) - SINCE_MARGIN_SECONDS,
+                                           timezone.utc).isoformat()
         watch = proxy.DISPATCHES.bind_watch(
             dispatch_id=dispatch_id, thread_key=thread_key, origin=origin,
             conversation_uid=conversation_uid, origin_question=request["origin_question"],
-            requested_at=request["created_at"])
+            requested_at=request["created_at"], kinds=kinds,
+            conversation_id=payload.get("conversation_id"), chain_turns=chain, since=since)
         if payload.get("status") in proxy.TERMINAL_STATES:
             await self._deliver(runner, watch, payload)
 
@@ -150,6 +285,120 @@ class MercuryNotifier:
             if payload.get("status") not in proxy.TERMINAL_STATES:
                 continue
             await self._deliver(runner, watch, payload)
+        await self._sweep_events(runner)
+
+    async def _sweep_events(self, runner):
+        """Read each open subscription's own chain and post one notice per subscribed event.
+
+        Zero inference: each pass is a durable registry read plus one GET page, and a
+        subscription whose dispatch is still running stays open for the next sweep.
+        """
+        for sub in proxy.DISPATCHES.pending_event_subscriptions():
+            try:
+                await self._sweep_one_events(runner, sub)
+            except Exception:
+                logger.exception("Mercury lifecycle-event sweep failed for dispatch %s",
+                                 sub.get("dispatch_id"))
+
+    async def _sweep_one_events(self, runner, sub):
+        dispatch_id, thread_key = sub["dispatch_id"], sub["thread_key"]
+        kinds = set(_request_kinds(sub))
+        if not kinds:
+            proxy.DISPATCHES.close_event_subscription(
+                dispatch_id, thread_key, "stored subscription names no lifecycle kinds")
+            return
+        host = _worker_host()
+        capability = proxy.DISPATCHES.host_lifecycle_capability(host)
+        if (capability is not None and not capability[0]
+                and time.time() - capability[1] < CAPABILITY_RECHECK_SECONDS):
+            await self._unsupported_subscription(
+                runner, sub, "the Control Room host has no lifecycle-events route")
+            return
+        try:
+            chain = json.loads(sub.get("chain_turns") or "[]")
+        except (TypeError, ValueError):
+            chain = []
+        if not isinstance(chain, list):
+            chain = []
+        cursor = int(sub.get("cursor") or 0)
+        for _ in range(MAX_EVENT_PAGES):
+            try:
+                page = await asyncio.to_thread(
+                    proxy.WORKER.lifecycle_events, proxy.WORKER_MIND,
+                    conversation=sub["conversation_id"], after=cursor, since=sub.get("since"),
+                    limit=EVENT_PAGE_LIMIT, order="asc")
+            except proxy.ControlRoomError as error:
+                if getattr(error, "status", None) == 404:
+                    proxy.DISPATCHES.set_host_lifecycle_capability(host, False)
+                    await self._unsupported_subscription(runner, sub, str(error))
+                else:
+                    proxy.DISPATCHES.note_event_subscription_error(dispatch_id, thread_key, error)
+                    logger.warning("Mercury lifecycle-event read failed for %s: %r",
+                                   dispatch_id, error)
+                return
+            except Exception as error:
+                proxy.DISPATCHES.note_event_subscription_error(dispatch_id, thread_key, error)
+                logger.warning("Mercury lifecycle-event read failed for %s: %r",
+                               dispatch_id, error, exc_info=True)
+                return
+            proxy.DISPATCHES.set_host_lifecycle_capability(host, True)
+            events = [event for event in page.get("events") or [] if isinstance(event, dict)]
+            for event in sorted(events, key=lambda item: int(item.get("id") or 0)):
+                event_id = int(event.get("id") or 0)
+                if event_id <= cursor:
+                    continue
+                if not _event_on_chain(event, chain):
+                    cursor = event_id
+                    proxy.DISPATCHES.advance_event_cursor(dispatch_id, thread_key, cursor, chain)
+                    continue
+                chain = _extend_chain(event, chain)
+                kind = str(event.get("kind") or "")
+                if kind not in kinds or not proxy.DISPATCHES.record_event_delivery(
+                        dispatch_id, thread_key, event_id, kind):
+                    cursor = event_id
+                    proxy.DISPATCHES.advance_event_cursor(dispatch_id, thread_key, cursor, chain)
+                    continue
+                record = sub
+                if kind.startswith("steer."):
+                    record = (await asyncio.to_thread(proxy.DISPATCHES.get, dispatch_id)
+                              or dict(sub, id=dispatch_id))
+                try:
+                    await deliver_notice(runner, sub, lifecycle_notice_text(record, event))
+                except Exception as error:
+                    proxy.DISPATCHES.release_event_delivery(dispatch_id, thread_key, event_id)
+                    proxy.DISPATCHES.note_event_subscription_error(dispatch_id, thread_key, error)
+                    logger.warning("Mercury lifecycle-event notice for %s deferred: %r",
+                                   dispatch_id, error, exc_info=True)
+                    return
+                cursor = event_id
+                proxy.DISPATCHES.advance_event_cursor(dispatch_id, thread_key, cursor, chain)
+            page_cursor = int(page.get("cursor") or cursor)
+            if page_cursor > cursor:
+                cursor = page_cursor
+                proxy.DISPATCHES.advance_event_cursor(dispatch_id, thread_key, cursor, chain)
+            if not events and page_cursor <= cursor:
+                break
+            if not page.get("more"):
+                break
+
+    async def _unsupported_subscription(self, runner, sub, reason):
+        """Report a host without the route once, then retire only the event subscription.
+
+        The completion watch is a separate row and is untouched, so the completion notice the
+        conversation was promised still arrives.
+        """
+        dispatch_id, thread_key = sub["dispatch_id"], sub["thread_key"]
+        if proxy.DISPATCHES.record_event_delivery(dispatch_id, thread_key, 0, "unsupported"):
+            try:
+                await deliver_notice(runner, sub, unsupported_notice_text(sub))
+            except Exception as error:
+                proxy.DISPATCHES.release_event_delivery(dispatch_id, thread_key, 0)
+                proxy.DISPATCHES.note_event_subscription_error(dispatch_id, thread_key, error)
+                logger.warning("Mercury lifecycle-unsupported notice for %s deferred: %r",
+                               dispatch_id, error, exc_info=True)
+                return
+        proxy.DISPATCHES.close_event_subscription(dispatch_id, thread_key, reason,
+                                                  unsupported=True)
 
     async def watch(self, runner):
         """Run the sweep while the gateway lives. It never waits for a dispatch."""
