@@ -131,6 +131,25 @@ class GatewayBusySessionMixin:
         # else: no adapter — leave the head in place so we don't silently drop it.
         return pending_event
 
+    def _stage_next_queued_event(self, session_key: str, adapter: Any) -> bool:
+        """Move the overflow head into the adapter's pending slot, which is where the post-turn
+        drain reads the next turn from. True when an item was staged.
+
+        Promotion normally happens at the agent turn's post-turn site (``_promote_queued_event``
+        from ``run_turn``). A turn that returns without it — Mercury's own chat path, which runs
+        before the native agent machinery — would leave every overflow item stranded in
+        ``queued_events`` forever, so it asks for the same promotion here. Nothing is staged while
+        the slot is occupied: that item is the next turn already.
+        """
+        slot = getattr(adapter, "_pending_messages", None)
+        if slot is None or session_key in slot:
+            return False
+        overflow = self._overflow_queue(session_key)
+        if not overflow:
+            return False
+        slot[session_key] = overflow.pop(0)
+        return True
+
     def _requeue_at_depth_cap(
         self, session_key: Optional[str], source: SessionSource, pending_event: Optional[MessageEvent],
         pending: Optional[str],
@@ -1115,32 +1134,40 @@ class GatewayBusySessionMixin:
         if is_steer_mode and self._agent_has_active_subagents(running_agent):
             head = t("gateway.busy.steered_subagents_head")
             tail = t("gateway.busy.steered_subagents_tail")
+            ack_mode = "steer"
         elif is_steer_mode:
             head, tail = t("gateway.busy.steered_head"), t("gateway.busy.steered_tail")
+            ack_mode = "steer"
         elif is_redirect_mode:
             head, tail = t("gateway.busy.redirected_head"), t("gateway.busy.redirected_tail")
+            ack_mode = "redirect"
         elif is_queue_mode and demoted_for_subagents:
             # Explain the demotion: the follow-up didn't kill the subagent; /stop is the escape hatch.
             head, tail = t("gateway.busy.subagent_working_head"), self._BUSY_DEMOTED_TAIL
+            ack_mode = "queue"
         elif is_queue_mode and demoted_for_compression:
             head, tail = t("gateway.busy.compressing_head"), self._BUSY_DEMOTED_TAIL
+            ack_mode = "queue"
         elif is_queue_mode:
             head, tail = t("gateway.busy.queued_head"), t("gateway.busy.queued_tail")
+            ack_mode = "queue"
+        elif not (running_agent and running_agent is not _AGENT_PENDING_SENTINEL):
+            # Interrupt mode with nothing to interrupt: a non-agent handler (e.g. Mercury's chat
+            # path) holds the session, so this follow-up is queued for the next turn. Never claim
+            # an interruption that did not happen.
+            head, tail = t("gateway.busy.queued_head"), t("gateway.busy.queued_tail")
+            ack_mode = "queue"
         else:
             head, tail = t("gateway.busy.interrupting_head"), t("gateway.busy.interrupting_tail")
+            ack_mode = "interrupt"
         message = t("gateway.busy.ack", head=head, detail=status_detail, tail=tail)
 
         # One-time onboarding hint about the queue/interrupt knob (flag persisted to config.yaml).
+        # It describes what happened this turn, so it follows the same branch as the ack itself.
         try:
             from agent.onboarding import (BUSY_INPUT_FLAG, busy_input_hint_gateway, is_seen, mark_seen)
             if not is_seen(_load_gateway_config(), BUSY_INPUT_FLAG):
-                _hint_mode = (
-                    "steer" if is_steer_mode
-                    else "queue" if is_queue_mode
-                    else "redirect" if is_redirect_mode
-                    else "interrupt"
-                )
-                message = f"{message}\n\n{busy_input_hint_gateway(_hint_mode)}"
+                message = f"{message}\n\n{busy_input_hint_gateway(ack_mode)}"
                 mark_seen(_hermes_home / "config.yaml", BUSY_INPUT_FLAG)
         except Exception as _onb_err:
             logger.debug("Failed to apply busy-input onboarding hint: %s", _onb_err)

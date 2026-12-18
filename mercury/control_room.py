@@ -78,6 +78,10 @@ class ControlRoomClient:
                 message = result.get("error") if isinstance(result, dict) else None
                 raise ControlRoomError(status, str(message or f"Control Room HTTP {status}"))
             return result
+        except TimeoutError as error:
+            # Distinct from an unreachable host: the host (or the provider behind it) did not answer
+            # in time. Callers must be able to tell a timeout from a genuine outage.
+            raise ControlRoomError(504, f"Control Room timed out: {error}") from None
         except (OSError, HTTPException) as error:
             raise ControlRoomError(503, f"Control Room is unavailable: {error}") from None
         finally:

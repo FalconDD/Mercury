@@ -289,10 +289,39 @@ class MercuryChat:
             self.config["personal_root"], self.last_mind_id, reply))
 
 
+def _continue_busy_queue(runner, event, source):
+    """Hand the next queued follow-up back to the adapter's post-turn drain.
+
+    While a Mercury turn holds its session, the base adapter's busy handler puts the FIRST
+    follow-up in its single pending slot and every later one in the runner's FIFO overflow
+    (``SessionState.conversation.queued_events``). Only the native agent turn path promotes the
+    overflow back into that slot (``_promote_queued_event``), and Mercury returns before that path
+    runs, so without this the 2nd+ messages would sit in the overflow forever — never drained and
+    silently lost. Refilling the slot lets the adapter's own post-turn drain start them in arrival
+    order, exactly as an agent turn does.
+    """
+    stage = getattr(runner, "_stage_next_queued_event", None)
+    resolve = getattr(runner, "_delivery_adapter_for", None)
+    if stage is None or resolve is None:
+        return  # a host without the gateway queueing machinery has nothing to drain
+    adapter = resolve(source)
+    session_key_of = getattr(adapter, "_event_session_key", None)
+    if session_key_of is None:
+        return
+    stage(session_key_of(event), adapter)
+
+
 async def handle_mercury_inbound(runner, event, source, is_internal=False):
     """Early Mercury entry point: no native Hermes session/prompt/compression path."""
     if is_internal:
         return None
+    try:
+        return await _mercury_inbound_turn(runner, event, source)
+    finally:
+        _continue_busy_queue(runner, event, source)
+
+
+async def _mercury_inbound_turn(runner, event, source):
     thread_key = _thread_key(source)
     service = _task_service(runner)
     await service.recover(runner, source, thread_key)
@@ -303,61 +332,90 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
     command, args = _parse_command(text)
 
     if task is not None:
-        if command in ("core", "cores"):
-            response = await asyncio.to_thread(_core_command, args if command == "core" else "")
-            return response + "\n\nThe active local task keeps the local core it started with."
-        if command == "skills":
-            return await asyncio.to_thread(_skills_command, args) + "\n\nThe active local task continues."
-        if command == "skill":
-            return "Explicit skill invocation is available in chat mode; finish or /cancel the active local task first."
-        if command == "status":
-            return await service.status_text(runner, source, thread_key) + "\n\n" + dispatch_status_text()
-        if command == "steer":
-            if not args:
-                return "Usage: /steer <message>"
-            return await service.steer(runner, source, thread_key, args)
-        if command == "ripcord":
-            return await service.ripcord(runner, source, thread_key)
-        if command == "cancel":
-            return await service.cancel(runner, source, thread_key)
-        if command in ("approve", "deny"):
-            return await service.decide(runner, source, thread_key, command)
-        if command:
-            return "That command isn't available in Mercury local-task mode. Use /status, /steer, /ripcord, /cancel, or /core."
-        if task.get("awaiting_user"):
-            resumed = await service.resume_after_user(runner, source, thread_key, text)
-            if resumed is not None:
-                return resumed
-        files = _attachment_entries(event)
-        service.store.enqueue(thread_key, text, files, event.message_id, source.user_id)
-        return "Queued for conversation when the local task finishes."
-
+        return await _local_task_command(
+            runner, service, event, source, thread_key, task, command, args, text)
     if command:
-        if command in ("core", "cores"):
-            return await asyncio.to_thread(_core_command, args if command == "core" else "")
-        if command == "skills":
-            return await asyncio.to_thread(_skills_command, args)
-        if command == "skill":
-            prompt = await asyncio.to_thread(_skill_command, args)
-            if prompt.startswith("Usage:") or prompt.startswith("Skill invocation failed:"):
-                return prompt
-            invoked = copy.copy(event)
-            invoked.text = prompt
-            return await handle_mercury_event(runner, invoked, source)
-        if command == "status":
-            review = _review_service(runner).status_text()
-            return ("Chat mode — no active local task." + (("\n" + review) if review else "")
-                    + "\n\n" + dispatch_status_text())
-        if command == "steer":
-            return "No active local task to steer."
-        if command == "cancel":
-            return "No active local task to cancel."
-        if command == "ripcord":
-            return "No active local task."
-        if command in ("approve", "deny"):
-            return "No active local task approval is pending."
-        return "That command isn't available in Mercury chat. Available: /status, /cancel, /steer, /ripcord, /core, /cores, /skills, /skill."
+        return await _chat_command(runner, event, source, command, args)
     return await handle_mercury_event(runner, event, source)
+
+
+async def _local_task_command(
+        runner, service, event, source, thread_key, task, command, args, text):
+    """Answer one message while a local task holds this conversation."""
+    if command in ("core", "cores"):
+        response = await asyncio.to_thread(_core_command, args if command == "core" else "")
+        return response + "\n\nThe active local task keeps the local core it started with."
+    if command == "skills":
+        return await asyncio.to_thread(_skills_command, args) + "\n\nThe active local task continues."
+    if command == "skill":
+        return "Explicit skill invocation is available in chat mode; finish or /cancel the active local task first."
+    if command == "status":
+        return await service.status_text(runner, source, thread_key) + "\n\n" + dispatch_status_text()
+    if command == "steer":
+        if not args:
+            return "Usage: /steer <message>"
+        return await service.steer(runner, source, thread_key, args)
+    if command == "ripcord":
+        return await service.ripcord(runner, source, thread_key)
+    if command == "cancel":
+        return await service.cancel(runner, source, thread_key)
+    if command in ("approve", "deny"):
+        return await service.decide(runner, source, thread_key, command)
+    if command:
+        return "That command isn't available in Mercury local-task mode. Use /status, /steer, /ripcord, /cancel, or /core."
+    if task.get("awaiting_user"):
+        resumed = await service.resume_after_user(runner, source, thread_key, text)
+        if resumed is not None:
+            return resumed
+    files = _attachment_entries(event)
+    service.store.enqueue(thread_key, text, files, event.message_id, source.user_id)
+    return "Queued for conversation when the local task finishes."
+
+
+async def _chat_command(runner, event, source, command, args):
+    """Answer one slash command in chat mode (no local task holds the conversation)."""
+    if command in ("core", "cores"):
+        return await asyncio.to_thread(_core_command, args if command == "core" else "")
+    if command == "skills":
+        return await asyncio.to_thread(_skills_command, args)
+    if command == "skill":
+        prompt = await asyncio.to_thread(_skill_command, args)
+        if prompt.startswith("Usage:") or prompt.startswith("Skill invocation failed:"):
+            return prompt
+        invoked = copy.copy(event)
+        invoked.text = prompt
+        return await handle_mercury_event(runner, invoked, source)
+    if command == "status":
+        review = _review_service(runner).status_text()
+        return ("Chat mode — no active local task." + (("\n" + review) if review else "")
+                + "\n\n" + dispatch_status_text())
+    if command == "steer":
+        return "No active local task to steer."
+    if command == "cancel":
+        return "No active local task to cancel."
+    if command == "ripcord":
+        return "No active local task."
+    if command in ("approve", "deny"):
+        return "No active local task approval is pending."
+    return "That command isn't available in Mercury chat. Available: /status, /cancel, /steer, /ripcord, /core, /cores, /skills, /skill."
+
+
+def _chat_error_reply(error):
+    """Distinct user-facing text for a failed chat turn — a rejected request, a timeout, a turn the
+    host answered but could not record, and a genuinely unavailable Mycelium are different
+    conditions and must not collapse into one generic error. (A busy conversation never reaches
+    here: the gateway queues the follow-up instead, and says so.)"""
+    status = getattr(error, "status", 0)
+    if status == 400:
+        return f"I can't run this chat turn: {error}"
+    if status in (408, 504):
+        return ("The personal Mycelium did not answer this turn in time (a provider or host timeout). "
+                f"Nothing was claimed as saved. ({error})")
+    if status == 502:
+        return ("The personal Mycelium answered, but did not return this turn's conversation, so the "
+                f"exchange could not be recorded. Nothing was saved. ({error})")
+    return ("My personal Mycelium is unavailable right now, so I can't answer with memory-backed "
+            f"conversation. Nothing was saved. ({error})")
 
 
 async def handle_mercury_event(runner, event, source):
@@ -382,11 +440,7 @@ async def handle_mercury_event(runner, event, source):
         if notice:
             reply += f"\n\n*({notice})*"
     except ControlRoomError as error:
-        if error.status == 400:
-            reply = f"I can't run this chat turn: {error}"
-        else:
-            reply = f"My personal Mycelium is unavailable right now, so I can't answer with memory-backed conversation. Nothing was saved. ({error})"
-        return reply
+        return _chat_error_reply(error)
     except (OSError, RuntimeError, ValueError) as error:
         reply = f"Mercury could not complete the chat turn. Nothing was claimed as saved. ({error})"
         return reply
