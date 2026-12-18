@@ -24,6 +24,7 @@ from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from mercury import notify, proxy
 from mercury.gateway import spawn_mercury_notifier
+from mercury.local_tasks import LocalStore
 from plugins.platforms.discord.adapter import DiscordAdapter
 
 CHAT_ID = "notify-chat"
@@ -32,22 +33,21 @@ DISPATCH_ID = "n" * 32
 FIRST = "tell me when Ninereeds is done"
 
 
-class _Store:
-    def active_task(self, thread_key):
-        return None
-
-    def pending_request(self, text):
-        return None
-
-    def consume_request(self, *args):
-        pass
-
-
 class _TaskService:
-    def __init__(self):
-        self.store = _Store()
+    """Mercury's task service with its real durable store behind it.
+
+    A busy follow-up is recorded in ``local_task_queue`` before it waits (and claimed before its
+    turn), so a stub store would have to re-implement real claim semantics.
+    """
+
+    def __init__(self, state_db):
+        self.store = LocalStore(state_db)
 
     async def recover(self, runner, source, thread_key):
+        return None
+
+    async def recover_queued(self, runner, source, thread_key):
+        """The in-memory FIFO runs every turn itself here, so the rows are already settled."""
         return None
 
 
@@ -120,7 +120,7 @@ def _mercury_runner(tmp):
         adapter.send_typing = no_typing
         runner.adapters = {Platform.DISCORD: adapter}
         runner._is_user_authorized = lambda source, **kwargs: True
-        runner._mercury_task_service = _TaskService()
+        runner._mercury_task_service = _TaskService(Path(tmp) / "mercury-state.sqlite3")
         runner._mercury_review_service = _ReviewService()
         adapter.set_message_handler(runner._handle_message)
         adapter.set_busy_session_handler(runner._primary_busy_session_handler())
