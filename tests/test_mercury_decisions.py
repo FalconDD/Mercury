@@ -37,6 +37,12 @@ QUESTION = "Shall I proceed with the migration and drop the shadow table?"
 ANSWER = "Yes — proceed.\nKeep the shadow table until Friday."
 CONVERSATION = "conv-1"
 TURN = "turn-1"
+# A question whose line break and surrounding spacing must survive verbatim in the mandatory
+# notice: the host collapsed nothing on the way in and must not collapse it on the way out.
+MULTILINE_QUESTION = ("Shall I proceed with the migration?\n  Keep the shadow table until Friday — "
+                      "confirm.")
+ORIGIN = {"platform": "discord", "chat_id": "chan-1", "thread_id": None, "scope_id": None,
+          "user_id": "u-1", "profile": None}
 
 
 def _handoff(turn_id, successor):
@@ -558,6 +564,173 @@ class SubscriptionNoticeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("lantern_worker_answer_decision", texts[0])
         self.assertIn("decision answered", texts[1])
         self.assertIn("successor turn: turn-2", texts[1])
+
+
+class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
+    """A paused dispatch reaches the chat that dispatched it, whether or not it subscribed.
+
+    The destination is the origin the gateway bound from the verified inbound source; the durable
+    claim is keyed by the decision's own identity, so the mandatory sweep, the opt-in event path, a
+    second pass and a process restart post at most one notice between them. A resolved pause is
+    never announced.
+    """
+
+    def _bind_registry(self, path):
+        registry = proxy.Dispatches(path)
+        dispatches = patch.object(proxy, "DISPATCHES", registry)
+        dispatches.start()
+        self.addCleanup(dispatches.stop)
+
+        def status(value, refresh=True):
+            record = registry.get(value)
+            return proxy._status_payload(record) if record else {"error": "no dispatch record"}
+
+        status_reader = patch.object(proxy, "lantern_status", status)
+        status_reader.start()
+        self.addCleanup(status_reader.stop)
+        return registry
+
+    def _dispatch(self, registry, *, workspace_name="mercury"):
+        return registry.create(surface="ide", message="task", conversation_id=CONVERSATION,
+                               session_id=TURN, core_id="core-1", workspace_id="ws-1",
+                               workspace_name=workspace_name)
+
+    def _pause(self, registry, dispatch_id, *, question=MULTILINE_QUESTION, decision_id=DECISION,
+               state="pending", origin=ORIGIN, thread_key="discord|chan-1||u-1",
+               requested="tell me about the migration"):
+        """What the proxy and the gateway together write: the origin, then Control Room's pause."""
+        registry.record_dispatch_origin(dispatch_id, requested)
+        registry.bind_dispatch_origin(dispatch_id, thread_key, origin)
+        registry.update(dispatch_id, decision_state=state, decision_id=decision_id,
+                        decision_question=question, decision_turn_id="t2")
+
+    def assert_actionable(self, text, dispatch_id, decision_id, question):
+        self.assertIn("requested a decision", text)
+        self.assertIn("surface ide", text)
+        self.assertIn("workspace mercury", text)
+        self.assertIn(decision_id, text)
+        # Verbatim: the question's own line break and spacing, not a summary of it.
+        self.assertIn(question, text)
+        self.assertIn(f"lantern_worker_answer_decision dispatch_id={dispatch_id} "
+                      f"decision_id={decision_id} answer=", text)
+
+    async def test_a_paused_dispatch_is_announced_with_no_subscription_at_all(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self._bind_registry(Path(tmp) / "dispatch.sqlite3")
+            dispatch_id = self._dispatch(registry)
+            self._pause(registry, dispatch_id)
+            adapter = _SubAdapter()
+            notifier = notify.MercuryNotifier(interval=0.01, startup_delay=0)
+
+            await notifier.reconcile(_SubRunner(adapter))
+
+            self.assertEqual(len(adapter.sent), 1)
+            chat_id, text = adapter.sent[0]
+            self.assertEqual(chat_id, "chan-1")
+            self.assert_actionable(text, dispatch_id, DECISION, MULTILINE_QUESTION)
+
+            # A second sweep re-reads the same live pause but the decision's claim is spent.
+            await notifier.reconcile(_SubRunner(adapter))
+            self.assertEqual(len(adapter.sent), 1)
+
+    async def test_a_completion_only_subscription_still_gets_the_decision_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self._bind_registry(Path(tmp) / "dispatch.sqlite3")
+            dispatch_id = self._dispatch(registry)
+            asked = "tell me when the decision lands"
+            proxy.lantern_worker_notify(dispatch_id, asked, [])
+            adapter = _SubAdapter()
+            notifier = notify.MercuryNotifier(interval=0.01, startup_delay=0)
+            await notifier.bind_requests(_SubRunner(adapter), question=asked,
+                                         thread_key="discord|chan-1||u-1", origin=ORIGIN,
+                                         conversation_uid="uid-1")
+            self._pause(registry, dispatch_id, requested=asked)
+
+            await notifier.reconcile(_SubRunner(adapter))
+
+            self.assertEqual(len(adapter.sent), 1)
+            self.assertEqual(adapter.sent[0][0], "chan-1")
+            self.assert_actionable(adapter.sent[0][1], dispatch_id, DECISION, MULTILINE_QUESTION)
+
+    async def test_a_restarted_process_still_announces_once_and_never_twice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dispatch.sqlite3"
+            registry = self._bind_registry(path)
+            dispatch_id = self._dispatch(registry)
+            self._pause(registry, dispatch_id)
+            adapter = _SubAdapter()
+            await notify.MercuryNotifier(interval=0.01, startup_delay=0).reconcile(
+                _SubRunner(adapter))
+            self.assertEqual(len(adapter.sent), 1)
+
+            # A new host process opens the same durable state and sweeps the same live pause.
+            restarted = self._bind_registry(path)
+            self.assertEqual(restarted.get(dispatch_id)["decision_id"], DECISION)
+            await notify.MercuryNotifier(interval=0.01, startup_delay=0).reconcile(
+                _SubRunner(adapter))
+
+            self.assertEqual(len(adapter.sent), 1)
+
+    async def test_the_mandatory_and_subscribed_paths_share_one_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self._bind_registry(Path(tmp) / "dispatch.sqlite3")
+            dispatch_id = self._dispatch(registry)
+            self._pause(registry, dispatch_id)
+            host = _SubHost([_event(1, "checkpoint.decision_requested", turn=TURN,
+                                    detail={"decisionId": DECISION,
+                                            "question": MULTILINE_QUESTION})])
+            worker = patch.object(proxy, "WORKER", host)
+            worker.start()
+            self.addCleanup(worker.stop)
+            asked = "tell me when the decision lands"
+            proxy.lantern_worker_notify(dispatch_id, asked, ["checkpoint.decision_requested"])
+            adapter = _SubAdapter()
+            notifier = notify.MercuryNotifier(interval=0.01, startup_delay=0)
+            await notifier.bind_requests(_SubRunner(adapter), question=asked,
+                                         thread_key="discord|chan-1||u-1", origin=ORIGIN)
+
+            # One sweep runs the mandatory sweep first and then reads the same pause off the
+            # subscription; the decision's own claim lets exactly one of them send.
+            await notifier.reconcile(_SubRunner(adapter))
+            self.assertEqual(len(adapter.sent), 1)
+            self.assert_actionable(adapter.sent[0][1], dispatch_id, DECISION, MULTILINE_QUESTION)
+
+            await notifier.reconcile(_SubRunner(adapter))
+            self.assertEqual(len(adapter.sent), 1)
+
+    async def test_each_pause_reaches_only_the_chat_that_dispatched_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self._bind_registry(Path(tmp) / "dispatch.sqlite3")
+            first = self._dispatch(registry)
+            second = self._dispatch(registry)
+            other_origin = dict(ORIGIN, chat_id="chan-2", user_id="u-2")
+            self._pause(registry, first)
+            self._pause(registry, second, decision_id=OTHER_DECISION,
+                        question="Shall I touch the second workspace?", origin=other_origin,
+                        thread_key="discord|chan-2||u-2", requested="tell me about the second")
+            adapter = _SubAdapter()
+
+            await notify.MercuryNotifier(interval=0.01, startup_delay=0).reconcile(
+                _SubRunner(adapter))
+
+            self.assertEqual(len(adapter.sent), 2)
+            by_chat = dict(adapter.sent)
+            self.assertEqual(set(by_chat), {"chan-1", "chan-2"})
+            self.assert_actionable(by_chat["chan-1"], first, DECISION, MULTILINE_QUESTION)
+            self.assert_actionable(by_chat["chan-2"], second, OTHER_DECISION,
+                                   "Shall I touch the second workspace?")
+
+    async def test_a_resolved_pause_is_never_announced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self._bind_registry(Path(tmp) / "dispatch.sqlite3")
+            adapter = _SubAdapter()
+            notifier = notify.MercuryNotifier(interval=0.01, startup_delay=0)
+            for state in ("answered", "cancelled"):
+                with self.subTest(state=state):
+                    dispatch_id = self._dispatch(registry)
+                    self._pause(registry, dispatch_id, state=state)
+                    await notifier.reconcile(_SubRunner(adapter))
+            self.assertEqual(adapter.sent, [])
 
 
 if __name__ == "__main__":

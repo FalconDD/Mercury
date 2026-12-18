@@ -127,17 +127,32 @@ def _notifier_origin(source):
     }
 
 
-async def _notify_turn_claim(runner, reply, text, thread_key, source, result):
-    """Bind this turn's completion-notification requests to the conversation that asked.
+def _bind_decision_origins(text, thread_key, source):
+    """Bind the IDE dispatches this turn started to the conversation that asked, with its origin.
 
-    The requests themselves were recorded by the proxy process while the model ran the turn; the
-    host adds the origin here, delivers immediately for a dispatch that ended in the meantime, and
-    leaves the wait to the notifier's inference-free sweep. Never a turn, never a queued message.
+    Recorded by the proxy process while the model ran the turn; the host alone holds the verified
+    inbound origin, so it stamps it here. A bound dispatch can then be announced the moment it
+    pauses on a decision — whether or not anything was subscribed — and only to this conversation.
+    Never model text, never another chat's origin.
+    """
+    origin = _notifier_origin(source)
+    for request in DISPATCHES.pending_origin_requests(text):
+        DISPATCHES.bind_dispatch_origin(request["dispatch_id"], thread_key, origin)
+
+
+async def _notify_turn_claim(runner, reply, text, thread_key, source, result):
+    """Bind this turn's completion-notification requests and dispatched origins to the conversation
+    that asked.
+
+    Both were recorded by the proxy process while the model ran the turn; the host adds the origin
+    here, delivers immediately for a dispatch that ended in the meantime, and leaves the wait to the
+    notifier's inference-free sweeps. Never a turn, never a queued message.
     """
     try:
         conversation_uid = ""
         if isinstance(result, dict):
             conversation_uid = str(result.get("conversationUid") or result.get("conversationId") or "")
+        _bind_decision_origins(text, thread_key, source)
         await _notify_service(runner).bind_requests(
             runner, question=text, thread_key=thread_key, origin=_notifier_origin(source),
             conversation_uid=conversation_uid)

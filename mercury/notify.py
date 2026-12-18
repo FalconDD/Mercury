@@ -225,6 +225,38 @@ def lifecycle_notice_text(record, event):
     return f"Dispatch {dispatch_id}: {line}.{suffix}"
 
 
+def decision_notice_text(payload, decision_id, question):
+    """The host's mandatory notice for one dispatch paused on a durable decision.
+
+    This is posted to the conversation that dispatched the worker whether or not anything was
+    subscribed, so it must be actionable by itself: the worker's identity, the workspace it runs
+    in, the dispatch id, the decision id, the host's question VERBATIM — never trimmed, collapsed
+    or summarised — and the exact tool call that answers it. Nothing is answered here and no
+    answer is invented.
+    """
+    dispatch_id = payload.get("id") or payload.get("dispatch_id") or "unknown"
+    surface = payload.get("surface") or "unknown"
+    core_id = payload.get("core_id") or "-"
+    workspace = payload.get("workspace")
+    if isinstance(workspace, dict):
+        workspace_name = workspace.get("name") or workspace.get("id")
+    else:
+        workspace_name = payload.get("workspace_name") or payload.get("workspace_id")
+    verbatim = str(question or "")
+    return "\n".join([
+        f"Dispatch {dispatch_id}: the worker requested a decision and is paused until it is "
+        "answered.",
+        f"Worker: surface {surface}, core {core_id}, workspace {workspace_name or 'unknown'}.",
+        f"Decision id: {decision_id}",
+        "Question (verbatim, as Control Room recorded it):",
+        verbatim,
+        f"Answer it with lantern_worker_answer_decision dispatch_id={dispatch_id} "
+        f"decision_id={decision_id} answer=<your answer>",
+        "(Posted by the Mercury host because this dispatch is waiting on a decision; this notice "
+        "needs no subscription and no polling.)",
+    ])
+
+
 def unsupported_notice_text(sub):
     return ("Lifecycle-event notifications are unavailable for dispatch "
             f"{sub.get('dispatch_id')}: this Control Room host does not serve the lifecycle-events "
@@ -313,7 +345,35 @@ class MercuryNotifier:
             if payload.get("status") not in proxy.TERMINAL_STATES:
                 continue
             await self._deliver(runner, watch, payload)
+        # The mandatory decision notice is swept before the opt-in event subscription: when both
+        # paths see the same pause, whichever claims it first is the one the user hears from, and
+        # this one needs no subscription to have been made.
+        await self._sweep_decisions(runner)
         await self._sweep_events(runner)
+
+    async def _sweep_decisions(self, runner):
+        """Announce every bound dispatch that is paused on a live decision — subscription or not.
+
+        The dispatch's own origin row is the destination the host bound from the verified inbound
+        source, so the notice can only reach the chat that dispatched. The read is the same zero-
+        inference status read the completion sweep makes; a dispatch that is not paused, has no
+        decision id, or whose decision is no longer pending is skipped and never announced.
+        """
+        for target in proxy.DISPATCHES.pending_decision_targets():
+            dispatch_id = target["dispatch_id"]
+            try:
+                payload = await asyncio.to_thread(proxy.lantern_status, dispatch_id, True)
+                if not payload.get("id") or not payload.get("awaiting_decision"):
+                    continue
+                decision = payload.get("pending_decision") or {}
+                decision_id = str(decision.get("id") or "").strip()
+                if not decision_id or str(decision.get("state") or "") not in ("pending", "starting"):
+                    continue
+                await _deliver_decision(runner, target, payload, decision_id,
+                                        decision.get("question"))
+            except Exception:
+                logger.exception("Mercury mandatory decision notice failed for dispatch %s",
+                                 dispatch_id)
 
     async def _sweep_events(self, runner):
         """Read each open subscription's own chain and post one notice per subscribed event.
@@ -386,12 +446,22 @@ class MercuryNotifier:
                     cursor = event_id
                     proxy.DISPATCHES.advance_event_cursor(dispatch_id, thread_key, cursor, chain)
                     continue
-                record = sub
-                if kind.startswith("steer."):
+                detail = event.get("detail") if isinstance(event.get("detail"), dict) else {}
+                if kind == "checkpoint.decision_requested" and str(detail.get("decisionId") or "").strip():
+                    # The same mandatory notice the origin sweep posts, claimed by the decision's
+                    # own identity: when both paths see this pause, exactly one is sent.
                     record = (await asyncio.to_thread(proxy.DISPATCHES.get, dispatch_id)
                               or dict(sub, id=dispatch_id))
+                    send = _deliver_decision(runner, sub, record, str(detail["decisionId"]),
+                                             detail.get("question"))
+                else:
+                    record = sub
+                    if kind.startswith("steer."):
+                        record = (await asyncio.to_thread(proxy.DISPATCHES.get, dispatch_id)
+                                  or dict(sub, id=dispatch_id))
+                    send = deliver_notice(runner, sub, lifecycle_notice_text(record, event))
                 try:
-                    await deliver_notice(runner, sub, lifecycle_notice_text(record, event))
+                    await send
                 except Exception as error:
                     proxy.DISPATCHES.release_event_delivery(dispatch_id, thread_key, event_id)
                     proxy.DISPATCHES.note_event_subscription_error(dispatch_id, thread_key, error)
@@ -498,6 +568,43 @@ def _origin_source(watch):
         scope_id=watch.get("scope_id") or None,
         profile=watch.get("profile") or None,
     )
+
+
+_ORIGIN_KEYS = ("platform", "chat_id", "thread_id", "scope_id", "user_id", "profile")
+
+
+async def _deliver_decision(runner, origin, source, decision_id, question):
+    """Post one decision notice through the decision's own single-announcement claim.
+
+    ``origin`` carries the verified destination (a bound origin row, or the subscription whose
+    left join holds the watch's origin); ``source`` supplies the worker's identity and workspace.
+    Returns True once posted and False when another pass already owns this decision's only notice.
+    A genuine send failure is recorded and re-raised, so the caller retries (and, on the event
+    path, leaves its own cursor where it is rather than skipping the event).
+    """
+    dispatch_id = str(source.get("id") or source.get("dispatch_id")
+                      or origin.get("dispatch_id") or "")
+    attempts = proxy.DISPATCHES.claim_decision_announcement(
+        dispatch_id, decision_id, stale_before=time.time() - CLAIM_GRACE_SECONDS)
+    if attempts is None:
+        return False
+    watch = {**source, **{key: origin.get(key) for key in _ORIGIN_KEYS}}
+    try:
+        await deliver_notice(runner, watch, decision_notice_text(source, decision_id, question))
+    except Exception as error:
+        if attempts >= MAX_DELIVERY_ATTEMPTS:
+            proxy.DISPATCHES.retire_decision_announcement(dispatch_id, decision_id, error)
+            logger.error("Mercury decision notice for dispatch %s (decision %s) was not delivered "
+                         "after %d attempts: %r", dispatch_id, decision_id, attempts, error)
+        else:
+            proxy.DISPATCHES.release_decision_announcement(dispatch_id, decision_id, error)
+            logger.warning("Mercury decision notice for dispatch %s deferred (attempt %d): %r",
+                           dispatch_id, attempts, error, exc_info=True)
+        raise
+    proxy.DISPATCHES.mark_decision_announced(dispatch_id, decision_id)
+    logger.info("Mercury decision notice for dispatch %s (decision %s) delivered to %s/%s",
+                dispatch_id, decision_id, watch.get("platform"), watch.get("chat_id"))
+    return True
 
 
 def _ended_before_request(payload, request):

@@ -298,4 +298,4 @@ TOOLS = [
 # Tools whose call carries the originating chat text into Mercury's durable host
 # state; the host claims the recorded request after this chat turn.
 _HOST_CONTEXT_TOOLS = frozenset({"request_local_task", "request_history_review",
-                                 "lantern_worker_notify"})
+                                 "lantern_worker_notify", "lantern_worker_start"})

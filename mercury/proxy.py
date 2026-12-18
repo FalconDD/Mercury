@@ -426,8 +426,7 @@ class Dispatches(EventSubscriptions):
                 "INSERT INTO dispatches(id,surface,status,worker_mind,conversation_id,session_id,message,"
                 "created,updated,core_id,workspace_id,workspace_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (dispatch_id, surface, "running", WORKER_MIND, conversation_id, session_id,
-                 message[:12000], now, now, core_id, workspace_id, workspace_name),
-            )
+                 message[:12000], now, now, core_id, workspace_id, workspace_name))
         return dispatch_id
 
     def update(self, dispatch_id, **fields):
@@ -879,7 +878,7 @@ def _remember_host_contract():
 
 
 def lantern_start(message, surface="workbench", conversation_id=None, core=None, requires=None,
-                  workspace=None):
+                  workspace=None, origin_question=None):
     question = _worker_question(message)
     surface = (surface or "workbench").strip().lower()
     if surface not in ("workbench", "ide"):
@@ -932,6 +931,7 @@ def lantern_start(message, surface="workbench", conversation_id=None, core=None,
         dispatch_id = DISPATCHES.create(surface="ide", message=question, conversation_id=cid,
                                         session_id=sid, core_id=card["id"],
                                         workspace_id=target, workspace_name=workspace_name)
+        DISPATCHES.record_dispatch_origin(dispatch_id, origin_question)
         return {"dispatch_id": dispatch_id, "surface": "ide", "status": "running",
                 "conversation_id": cid, "session_id": sid, "card": card["name"],
                 "core_id": card["id"], "workspace": {"id": target, "name": workspace_name}}
@@ -1818,7 +1818,7 @@ def _run_internal_tool(name, arguments):
         elif name == "lantern_worker_start":
             result = lantern_start(args.get("message", ""), args.get("surface", "workbench"),
                                    args.get("conversation_id"), args.get("core"), args.get("requires"),
-                                   args.get("workspace"))
+                                   args.get("workspace"), args.get("_origin_question"))
         elif name == "lantern_worker_status":
             result = lantern_status(args.get("dispatch_id", ""), refresh=args.get("refresh", True))
         elif name == "lantern_worker_dispatches":

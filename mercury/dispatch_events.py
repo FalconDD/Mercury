@@ -30,6 +30,8 @@ from __future__ import annotations
 import json
 import time
 
+from .dispatch_view import TERMINAL_STATES
+
 # Control Room's closed lifecycle-event vocabulary, in the host's own order. A subscription names
 # only these; an unknown value is refused with the allowed set, never silently dropped. The kinds
 # and their shapes are fixed by the host: checkpoint.accepted (state null, {"waitingForUser"}),
@@ -90,6 +92,14 @@ class EventSubscriptions:
         id consumed, ``since`` the fixed lower bound and ``unsupported``/``closed`` the two ways a
         subscription stops (a host without the route, or a spent one). ``dispatch_event_
         deliveries`` is the dedupe: one row per event id whose notice was posted.
+
+        ``dispatch_origins`` is what makes a decision notice MANDATORY rather than opt-in: the
+        dispatching process records the originating chat text, the host binds it to the verified
+        conversation with ``bind_dispatch_origin``, and ``pending_decision_targets`` then reads the
+        dispatches that may be waiting on a decision with no subscription at all. ``decision_
+        announcements`` is the dedupe for that notice: one row per (dispatch, decision id), claimed
+        before the send so at most one is ever posted even when the subscription path and the
+        mandatory path both see the same pause.
         """
         db.execute("""CREATE TABLE IF NOT EXISTS dispatch_event_subscriptions(
             dispatch_id TEXT NOT NULL, thread_key TEXT NOT NULL, kinds TEXT NOT NULL,
@@ -102,6 +112,14 @@ class EventSubscriptions:
             dispatch_id TEXT NOT NULL, thread_key TEXT NOT NULL, event_id INTEGER NOT NULL,
             kind TEXT NOT NULL, delivered REAL NOT NULL,
             PRIMARY KEY(dispatch_id, thread_key, event_id))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS dispatch_origins(
+            dispatch_id TEXT PRIMARY KEY, origin_question TEXT NOT NULL, created_at REAL NOT NULL,
+            consumed INTEGER NOT NULL DEFAULT 0, thread_key TEXT, platform TEXT, chat_id TEXT,
+            thread_id TEXT, scope_id TEXT, user_id TEXT, profile TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS decision_announcements(
+            dispatch_id TEXT NOT NULL, decision_id TEXT NOT NULL, claimed REAL, announced REAL,
+            closed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT, PRIMARY KEY(dispatch_id, decision_id))""")
         # A subscription rides the completion-notification request row: ``kinds`` is the JSON
         # list this turn asked for on one dispatch, NULL for the completion-only default. Additive
         # on a row written before subscriptions existed.
@@ -197,3 +215,111 @@ class EventSubscriptions:
                        "VALUES(?,?,?) ON CONFLICT(host) DO UPDATE SET "
                        "supported=excluded.supported, checked=excluded.checked",
                        (str(host), 1 if supported else 0, time.time()))
+
+    # -- mandatory decision notices: the dispatch's origin and its single announcement -------
+    # These are not a subscription. A dispatch that may hold a pending decision is announced to
+    # the conversation that started it whether or not anything was subscribed, so the two tables
+    # here carry the origin the host binds and the one-notice claim that both paths take.
+    def record_dispatch_origin(self, dispatch_id, origin_question):
+        """Record a dispatch's originating chat text; the host binds the conversation after.
+
+        Written by the dispatching process, which knows the turn's own origin text (the gateway
+        alone holds the verified inbound origin, so it binds the row in the next turn). A dispatch
+        started without an originating chat text records nothing — nothing to bind it to.
+        Idempotent per dispatch: the first write wins.
+        """
+        text = str(origin_question or "").strip()
+        if not text:
+            return
+        with self.lock, self._connect() as db:
+            db.execute("INSERT INTO dispatch_origins(dispatch_id,origin_question,created_at) "
+                       "VALUES(?,?,?) ON CONFLICT(dispatch_id) DO NOTHING",
+                       (str(dispatch_id), text, time.time()))
+
+    def pending_origin_requests(self, question):
+        """Recorded dispatch origins this chat turn has not bound yet, oldest first."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT dispatch_id, origin_question, created_at FROM dispatch_origins "
+                "WHERE origin_question=? AND consumed=0 AND created_at>=? ORDER BY created_at",
+                (str(question or ""), time.time() - 900)).fetchall()
+        return [dict(row) for row in rows]
+
+    def bind_dispatch_origin(self, dispatch_id, thread_key, origin):
+        """Bind one recorded origin to the conversation that asked, from the verified origin.
+
+        The origin snapshot is the host's own inbound source — platform, chat, thread, scope, user,
+        profile — never model text, so a mandatory notice can only reach the chat that dispatched.
+        Written once per dispatch (a second bind is a no-op), and marked consumed so only bound
+        dispatches are read for a pending decision.
+        """
+        origin = origin or {}
+        with self.lock, self._connect() as db:
+            db.execute(
+                "UPDATE dispatch_origins SET consumed=1, thread_key=?, platform=?, chat_id=?, "
+                "thread_id=?, scope_id=?, user_id=?, profile=? WHERE dispatch_id=? AND consumed=0",
+                (str(thread_key or ""), origin.get("platform"), origin.get("chat_id"),
+                 origin.get("thread_id"), origin.get("scope_id"), origin.get("user_id"),
+                 origin.get("profile"), str(dispatch_id)))
+
+    def pending_decision_targets(self):
+        """Bound dispatches that may be waiting on a decision, with the origin to announce to.
+
+        Only a dispatch still running can hold a live decision (a paused dispatch stays nonterminal
+        until its decision resolves), so a terminal one is never read again. The origin columns are
+        joined in whole so the sweep carries a destination without a second lookup.
+        """
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT o.dispatch_id, o.origin_question, o.thread_key, o.platform, o.chat_id, "
+                "o.thread_id, o.scope_id, o.user_id, o.profile FROM dispatch_origins o "
+                "JOIN dispatches d ON d.id=o.dispatch_id WHERE o.consumed=1 AND d.status NOT IN "
+                "(?,?,?) ORDER BY o.created_at, o.dispatch_id", TERMINAL_STATES).fetchall()
+        return [dict(row) for row in rows]
+
+    def claim_decision_announcement(self, dispatch_id, decision_id, *, stale_before):
+        """Atomically claim one decision's single announcement; its attempt count, or None.
+
+        The claim is keyed by (dispatch, decision id) — the decision's own identity — so the
+        subscription path and the mandatory path racing for the same pause send exactly one notice
+        between them, and a re-fetched event or a restart cannot announce it again. A claim older
+        than *stale_before* belonged to a process that died mid-send and is re-claimable. An
+        announced or retired claim is never returned.
+        """
+        now = time.time()
+        with self.lock, self._connect() as db:
+            cursor = db.execute(
+                "INSERT OR IGNORE INTO decision_announcements(dispatch_id,decision_id,claimed,"
+                "announced,closed,attempts) VALUES(?,?,?,NULL,0,1)",
+                (str(dispatch_id), str(decision_id), now))
+            if cursor.rowcount != 1:
+                cursor = db.execute(
+                    "UPDATE decision_announcements SET claimed=?, attempts=attempts+1 "
+                    "WHERE dispatch_id=? AND decision_id=? AND announced IS NULL AND closed=0 "
+                    "AND (claimed IS NULL OR claimed<?)",
+                    (now, str(dispatch_id), str(decision_id), float(stale_before)))
+                if cursor.rowcount != 1:
+                    return None
+            row = db.execute("SELECT attempts FROM decision_announcements WHERE dispatch_id=? AND "
+                             "decision_id=?", (str(dispatch_id), str(decision_id))).fetchone()
+        return int(row["attempts"]) if row else None
+
+    def mark_decision_announced(self, dispatch_id, decision_id):
+        with self.lock, self._connect() as db:
+            db.execute("UPDATE decision_announcements SET announced=?, claimed=NULL, last_error=NULL "
+                       "WHERE dispatch_id=? AND decision_id=? AND announced IS NULL",
+                       (time.time(), str(dispatch_id), str(decision_id)))
+
+    def release_decision_announcement(self, dispatch_id, decision_id, error):
+        """A failed send stays pending for a later sweep: recoverable, never silently lost."""
+        with self.lock, self._connect() as db:
+            db.execute("UPDATE decision_announcements SET claimed=NULL, last_error=? "
+                       "WHERE dispatch_id=? AND decision_id=? AND announced IS NULL AND closed=0",
+                       (str(error)[:2000], str(dispatch_id), str(decision_id)))
+
+    def retire_decision_announcement(self, dispatch_id, decision_id, error):
+        """Retire an announcement whose retries are spent, with the error kept."""
+        with self.lock, self._connect() as db:
+            db.execute("UPDATE decision_announcements SET closed=1, claimed=NULL, last_error=? "
+                       "WHERE dispatch_id=? AND decision_id=? AND announced IS NULL",
+                       (str(error)[:2000], str(dispatch_id), str(decision_id)))
