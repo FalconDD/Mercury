@@ -61,13 +61,35 @@ MAX_BODY = 8 * 1024 * 1024
 MAX_CATALOG = 4 * 1024 * 1024
 MAX_TOOL_RESULT = 24_000
 MAX_LOOP = 8
+# Inline budget for a stored dispatch result. A longer result is fetched page by
+# page through lantern_worker_result so one tool result can never blow the
+# context window, and so a long answer is never cut mid-JSON by MAX_TOOL_RESULT.
+MAX_RESULT_PAGE = 8_000
+MAX_RESULT_PAGE_LIMIT = 16_000
+TERMINAL_STATES = ("completed", "failed", "cancelled")
+# Control Room's own auxiliary completions (running summary, memory writer and
+# reviewer, dream packing) are tool-free one-shot system+user requests. They must
+# reach the upstream model untouched, so the proxy passes them straight through.
+# Every other request gets Mercury's conversational tools — including a chat turn
+# whose card offers no recall or web tool, which has the same message shape and
+# used to be mistaken for an auxiliary call, silently dropping Mercury's whole
+# tool set for that turn.
+AUXILIARY_SYSTEM_PREFIXES = (
+    "You maintain a running summary of a conversation",
+    "Extract durable memory claims supported by the supplied conversation",
+    "Review the candidate memory claims against the supplied conversation",
+    "Group related memory records for retrieval",
+)
 
 MERCURY_PROMPT = (
     "\n\nMercury conversational tools are available: skills_list and skill_view for discovering and "
     "reading procedural skills; skill_manage to create or deliberately improve a skill; cores_list "
     "for Control Room core cards and explicit selections; worker_memory_read for Ninereeds' project "
-    "memories; lantern_worker_start, lantern_worker_status and lantern_worker_cancel for an agreed "
-    "Control Room worker task; request_local_task only when Andi explicitly commissions a genuinely "
+    "memories; lantern_worker_start, lantern_worker_dispatches, lantern_worker_status, "
+    "lantern_worker_result and lantern_worker_cancel for an agreed Control Room worker task — a "
+    "dispatch id may be given as any unique prefix, and a result longer than the inline budget is "
+    "fetched in pages through lantern_worker_result until has_more is false; request_local_task only "
+    "when Andi explicitly commissions a genuinely "
     "local maintenance task in Mercury's disposable local workspace. A successful skill invocation "
     "NEVER requires a skill edit: learning from an experience belongs in Mycelium with no procedural "
     "change. Use skill_manage only when Andi explicitly commissions a skill change and there is a "
@@ -174,10 +196,45 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "lantern_worker_status",
-            "description": "Check one Mercury worker dispatch on demand and return its current status/answer.",
+            "description": "One Mercury worker dispatch's state from the operational dispatch registry, read-only and independent of any worker or IDE activity. Returns execution state (did the worker turn run), the worker's own reported assignment outcome, and whether a result is stored. The dispatch id may be a unique prefix; an ambiguous prefix returns the candidates instead of guessing.",
             "parameters": {
                 "type": "object",
-                "properties": {"dispatch_id": {"type": "string"}},
+                "properties": {
+                    "dispatch_id": {"type": "string", "description": "Full dispatch id or a unique prefix."},
+                    "refresh": {"type": "boolean", "description": "Best-effort live read of an in-flight IDE dispatch; a failed live read is reported in refresh_note and never fails the call. Default true."},
+                },
+                "required": ["dispatch_id"], "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "lantern_worker_dispatches",
+            "description": "List recent Mercury worker dispatches from the operational dispatch registry (read-only): id, surface, core, state, outcome, timestamps and whether a result is stored. Use this to find a dispatch id before fetching its result.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "state": {"type": "string", "description": "Optional exact status filter: running, completed, failed, cancelled, cancelling."},
+                    "surface": {"type": "string", "enum": ["workbench", "ide"]},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "lantern_worker_result",
+            "description": "Read a stored worker dispatch result in full, one page at a time (read-only). Returns text, total_length, offset, length and has_more; while has_more is true, call again with the returned next offset. Successive pages concatenate to the complete stored result with nothing dropped.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "dispatch_id": {"type": "string", "description": "Full dispatch id or a unique prefix."},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Character offset to start at (default 0)."},
+                    "length": {"type": "integer", "minimum": 1, "maximum": 16000, "description": "Characters to return (default 8000)."},
+                },
                 "required": ["dispatch_id"], "additionalProperties": False,
             },
         },
@@ -290,6 +347,51 @@ class Dispatches:
         with self._connect() as db:
             row = db.execute("SELECT * FROM dispatches WHERE id=?", (dispatch_id,)).fetchone()
         return dict(row) if row else None
+
+    def list(self, *, limit=10, state=None, surface=None):
+        """Recent dispatches, newest first. Read-only; never touches a worker."""
+        try:
+            limit = max(1, min(int(limit), 50))
+        except (TypeError, ValueError):
+            limit = 10
+        clauses, params = [], []
+        if state:
+            clauses.append("status=?")
+            params.append(str(state))
+        if surface:
+            clauses.append("surface=?")
+            params.append(str(surface))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as db:
+            rows = db.execute(
+                f"SELECT * FROM dispatches{where} ORDER BY created DESC, id DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def resolve(self, value):
+        """Resolve an exact dispatch id or a unique id prefix.
+
+        Returns ``(record, candidates)``: the single matching record and an empty
+        list, or ``(None, [])`` when nothing matches, or ``(None, candidates)``
+        when a prefix is ambiguous. Never picks one of several matches.
+        """
+        value = str(value or "").strip()
+        if not value:
+            return None, []
+        exact = self.get(value)
+        if exact is not None:
+            return exact, []
+        escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM dispatches WHERE id LIKE ? ESCAPE '\\' ORDER BY created DESC, id DESC",
+                (escaped + "%",),
+            ).fetchall()
+        candidates = [dict(row) for row in rows]
+        if len(candidates) == 1:
+            return candidates[0], []
+        return None, candidates
 
     def conversation(self, thread_key):
         with self._connect() as db:
@@ -451,31 +553,230 @@ def lantern_start(message, surface="workbench", conversation_id=None, core=None)
             "card": card["name"], "core_id": card["id"]}
 
 
-def lantern_status(dispatch_id):
-    record = DISPATCHES.get(str(dispatch_id or ""))
-    if record is None:
-        return {"error": "Unknown dispatch id."}
-    if record["surface"] == "ide" and record["status"] not in ("completed", "failed", "cancelled"):
+def _summary(message, limit=200):
+    for line in str(message or "").splitlines():
+        line = line.strip()
+        if line:
+            return line[:limit]
+    return ""
+
+
+def _execution_state(status):
+    """Transport/execution state: did the worker process or turn run and produce a result?"""
+    status = str(status or "")
+    if status == "completed":
+        return "succeeded"
+    if status == "failed":
+        return "failed"
+    if status in ("cancelled", "cancelling"):
+        return "cancelled"
+    if status == "running":
+        return "running"
+    return status or "unknown"
+
+
+def _json_objects(text):
+    decoder = json.JSONDecoder()
+    index = 0
+    while True:
+        start = text.find("{", index)
+        if start < 0:
+            return
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except ValueError:
+            index = start + 1
+            continue
+        if isinstance(value, dict):
+            yield value
+        index = max(end, start + 1)
+
+
+_FAILED_WORDS = ("fail", "error", "blocked", "unable", "abort", "incomplete", "partial", "denied", "refused")
+_SUCCESS_WORDS = ("complet", "success", "done", "accomplish", "verified", "passed")
+
+
+def _report_outcome(answer):
+    """The worker's own report of its assignment outcome, or None when it reported none.
+
+    Read from the report's structured status field: an ``outcome`` or
+    ``assignment_status`` key in a JSON object it returned, or an ``Outcome:``
+    label line (the local-task report convention). Success is never inferred
+    from the transport state, so an unreported assignment stays ``unreported``.
+    """
+    text = str(answer or "")
+    for blob in _json_objects(text):
+        for key in ("outcome", "assignment_status"):
+            value = blob.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip().splitlines()[0][:64]
+    match = re.search(r"(?im)^\s*outcome\s*:\s*(\S.*)$", text)
+    return match.group(1).strip()[:64] if match else None
+
+
+def _assignment_state(outcome):
+    if not outcome:
+        return "unreported"
+    lowered = outcome.lower()
+    if any(word in lowered for word in _FAILED_WORDS):
+        return "failed"
+    if any(word in lowered for word in _SUCCESS_WORDS):
+        return "succeeded"
+    return "unreported"
+
+
+def _dispatch_brief(record):
+    answer = str(record.get("answer") or "")
+    outcome = _report_outcome(answer)
+    return {
+        "id": record.get("id"),
+        "surface": record.get("surface"),
+        "core_id": record.get("core_id"),
+        "status": record.get("status"),
+        "execution": _execution_state(record.get("status")),
+        "outcome": outcome,
+        "assignment": _assignment_state(outcome),
+        "result_available": bool(answer.strip()),
+        "result_length": len(answer),
+        "created": record.get("created"),
+        "updated": record.get("updated"),
+        "message": _summary(record.get("message")),
+    }
+
+
+def _status_payload(record, refresh_note=None):
+    answer = str(record.get("answer") or "")
+    payload = _dispatch_brief(record)
+    payload.update({
+        "conversation_id": record.get("conversation_id"),
+        "session_id": record.get("session_id"),
+        "error": record.get("error"),
+    })
+    if answer.strip():
+        payload["answer"] = answer[:MAX_RESULT_PAGE]
+        if len(answer) > MAX_RESULT_PAGE:
+            payload["answer_truncated"] = True
+            payload["next"] = (f"lantern_worker_result dispatch_id={record.get('id')} "
+                               f"offset={MAX_RESULT_PAGE}")
+    if refresh_note:
+        payload["refresh_note"] = refresh_note
+    return payload
+
+
+def _resolve_or_error(dispatch_id):
+    """Read-only id/prefix resolution. Returns ``(record, error_payload)``."""
+    record, candidates = DISPATCHES.resolve(dispatch_id)
+    if record is not None:
+        return record, None
+    value = str(dispatch_id or "").strip()
+    if candidates:
+        return None, {
+            "error": f"Ambiguous dispatch id '{value}': {len(candidates)} dispatches share that "
+                     "prefix. Use one of the candidate ids.",
+            "candidates": [{"id": c["id"], "surface": c["surface"], "status": c["status"]}
+                           for c in candidates[:20]],
+        }
+    return None, {"error": f"No dispatch matches '{value}'. "
+                           "Use lantern_worker_dispatches to list recent dispatches."}
+
+
+def lantern_dispatches(limit=10, state=None, surface=None):
+    """List recent dispatches from the registry. Strictly read-only."""
+    records = DISPATCHES.list(limit=limit, state=state, surface=surface)
+    return {"count": len(records), "dispatches": [_dispatch_brief(record) for record in records]}
+
+
+def lantern_status(dispatch_id, refresh=True):
+    """One dispatch's execution state and assignment outcome, from the registry.
+
+    The stored record is authoritative and always returned. ``refresh`` only
+    adds a best-effort live read of an in-flight IDE dispatch; an occupied or
+    unreachable worker is reported in ``refresh_note`` and never fails the call,
+    so status reads keep working while the IDE is busy.
+    """
+    record, problem = _resolve_or_error(dispatch_id)
+    if problem is not None:
+        return problem
+    refresh_note = None
+    if refresh and record["surface"] == "ide" and record["status"] not in TERMINAL_STATES and record.get("session_id"):
         try:
             events = WORKER.request(
-                "GET", f"/api/mycelia/{WORKER_MIND}/native/{record['session_id']}/events?after=0", timeout=30
+                "GET", f"/api/mycelia/{WORKER_MIND}/native/{record['session_id']}/events?after=0", timeout=15
             )
+        except ControlRoomError as error:
+            refresh_note = f"live refresh unavailable ({error}); showing the stored registry state."
+        else:
             status = events.get("status")
             answer = "".join(e.get("text", "") for e in events.get("events", []) if e.get("type") == "message")
-            if status in ("completed", "failed", "cancelled"):
+            if status in TERMINAL_STATES:
                 DISPATCHES.update(record["id"], status=status, answer=answer.strip(), error=None)
             else:
                 DISPATCHES.update(record["id"], status=status or record["status"], answer=answer.strip() or None)
             record = DISPATCHES.get(record["id"])
-        except ControlRoomError as error:
-            return {"dispatch_id": record["id"], "status": record["status"], "error": str(error)}
-    return {k: record.get(k) for k in ("id", "surface", "status", "conversation_id", "session_id", "answer", "error", "core_id")}
+    return _status_payload(record, refresh_note=refresh_note)
+
+
+def lantern_result(dispatch_id, offset=0, length=None):
+    """A page of one dispatch's complete stored result. Read-only, no worker call.
+
+    Concatenating the ``text`` of successive pages (following ``next`` while
+    ``has_more`` is true) reproduces the stored result exactly; no content is
+    dropped.
+    """
+    record, problem = _resolve_or_error(dispatch_id)
+    if problem is not None:
+        return problem
+    answer = str(record.get("answer") or "")
+    try:
+        offset = max(0, int(offset or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        length = MAX_RESULT_PAGE if length in (None, "") else max(1, min(int(length), MAX_RESULT_PAGE_LIMIT))
+    except (TypeError, ValueError):
+        length = MAX_RESULT_PAGE
+    chunk = answer[offset:offset + length]
+    next_offset = offset + len(chunk)
+    payload = _dispatch_brief(record)
+    payload.update({
+        "total_length": len(answer),
+        "offset": offset,
+        "length": len(chunk),
+        "has_more": next_offset < len(answer),
+        "text": chunk,
+    })
+    if payload["has_more"]:
+        payload["next"] = (f"lantern_worker_result dispatch_id={record['id']} "
+                           f"offset={next_offset} length={length}")
+    return payload
+
+
+def dispatch_status_text(limit=5):
+    """Compact delegated-task section for /status. Registry-only, never fails."""
+    try:
+        records = DISPATCHES.list(limit=limit)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        return f"Delegated tasks: unavailable ({error})"
+    if not records:
+        return "Delegated tasks: none recorded."
+    lines = [f"Delegated tasks (recent {len(records)}):"]
+    for record in records:
+        brief = _dispatch_brief(record)
+        outcome = brief["outcome"] if brief["assignment"] != "unreported" else "outcome unreported"
+        lines.append(
+            f"- {brief['id']} {brief['surface']} core={brief['core_id'] or '-'} "
+            f"{brief['status']}/{brief['assignment']} ({outcome}) "
+            f"result={'yes' if brief['result_available'] else 'no'}"
+            + (f" — {brief['message'][:80]}" if brief["message"] else "")
+        )
+    lines.append("Full results: lantern_worker_result dispatch_id=<id> (paginated; has_more/next).")
+    return "\n".join(lines)
 
 
 def lantern_cancel(dispatch_id):
-    record = DISPATCHES.get(str(dispatch_id or ""))
-    if record is None:
-        return {"error": "Unknown dispatch id."}
+    record, problem = _resolve_or_error(dispatch_id)
+    if problem is not None:
+        return problem
     if record["surface"] != "ide":
         return {"error": "Cancellation is only exposed for IDE dispatches; the Workbench card route is synchronous."}
     if record["status"] in ("completed", "failed", "cancelled"):
@@ -516,7 +817,11 @@ def _run_internal_tool(name, arguments):
             result = lantern_start(args.get("message", ""), args.get("surface", "workbench"),
                                    args.get("conversation_id"), args.get("core"))
         elif name == "lantern_worker_status":
-            result = lantern_status(args.get("dispatch_id", ""))
+            result = lantern_status(args.get("dispatch_id", ""), refresh=args.get("refresh", True))
+        elif name == "lantern_worker_dispatches":
+            result = lantern_dispatches(args.get("limit", 10), args.get("state"), args.get("surface"))
+        elif name == "lantern_worker_result":
+            result = lantern_result(args.get("dispatch_id", ""), args.get("offset", 0), args.get("length"))
         elif name == "lantern_worker_cancel":
             result = lantern_cancel(args.get("dispatch_id", ""))
         elif name == "request_local_task":
@@ -593,14 +898,29 @@ class ProxyState:
 STATE = ProxyState()
 
 
+def _is_auxiliary_completion(payload, messages):
+    """True for Control Room's own tool-free one-shot completions.
+
+    Those carry no tools, at most a system+user exchange, and either a payload
+    ``max_tokens`` cap (dream packing) or one of the auxiliary system prompts
+    (running summary, memory writer/reviewer). A Mercury chat turn whose card
+    offers no recall or web tool has the same message shape but none of those
+    markers, so it keeps Mercury's tools.
+    """
+    if payload.get("tools") or len(messages) > 2:
+        return False
+    if payload.get("max_tokens") is not None:
+        return True
+    system = next((m for m in messages if m.get("role") == "system"), None)
+    text = str((system or {}).get("content") or "")
+    return any(text.startswith(prefix) for prefix in AUXILIARY_SYSTEM_PREFIXES)
+
+
 def run_chat(payload):
     messages = [dict(m) for m in payload.get("messages", [])]
     if not messages:
         raise RuntimeError("No messages in request.")
-    # Control Room memory writer/reviewer calls are plain system+user JSON
-    # completions with no tools; pass them straight through without Mercury's
-    # conversational tools or prompt.
-    if not payload.get("tools") and len(messages) <= 2:
+    if _is_auxiliary_completion(payload, messages):
         return _upstream({**payload, "stream": False})
     first_system = next((m for m in messages if m.get("role") == "system"), None)
     if first_system is not None:

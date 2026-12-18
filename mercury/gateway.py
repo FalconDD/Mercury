@@ -18,7 +18,7 @@ from pathlib import Path
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, format_cores
 from .history import ArchiveError
-from .proxy import DISPATCHES
+from .proxy import DISPATCHES, dispatch_status_text
 from .skills import SkillError, SkillLibrary
 
 logger = logging.getLogger(__name__)
@@ -311,7 +311,7 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
         if command == "skill":
             return "Explicit skill invocation is available in chat mode; finish or /cancel the active local task first."
         if command == "status":
-            return await service.status_text(runner, source, thread_key)
+            return await service.status_text(runner, source, thread_key) + "\n\n" + dispatch_status_text()
         if command == "steer":
             if not args:
                 return "Usage: /steer <message>"
@@ -346,7 +346,8 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
             return await handle_mercury_event(runner, invoked, source)
         if command == "status":
             review = _review_service(runner).status_text()
-            return "Chat mode — no active local task." + (("\n" + review) if review else "")
+            return ("Chat mode — no active local task." + (("\n" + review) if review else "")
+                    + "\n\n" + dispatch_status_text())
         if command == "steer":
             return "No active local task to steer."
         if command == "cancel":

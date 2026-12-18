@@ -99,18 +99,23 @@ class ProxyLoopTests(unittest.TestCase):
         self.assertEqual(requests[1]["messages"][-1]["content"], '{"count": 1}')
         run.assert_called_once_with("skills_list", {})
 
-    def test_plain_completion_passes_through_without_mercury_tools(self):
+    def test_auxiliary_completion_passes_through_without_mercury_tools(self):
+        # Control Room's memory writer is a tool-free one-shot system+user request; it must
+        # reach the upstream model untouched. A chat turn with the same message shape but no
+        # auxiliary prompt keeps Mercury's tools (see test_mercury_dispatches.py).
+        writer_system = ("Extract durable memory claims supported by the supplied conversation. "
+                         "Return only a JSON object.")
         captured = {}
         def fake_upstream(payload):
             captured.update(payload)
             return {"choices": [{"message": {"role": "assistant", "content": "plain"}}]}
         with mock.patch.object(proxy, "_upstream", side_effect=fake_upstream):
             result = proxy.run_chat({"model": "m", "messages": [
-                {"role": "system", "content": "memory writer"}, {"role": "user", "content": "json"},
+                {"role": "system", "content": writer_system}, {"role": "user", "content": "json"},
             ]})
         self.assertEqual(result["choices"][0]["message"]["content"], "plain")
         self.assertNotIn("tools", captured)
-        self.assertEqual(captured["messages"][0]["content"], "memory writer")
+        self.assertEqual(captured["messages"][0]["content"], writer_system)
 
     def test_passthrough_recall_preserves_control_room_recall(self):
         recall_call = {"id": "r-1", "type": "function", "function": {"name": "recall_memories", "arguments": "{}"}}
