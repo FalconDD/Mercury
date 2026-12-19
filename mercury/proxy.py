@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
-from . import identity
+from . import core_routes, identity
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, CoreSelectionStore
 from .dispatch_view import (MAX_RESULT_PAGE, TERMINAL_STATES, _dispatch_brief,
@@ -113,6 +113,8 @@ SKILL_HISTORY = Path(os.environ.get("MERCURY_SKILL_HISTORY", HOME / ".local/shar
 UPSTREAM_ENV = Path(os.environ.get("MERCURY_UPSTREAM_ENV", HOME / ".local/share/mercury/upstream.env"))
 STATE_DB = Path(os.environ.get("MERCURY_STATE_DB", HOME / ".local/share/mercury/mercury.sqlite3"))
 UPSTREAM_BASE = os.environ.get("MERCURY_UPSTREAM_BASE", "https://openrouter.ai/api/v1").rstrip("/")
+# The port this proxy listens on; a routed turn that resolves back to it is refused.
+PROXY_PORT = int(os.environ.get("MERCURY_PROXY_PORT", "8878"))
 MAX_BODY = 8 * 1024 * 1024
 MAX_CATALOG = 4 * 1024 * 1024
 MAX_TOOL_RESULT = 24_000
@@ -1945,14 +1947,30 @@ def _run_internal_tool(name, arguments):
     return text[:MAX_TOOL_RESULT] + ("\n[truncated]" if len(text) > MAX_TOOL_RESULT else "")
 
 
-def _upstream(payload):
-    key = upstream_key()
-    if not key:
-        raise RuntimeError("Mercury upstream API key is not configured.")
+def _upstream(payload, admission=None):
+    """Post one chat completion to the request's upstream.
+
+    A verified admission that names a core registry route is resolved from that registry's own
+    provider store and posted there; a :class:`core_routes.CoreRouteError` propagates rather than
+    falling back to the default upstream. An admission with no route, or no admission at all
+    (the legacy request), uses the default upstream unchanged. The key is never logged or
+    returned.
+    """
+    if admission is None:
+        admission = current_admission()
+    route = admission.route if admission is not None else None
+    if route is not None:
+        registry, endpoint = route
+        base_url, key = core_routes.credentials(registry, endpoint, proxy_port=PROXY_PORT)
+    else:
+        base_url = UPSTREAM_BASE
+        key = upstream_key()
+        if not key:
+            raise RuntimeError("Mercury upstream API key is not configured.")
     headers = {"Content-Type": "application/json", "Accept": "application/json",
                "User-Agent": "Mercury/0.1", "Authorization": f"Bearer {key}"}
     request = urllib.request.Request(
-        UPSTREAM_BASE + "/chat/completions",
+        base_url + "/chat/completions",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers=headers, method="POST",
     )

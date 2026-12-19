@@ -9,6 +9,7 @@ runs an admitted turn scoped to the admitted (mycelium, conversation, turn). The
 real ``Handler``/``run_chat``/``Dispatches`` code over loopback HTTP and the real ledger directly.
 """
 import asyncio
+import hmac
 import json
 import os
 import tempfile
@@ -17,9 +18,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mercury import identity, notify, proxy
+from mercury import core_routes, identity, notify, proxy
 from tests.test_mercury_conversation import Adapter, Runner, make_service, source
-from tests.test_mercury_proxy import (_ProxyStackTestCase, MODEL, _call, _final, _tool_calls)
+from tests.test_mercury_proxy import (ScriptedProvider, _ProxyStackTestCase, MODEL, _call, _final,
+                                      _tool_calls)
 
 BEARER = "test-endpoint-bearer-0123456789"
 MYCELIUM = "mys-1"
@@ -32,15 +34,37 @@ PAYLOAD = {"model": MODEL,
 
 
 def _identity_headers(mycelium=MYCELIUM, conversation=CONVERSATION, turn=TURN, issued=None,
-                      key=BEARER):
-    """A Control Room identity claim, correctly signed unless a test tampers with it."""
+                      key=BEARER, registry="", endpoint=""):
+    """A version 2 Control Room identity claim, correctly signed unless a test tampers with it.
+
+    *registry* and *endpoint* are both empty for a personal card (the default upstream) and
+    both non-empty for a routed turn.
+    """
     issued = str(int(time.time()) if issued is None else int(issued))
     return {
         identity.MYCELIUM_HEADER: mycelium,
         identity.CONVERSATION_HEADER: conversation,
         identity.TURN_HEADER: turn,
         identity.ISSUED_HEADER: issued,
-        identity.SIGNATURE_HEADER: identity.sign(key, mycelium, conversation, turn, issued),
+        identity.REGISTRY_HEADER: registry,
+        identity.ENDPOINT_HEADER: endpoint,
+        identity.SIGNATURE_HEADER: identity.sign(key, mycelium, conversation, turn, issued,
+                                                 registry, endpoint),
+    }
+
+
+def _version_one_headers(mycelium=MYCELIUM, conversation=CONVERSATION, turn=TURN, issued=None,
+                         key=BEARER):
+    """A version 1 claim as an un-upgraded Control Room sends it: five headers, no route fields."""
+    issued = str(int(time.time()) if issued is None else int(issued))
+    canonical = f"control-room-identity:1:{mycelium}:{conversation}:{turn}:{issued}"
+    signature = hmac.new(key.encode("ascii"), canonical.encode("ascii"), "sha256").hexdigest()
+    return {
+        identity.MYCELIUM_HEADER: mycelium,
+        identity.CONVERSATION_HEADER: conversation,
+        identity.TURN_HEADER: turn,
+        identity.ISSUED_HEADER: issued,
+        identity.SIGNATURE_HEADER: signature,
     }
 
 
@@ -129,6 +153,158 @@ class IdentityVerificationTest(_IdentityStackTestCase):
     def test_a_non_post_path_still_answers_a_missing_route(self):
         status, _ = self.proxy_server.post("/nope", PAYLOAD, headers=_identity_headers())
         self.assertEqual(status, 404)
+
+
+class RouteClaimVerificationTest(_IdentityStackTestCase):
+    """The core registry/endpoint fields are signed, validated as a pair, and version-gated."""
+
+    def test_a_version_one_claim_is_refused_naming_the_required_version(self):
+        status, body = self.proxy_server.post("/v1/chat/completions", PAYLOAD,
+                                              headers=_version_one_headers())
+
+        self.assertEqual(status, 401)
+        self.assertIn("version 2", body["error"]["message"])
+        self.assertEqual(self.provider.calls, [])
+
+    def test_only_one_of_the_two_route_fields_is_refused(self):
+        status, _ = self.proxy_server.post(
+            "/v1/chat/completions", PAYLOAD,
+            headers=_identity_headers(registry="main", endpoint=""))
+
+        self.assertEqual(status, 401)
+        self.assertEqual(self.provider.calls, [])
+
+    def test_the_signature_covers_the_registry_and_endpoint_fields(self):
+        headers = _identity_headers(registry="main", endpoint="a" * 32)
+        headers[identity.ENDPOINT_HEADER] = "b" * 32
+
+        status, _ = self.proxy_server.post("/v1/chat/completions", PAYLOAD, headers=headers)
+
+        self.assertEqual(status, 401)
+        self.assertEqual(self.provider.calls, [])
+
+    def test_a_route_field_outside_the_grammar_is_refused(self):
+        status, _ = self.proxy_server.post(
+            "/v1/chat/completions", PAYLOAD,
+            headers=_identity_headers(registry="main", endpoint="not a route!"))
+
+        self.assertEqual(status, 401)
+        self.assertEqual(self.provider.calls, [])
+
+    def test_the_route_property_is_none_for_a_personal_card(self):
+        admission = identity.verify(_identity_headers(), key=BEARER)
+        self.assertIsNone(admission.route)
+
+    def test_the_route_property_names_the_registry_and_endpoint(self):
+        admission = identity.verify(
+            _identity_headers(registry="main", endpoint="a" * 32), key=BEARER)
+        self.assertEqual(admission.route, ("main", "a" * 32))
+
+
+class CoreRouteExecutionTest(_IdentityStackTestCase):
+    """A verified route resolves from its registry's store and posts only there."""
+
+    REGISTRY = "main"
+    FIRST = "a" * 32
+    SECOND = "b" * 32
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.first = ScriptedProvider()
+        self.addCleanup(self.first.close)
+        self.second = ScriptedProvider()
+        self.addCleanup(self.second.close)
+
+    def _set_roots(self, roots):
+        patcher = patch.dict(os.environ,
+                             {"MERCURY_CORE_ROUTE_REGISTRIES": json.dumps(roots)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _write_store(self, providers):
+        root = self.root / self.REGISTRY
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "openai-compatible.json").write_text(
+            json.dumps({"version": 2, "providers": providers}), encoding="utf-8")
+        self._set_roots({self.REGISTRY: str(root)})
+        return root
+
+    def _provider(self, base_url, key, name):
+        return {"name": name, "base_url": base_url, "api_key": key, "models": [MODEL]}
+
+    def test_two_providers_with_the_same_model_id_route_to_their_own_upstream(self):
+        self._write_store({
+            self.FIRST: self._provider(self.first.base_url, "key-first", "First"),
+            self.SECOND: self._provider(self.second.base_url, "key-second", "Second"),
+        })
+        self.first.script = [_final("from the first")]
+        self.second.script = [_final("from the second")]
+
+        status, body = self.proxy_server.post(
+            "/v1/chat/completions", PAYLOAD,
+            headers=_identity_headers(conversation="conv-a", turn="turn-a",
+                                      registry=self.REGISTRY, endpoint=self.FIRST))
+        self.assertEqual(status, 200)
+        self.assertEqual(body["choices"][0]["message"]["content"], "from the first")
+
+        status, body = self.proxy_server.post(
+            "/v1/chat/completions", PAYLOAD,
+            headers=_identity_headers(conversation="conv-b", turn="turn-b",
+                                      registry=self.REGISTRY, endpoint=self.SECOND))
+        self.assertEqual(status, 200)
+        self.assertEqual(body["choices"][0]["message"]["content"], "from the second")
+
+        # Each turn reached its own upstream with its own key; the default upstream was untouched.
+        self.assertEqual([h["authorization"] for h in self.first.headers], ["Bearer key-first"])
+        self.assertEqual([h["authorization"] for h in self.second.headers], ["Bearer key-second"])
+        self.assertEqual(self.provider.calls, [])
+
+    def test_an_unresolvable_route_is_an_explicit_error_that_falls_back_nowhere(self):
+        self._write_store({
+            "bad-url": self._provider("ftp://example.com/v1", "k", "Bad"),
+            "no-key": self._provider(self.first.base_url, "", "NoKey"),
+            "loopback": self._provider(f"http://127.0.0.1:{proxy.PROXY_PORT}/v1", "k", "Loop"),
+        })
+
+        cases = [("unknown-registry", "ghost", self.FIRST),
+                 ("unknown-endpoint", self.REGISTRY, "c" * 32),
+                 ("missing-key", self.REGISTRY, "no-key"),
+                 ("bad-url", self.REGISTRY, "bad-url"),
+                 ("loopback", self.REGISTRY, "loopback")]
+        for label, registry, endpoint in cases:
+            with self.subTest(label):
+                status, body = self.proxy_server.post(
+                    "/v1/chat/completions", PAYLOAD,
+                    headers=_identity_headers(conversation=f"conv-{label}", turn=f"turn-{label}",
+                                              registry=registry, endpoint=endpoint))
+                self.assertEqual(status, 502)
+                self.assertEqual(body["error"]["type"], "mercury_proxy_error")
+
+        self.assertEqual(self.first.calls, [])
+        self.assertEqual(self.second.calls, [])
+        self.assertEqual(self.provider.calls, [])
+
+    def test_a_claim_with_no_route_keeps_the_default_upstream(self):
+        self._write_store({self.FIRST: self._provider(self.first.base_url, "key-first", "First")})
+        self.provider.script = [_final("default answer")]
+
+        status, body = self.proxy_server.post("/v1/chat/completions", PAYLOAD,
+                                              headers=_identity_headers())
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body["choices"][0]["message"]["content"], "default answer")
+        self.assertEqual(self.provider.headers[0]["authorization"], "Bearer sk-test")
+        self.assertEqual(self.first.calls, [])
+
+    def test_a_routed_core_route_error_never_uses_the_default_upstream(self):
+        admission = identity.Admission(MYCELIUM, CONVERSATION, TURN, str(int(time.time())),
+                                       "0" * 64, registry="ghost", endpoint=self.FIRST)
+
+        with self.assertRaises(core_routes.CoreRouteError):
+            proxy._upstream(PAYLOAD, admission)
 
 
 class IdentityLedgerTest(_IdentityStackTestCase):

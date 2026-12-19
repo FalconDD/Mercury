@@ -31,9 +31,9 @@ model-visible output or stored state.
 
 ## Request headers
 
-The bridge adds exactly these five headers to every forwarded request; a
+The bridge adds exactly these seven headers to every forwarded request; a
 request that carries none of them makes no identity claim and keeps the legacy
-direct route, but any one present obliges all five.
+direct route, but any one present obliges all seven.
 
 | Header | Meaning |
 | --- | --- |
@@ -41,16 +41,25 @@ direct route, but any one present obliges all five.
 | `X-Control-Room-Conversation` | The admitted conversation id. |
 | `X-Control-Room-Turn` | The admitted turn id (the native session id). |
 | `X-Control-Room-Issued` | Unix seconds at issuance, as decimal digits. |
+| `X-Control-Room-Core-Registry` | The core registry id to route by, or empty for a personal card. |
+| `X-Control-Room-Core-Endpoint` | The registry's endpoint id to route by, or empty for a personal card. |
 | `X-Control-Room-Signature` | Lowercase hex HMAC-SHA256 (see below). |
+
+The two core-route fields are both empty for a personal (non-registry) card and
+both non-empty for a routed turn; one without the other is refused. Each is
+`[A-Za-z0-9_.-]{0,64}`.
 
 ## Canonical string and signature
 
 ```
-control-room-identity:1:<mycelium>:<conversation>:<turn>:<issued>
+control-room-identity:2:<mycelium>:<conversation>:<turn>:<issued>:<registry>:<endpoint>
 ```
 
-The version is `1`; the four fields are the header values verbatim; the string
-is encoded ASCII. The signature is:
+The version is `2`; the fields are the header values verbatim; the string
+is encoded ASCII. Version `1` (the five-header claim without the core-route
+fields) is **no longer accepted**: an un-upgraded Control Room is refused `401`
+with a message naming the required version, so it fails explicitly instead of
+silently collapsing onto the default upstream. The signature is:
 
 ```
 hex(HMAC-SHA256(key = endpoint-bearer, message = canonical string))
@@ -116,7 +125,9 @@ represented; the proxy answers with the status below.
 | Endpoint bearer not configured (missing, empty or non-ASCII) | `401` |
 | Any identity header present without the signature — incomplete claim | `401` |
 | Any identity header duplicated — ambiguous claim | `401` |
-| Malformed field: `[A-Za-z0-9_-]{1,128}` not matched, `Issued` not all digits, or signature not 64 lowercase hex | `401` |
+| Version 1 claim (the five original headers, neither core-route field) | `401` |
+| Only one of the two core-route fields named (registry without endpoint, or the reverse) | `401` |
+| Malformed field: `[A-Za-z0-9_-]{1,128}` not matched, `Issued` not all digits, a core-route field outside `[A-Za-z0-9_.-]{0,64}`, or signature not 64 lowercase hex | `401` |
 | Signature does not verify | `401` |
 | Foreign or unserved mycelium (`X-Control-Room-Mycelium` is not a mycelium this proxy serves) | `403` |
 | Turn id issued for another conversation | `403` |
@@ -125,7 +136,7 @@ represented; the proxy answers with the status below.
 | Already-admitted live turn with future skew beyond the window | `401` |
 
 A request with no identity headers at all is **not** an identity claim: the
-direct route still accepts it. Presenting any of the five headers turns the
+direct route still accepts it. Presenting any of the seven headers turns the
 request into an assertion that must satisfy every rule above.
 
 ## Timestamp and rollover semantics
@@ -150,6 +161,17 @@ or resumes within the turn that produced it. Notification-recipient routing is
 resolved from identity-stamped rows bound to the authenticated conversation,
 never from prompt text, so a model or prompt cannot redirect where a
 notification goes.
+
+A verified claim that names a core registry and endpoint routes the model call
+*inside* the proxy: the base URL and key are read from that registry's own
+provider store (`<data_root>/openai-compatible.json`, read-only, never logged
+or returned), and a routed turn never falls back to the default upstream — an
+unknown registry or endpoint, a missing key, an unusable URL, or a route back
+into this proxy is an explicit `502`. Both route fields empty selects today's
+default upstream (the "Mercury Upstream" provider), and the `/v1/models`
+catalogue always reads that default. The store's registry roots come from
+`MERCURY_CORE_ROUTE_REGISTRIES` when set, else Mercury's own core config
+(`mercury/cores.py:load_core_config`).
 
 ## In-process ledger limitation
 

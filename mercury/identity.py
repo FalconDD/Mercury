@@ -2,9 +2,11 @@
 
 A conversation-profile turn reaches the card endpoint through Control Room's loopback identity
 bridge. The bridge keeps the endpoint bearer host-side, proves the sandbox's per-turn capability,
-and adds five headers signed with that bearer. This module owns the wire shape (the canonical
-string, the HMAC and the identifier grammar), the clock window, and the live-turn ledger that
-turns a verified identity into an admission decision.
+and adds seven headers signed with that bearer: the admitted mycelium, conversation, turn and
+issue stamp, the optional core registry id and its endpoint id (empty for a personal card), and
+the signature. This module owns the wire shape (the canonical string, the HMAC and the identifier
+grammar), the clock window, and the live-turn ledger that turns a verified identity into an
+admission decision.
 
 The contract is ``docs/architecture/MERCURY-TOOL-PROXY-IDENTITY-CONTRACT.md`` in the Control Room
 checkout. Nothing here trusts prompt text, and a request without any identity header is not an
@@ -27,18 +29,23 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "1"
+VERSION = "2"
 MYCELIUM_HEADER = "X-Control-Room-Mycelium"
 CONVERSATION_HEADER = "X-Control-Room-Conversation"
 TURN_HEADER = "X-Control-Room-Turn"
 ISSUED_HEADER = "X-Control-Room-Issued"
+REGISTRY_HEADER = "X-Control-Room-Core-Registry"
+ENDPOINT_HEADER = "X-Control-Room-Core-Endpoint"
 SIGNATURE_HEADER = "X-Control-Room-Signature"
 IDENTITY_HEADERS = (MYCELIUM_HEADER, CONVERSATION_HEADER, TURN_HEADER, ISSUED_HEADER,
-                    SIGNATURE_HEADER)
+                    REGISTRY_HEADER, ENDPOINT_HEADER, SIGNATURE_HEADER)
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 SIGNATURE = re.compile(r"[a-f0-9]{64}\Z")
 ISSUED = re.compile(r"[0-9]{1,12}\Z")
+# The core registry id and its endpoint id: both empty for a personal (non-registry) card, or
+# both non-empty to route the turn inside this proxy; never one without the other.
+ROUTE_FIELD = re.compile(r"[A-Za-z0-9_.-]{0,64}\Z")
 
 # Control Room turn budgets run to 30 minutes and a turn's issued stamp is fixed when its bridge
 # is built. A new turn must be fresh within this window; an already-admitted turn stays live for
@@ -65,6 +72,15 @@ class Admission:
     turn: str
     issued: str
     signature: str
+    # The registry id and the registry's own endpoint id for a routed turn; both empty for a
+    # personal (non-registry) card, which keeps today's default upstream.
+    registry: str = ""
+    endpoint: str = ""
+
+    @property
+    def route(self):
+        """``(registry, endpoint)`` for a routed turn, or ``None`` for the default upstream."""
+        return (self.registry, self.endpoint) if self.registry else None
 
     @property
     def key(self):
@@ -85,15 +101,17 @@ class Admission:
                 "turn": self.turn}
 
 
-def canonical(mycelium, conversation, turn, issued, version=VERSION):
+def canonical(mycelium, conversation, turn, issued, registry, endpoint, version=VERSION):
     """The versioned canonical string the host's signature covers."""
-    return f"control-room-identity:{version}:{mycelium}:{conversation}:{turn}:{issued}"
+    return (f"control-room-identity:{version}:{mycelium}:{conversation}:{turn}:{issued}:"
+            f"{registry}:{endpoint}")
 
 
-def sign(key, mycelium, conversation, turn, issued):
+def sign(key, mycelium, conversation, turn, issued, registry, endpoint):
     """Lowercase hex HMAC-SHA256, exactly as ``personal/identity_bridge.py`` computes it."""
     return hmac.digest(key.encode("ascii"),
-                       canonical(mycelium, conversation, turn, issued).encode("ascii"),
+                       canonical(mycelium, conversation, turn, issued, registry,
+                                 endpoint).encode("ascii"),
                        "sha256").hex()
 
 
@@ -130,37 +148,61 @@ def _values(headers, name):
     return [str(value) for key, value in headers.items() if str(key).lower() == lowered]
 
 
+_LEGACY_HEADERS = (MYCELIUM_HEADER, CONVERSATION_HEADER, TURN_HEADER, ISSUED_HEADER,
+                   SIGNATURE_HEADER)
+
+
+def _is_version_one(values):
+    """Whether a claim has the version 1 shape: the five original headers and no route field.
+
+    Version 1 predates the core registry/endpoint fields, so an un-upgraded Control Room sends
+    exactly those five headers. A version 2 claim always carries both route headers, at least
+    one of which is present here — even when both are empty for a personal card.
+    """
+    return (not values[REGISTRY_HEADER] and not values[ENDPOINT_HEADER]
+            and all(values[name] for name in _LEGACY_HEADERS))
+
+
 def verify(headers, *, key, now=None):
     """Verify one request's identity claim, or return ``None`` when it makes none.
 
     Field grammar and signature are checked here; the clock window is the ledger's decision
     (:meth:`AdmissionLedger.admit`), because an already-admitted turn stays live past its
     original stamp. Every documented rejection is represented: incomplete fields, bad grammar,
-    unknown bearer, bad signature.
+    a version 1 claim, a route that names only one of the two registry fields, unknown bearer,
+    bad signature.
     """
     values = {name: _values(headers, name) for name in IDENTITY_HEADERS}
     if not any(values.values()):
         return None
+    if _is_version_one(values):
+        raise IdentityRejection(401, f"Mercury requires Control Room identity version {VERSION}; "
+                                     "version 1 is no longer accepted.")
     if any(len(found) != 1 for found in values.values()):
         raise IdentityRejection(401, "Mercury refuses an incomplete or ambiguous Control Room "
                                      "identity claim.")
-    mycelium, conversation, turn, issued, signature = (
+    mycelium, conversation, turn, issued, registry, endpoint, signature = (
         values[name][0] for name in IDENTITY_HEADERS)
     if not (IDENTIFIER.fullmatch(mycelium) and IDENTIFIER.fullmatch(conversation)
             and IDENTIFIER.fullmatch(turn)):
         raise IdentityRejection(401, "Mercury refuses a malformed Control Room identity.")
     if not ISSUED.fullmatch(issued):
         raise IdentityRejection(401, "Mercury refuses a malformed Control Room identity.")
+    if not (ROUTE_FIELD.fullmatch(registry) and ROUTE_FIELD.fullmatch(endpoint)):
+        raise IdentityRejection(401, "Mercury refuses a malformed Control Room identity.")
+    if bool(registry) != bool(endpoint):
+        raise IdentityRejection(401, "Mercury refuses a Control Room identity that names only "
+                                     "one of the core registry and its endpoint.")
     if not SIGNATURE.fullmatch(signature):
         raise IdentityRejection(401, "Mercury refuses a malformed Control Room identity.")
     if not isinstance(key, str) or not key or not key.isascii():
         raise IdentityRejection(401, "Mercury cannot verify Control Room identity: the endpoint "
                                      "bearer is not configured on this host.")
-    expected = sign(key, mycelium, conversation, turn, issued)
+    expected = sign(key, mycelium, conversation, turn, issued, registry, endpoint)
     if not hmac.compare_digest(expected, signature):
         raise IdentityRejection(401, "Mercury refuses Control Room identity with an invalid "
                                      "signature.")
-    return Admission(mycelium, conversation, turn, issued, signature)
+    return Admission(mycelium, conversation, turn, issued, signature, registry, endpoint)
 
 
 def _too_old(admission, now):

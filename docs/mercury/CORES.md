@@ -119,6 +119,32 @@ reselected — it is never auto-replaced.
   worker task was started" error instead of crashing the turn or substituting
   another card.
 
+## Registry provider store and in-proxy routing
+
+A conversation/local card whose endpoint is Mercury's loopback proxy is
+executed by that same proxy, so the proxy needs the *registry's own* provider
+credentials to reach the real model. A verified Control Room turn names the
+registry id and one of that registry's endpoint ids (see
+[IDENTITY.md](IDENTITY.md)); the proxy resolves `base_url` + `api_key` from
+that registry's read-only provider store, `<data_root>/openai-compatible.json`:
+
+```json
+{"version": 2, "providers": {"<32-hex id>": {"name": "...",
+  "base_url": "https://api.deepseek.com/v1", "api_key": "...",
+  "models": ["..."], "vision": {}, "detected_vision": {}}}}
+```
+
+The registry id → data root map is `MERCURY_CORE_ROUTE_REGISTRIES`
+(`{"main": "/abs/data/root"}`) when set, else Mercury's own core config
+(`MERCURY_REGISTRY_ID`/`MERCURY_REGISTRY_ROOT` through
+`mercury/cores.py:load_core_config`). The store is read-only: Mercury never
+writes, logs, or returns it. Resolution lives in `mercury/core_routes.py`, and
+a named route that does not resolve (unknown registry or endpoint, missing
+key, unusable URL, or a loopback host on `MERCURY_PROXY_PORT`) is an explicit
+`502` that **never** falls back to the default ("Mercury Upstream") provider.
+Both route fields empty on a claim is a personal card and keeps the default
+upstream.
+
 ## Verification
 
 `tests/test_mercury_cores.py` covers: registry-host card discovery and
