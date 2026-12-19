@@ -8,14 +8,17 @@ answer however often the chain is read; and clean command routing.
 import asyncio
 import json
 import os
+import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mercury import identity, proxy
 from mercury.control_room import ControlRoomError
 from mercury.conversation import (
     HOST_OWNER, PROFILE, ConversationService, ConversationStore)
@@ -513,6 +516,97 @@ class DurableIngressTests(unittest.IsolatedAsyncioTestCase):
         # ...which reports it interrupted, and can never re-run it as fresh queued work.
         self.assertIsNone(revived.claim_queued(thread_key))
         self.assertIn(thread_key, revived.queued_thread_keys())
+
+
+MYCELIUM = "mys-1"
+IDENTITY_CONVERSATION = "conv-1"
+IDENTITY_TURN = "turn-1"
+
+
+class IdentityBoundTurnTests(unittest.IsolatedAsyncioTestCase):
+    """A conversation turn binds the proxy's identity rows by its admitted conversation.
+
+    The model's tool calls run in the proxy process, which stamps every notify request and dispatch
+    origin it records with the admitted (mycelium, conversation, turn). The host side alone holds
+    the thread key and the verified inbound origin, so the turn binds those rows here — by the
+    admitted conversation id, never by the prompt text.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.registry = proxy.Dispatches(self.root / "dispatch.sqlite3")
+        patcher = patch.object(proxy, "DISPATCHES", self.registry)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.admission = identity.Admission(
+            MYCELIUM, IDENTITY_CONVERSATION, IDENTITY_TURN, str(int(time.time())), "0" * 64)
+
+    def _dispatch(self, dispatch_id, *, status="running"):
+        with sqlite3.connect(self.registry.path) as db:
+            db.execute(
+                "INSERT INTO dispatches(id,surface,status,worker_mind,conversation_id,session_id,"
+                "message,answer,error,created,updated,core_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (dispatch_id, "ide", status, "mind", IDENTITY_CONVERSATION, None, "task", None,
+                 None, time.time(), time.time(), "core-1"))
+
+    def _service(self):
+        service, _host, _config = make_service(self, start_response={
+            "sessionId": "t1", "turnId": "t1", "conversationId": IDENTITY_CONVERSATION})
+        return service
+
+    @staticmethod
+    def _runner(adapter):
+        class Runner:
+            def _delivery_adapter_for(self, src):
+                return adapter
+        return Runner()
+
+    async def test_a_turn_binds_identity_notify_and_origin_rows_by_its_conversation(self):
+        self._dispatch("d-ident")
+        # The proxy stamped these rows with the admitted conversation while the model ran the turn.
+        self.registry.record_notify_request("d-ident", "a question the model saw",
+                                             admission=self.admission)
+        self.registry.record_dispatch_origin("d-ident", "a question the model saw",
+                                             admission=self.admission)
+        service = self._service()
+        # The operator's own words differ from the row's recorded question: only the conversation
+        # id can bind it.
+        service.start_turn("thread", "the operator's own words")
+
+        await service.poll_once(self._runner(Adapter()), source(), "thread")
+
+        # No identity row is left unclaimed for the conversation...
+        self.assertEqual(self.registry.identity_notify_requests(IDENTITY_CONVERSATION), [])
+        self.assertEqual(self.registry.identity_origin_requests(IDENTITY_CONVERSATION), [])
+        # ...and both the notify watch and the decision target carry the verified inbound origin.
+        watches = self.registry.pending_watches()
+        self.assertEqual([w["dispatch_id"] for w in watches], ["d-ident"])
+        self.assertEqual(watches[0]["chat_id"], "chan-1")
+        targets = self.registry.pending_decision_targets()
+        self.assertEqual([t["dispatch_id"] for t in targets], ["d-ident"])
+        self.assertEqual(targets[0]["chat_id"], "chan-1")
+
+    async def test_an_identity_row_of_another_conversation_is_never_bound(self):
+        self._dispatch("d-other")
+        other = identity.Admission(MYCELIUM, "conv-other", "turn-x", str(int(time.time())),
+                                   "0" * 64)
+        # Byte-identical prompt text, another conversation: the row is not this turn's to bind.
+        self.registry.record_notify_request("d-other", "the operator's own words", admission=other)
+        self.registry.record_dispatch_origin("d-other", "the operator's own words",
+                                             admission=other)
+        service = self._service()
+        service.start_turn("thread", "the operator's own words")
+
+        await service.poll_once(self._runner(Adapter()), source(), "thread")
+
+        self.assertEqual([r["dispatch_id"] for r in
+                          self.registry.identity_notify_requests("conv-other")], ["d-other"])
+        self.assertEqual([r["dispatch_id"] for r in
+                          self.registry.identity_origin_requests("conv-other")], ["d-other"])
+        self.assertEqual(self.registry.pending_watches(), [])
+        self.assertEqual(self.registry.pending_decision_targets(), [])
 
 
 if __name__ == "__main__":

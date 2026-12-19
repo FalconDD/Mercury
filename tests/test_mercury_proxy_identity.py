@@ -8,6 +8,7 @@ against its own configured bearer, refuses anything else before it reads a byte 
 runs an admitted turn scoped to the admitted (mycelium, conversation, turn). These tests drive the
 real ``Handler``/``run_chat``/``Dispatches`` code over loopback HTTP and the real ledger directly.
 """
+import asyncio
 import json
 import os
 import tempfile
@@ -17,6 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mercury import identity, notify, proxy
+from tests.test_mercury_conversation import Adapter, Runner, make_service, source
 from tests.test_mercury_proxy import (_ProxyStackTestCase, MODEL, _call, _final, _tool_calls)
 
 BEARER = "test-endpoint-bearer-0123456789"
@@ -333,6 +335,66 @@ class RecipientRoutingTest(unittest.TestCase):
         self.assertEqual(
             [r["dispatch_id"] for r in notify.claim_origin_requests("the prompt", "")],
             ["d-legacy"])
+
+
+class ConversationTurnBindingTest(_IdentityStackTestCase):
+    """One registry, both real halves: the proxy stamps admitted rows, the turn binds them.
+
+    The model's tool calls run in the proxy process, which records each notify request and
+    dispatch origin under the request's verified identity; the host conversation turn alone holds
+    the thread key and the verified inbound origin, so it binds those rows by the admitted
+    conversation. Nothing here patches Mercury's own binding code.
+    """
+
+    QUESTION = "tell me when the audit is done"
+
+    def _admitted_turn(self):
+        """One signed HTTP turn whose model starts a dispatch and asks to be notified of it."""
+        seed = self.registry.create(surface="ide", message="seed", conversation_id=CONVERSATION,
+                                    session_id=TURN, core_id="worker-core")
+        self.provider.script = [
+            _tool_calls(_call("lantern_worker_start",
+                              {"message": "audit the proxy", "surface": "ide",
+                               "requires": ["research"]}, "w-1"),
+                        _call("lantern_worker_notify", {"dispatch_id": seed}, "n-1")),
+            _final("Noted."),
+        ]
+        status, _body = self.proxy_server.post(
+            "/v1/chat/completions",
+            {"model": MODEL, "messages": [{"role": "user", "content": self.QUESTION}]},
+            headers=_identity_headers())
+        self.assertEqual(status, 200)
+        return seed
+
+    def test_the_turn_binds_the_admitted_notify_and_origin_rows_by_its_conversation(self):
+        seed = self._admitted_turn()
+
+        # The proxy stamped both rows with the verified identity, not the legacy NULL columns.
+        notify_rows = self.registry.identity_notify_requests(CONVERSATION)
+        self.assertEqual([r["dispatch_id"] for r in notify_rows], [seed])
+        self.assertEqual((notify_rows[0]["mycelium"], notify_rows[0]["conversation_id"],
+                          notify_rows[0]["turn_id"]), (MYCELIUM, CONVERSATION, TURN))
+        origin_rows = self.registry.identity_origin_requests(CONVERSATION)
+        self.assertEqual(len(origin_rows), 1)
+        started = origin_rows[0]["dispatch_id"]
+        # A legacy prompt-text read of the same words sees neither row.
+        self.assertEqual(self.registry.pending_notify_requests(self.QUESTION), [])
+        self.assertEqual(self.registry.pending_origin_requests(self.QUESTION), [])
+
+        # The host conversation turn owns the admitted conversation; it binds the rows by it.
+        service, _host, _config = make_service(self, start_response={
+            "sessionId": "t1", "turnId": "t1", "conversationId": CONVERSATION})
+        service.start_turn("thread", self.QUESTION)
+        asyncio.run(service.poll_once(Runner(Adapter()), source(), "thread"))
+
+        self.assertEqual(self.registry.identity_notify_requests(CONVERSATION), [])
+        self.assertEqual(self.registry.identity_origin_requests(CONVERSATION), [])
+        watches = {w["dispatch_id"]: w for w in self.registry.pending_watches()}
+        self.assertIn(seed, watches)
+        self.assertEqual(watches[seed]["chat_id"], "chan-1")
+        targets = {t["dispatch_id"]: t for t in self.registry.pending_decision_targets()}
+        self.assertEqual(set(targets), {started})
+        self.assertEqual(targets[started]["chat_id"], "chan-1")
 
 
 if __name__ == "__main__":
