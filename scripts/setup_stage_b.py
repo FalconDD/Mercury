@@ -4,15 +4,18 @@
 Run with the interpreter that has Control Room's dependencies, for example:
   /home/aomukai/Ninereeds/Mycelium/.venv/bin/python -B scripts/setup_stage_b.py
 
-This only uses Control Room's existing routes and writes Mercury's non-secret
-operational config under ~/.local/share/mercury/config.json. It never stores
-provider credentials: the proxy card points at the loopback Mercury proxy and
-the real upstream key stays in the existing Hermes environment.
+This only uses Control Room's existing routes. It writes Mercury's operational
+config to ~/.local/share/mercury/config.json (mode 0600), which now holds the
+shared endpoint bearer. That bearer is the same secret stored as the proxy card's
+provider key and the key Control Room's loopback identity bridge signs turns
+with; the real upstream provider credential stays in the existing Hermes
+environment.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import secrets
 import sys
 from pathlib import Path
 
@@ -42,7 +45,21 @@ def main():
     parser.add_argument("--worker-port", type=int, default=8765)
     parser.add_argument("--worker-card", default="Qwen・Local")
     parser.add_argument("--config", default=str(Path.home() / ".local/share/mercury/config.json"))
+    parser.add_argument("--endpoint-bearer", default=None,
+                        help="Shared endpoint bearer; defaults to the existing config's "
+                             "endpoint_bearer, else a freshly generated one.")
     args = parser.parse_args()
+
+    path = Path(args.config)
+    existing_config = {}
+    if path.exists():
+        try:
+            existing_config = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing_config = {}
+    if not isinstance(existing_config, dict):
+        existing_config = {}
+    bearer = args.endpoint_bearer or existing_config.get("endpoint_bearer") or secrets.token_urlsafe(32)
 
     client = ControlRoomClient(args.root, port=args.port)
     mind = client.personal_ai()
@@ -54,7 +71,15 @@ def main():
     if provider is None:
         provider = client.request("POST", "/api/openai-providers", {
             "name": "Mercury Upstream", "baseUrl": args.proxy_url,
-            "apiKey": "mercury-local-proxy", "models": [],
+            "apiKey": bearer, "models": [],
+        })
+    else:
+        # The openai-providers PUT handler reconfigures a provider and accepts
+        # apiKey (personal/openai_provider.py configure(): a present apiKey
+        # overrides the stored one), so re-sending the same bearer is idempotent.
+        # models is omitted to preserve the provider's existing model list.
+        client.request("PUT", f"/api/openai-providers/{provider['id']}", {
+            "name": provider["name"], "baseUrl": args.proxy_url, "apiKey": bearer,
         })
     presets = client.presets()
     preset = next((p for p in presets if p.get("name") == args.preset_name), None)
@@ -133,11 +158,12 @@ def main():
         "worker_root": args.worker_root,
         "worker_port": args.worker_port,
         "worker_mind": "2369150e28ed41c6b5573cfcf77e6896",
+        "endpoint_bearer": bearer,
+        "mycelium_id": mind["id"],
         "local_workspace_path": str(local_workspace),
         "local_workspace_id": workspace.get("id", ""),
         "state_db": str(state_db),
     }
-    path = Path(args.config)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     path.chmod(0o600)

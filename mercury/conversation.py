@@ -32,6 +32,8 @@ from pathlib import Path
 
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory
+from .notify import (bind_dispatch_origins, claim_notify_requests, notifier_for,
+                     origin_from_source)
 
 logger = logging.getLogger(__name__)
 PROFILE = "conversation"
@@ -493,6 +495,30 @@ class ConversationService:
                 return chain, False
         return chain, False
 
+    async def _bind_turn_requests(self, runner, source, thread_key, row):
+        """Bind the notification and dispatch-origin rows this conversation turn recorded.
+
+        The turn's model calls run through the proxy process, which stamps every row it records
+        with the admitted (mycelium, conversation, turn); this host side alone knows the thread key
+        and the verified inbound origin, so it binds them here. Legacy prompt-text rows are bound
+        by the same call, so nothing depends on the proxy having served an identity. Idempotent: a
+        bound row is consumed, and a later poll finds nothing to bind.
+        """
+        conversation_id = str(row.get("conversation_id") or "")
+        question = str(row.get("question") or "")
+        origin = origin_from_source(source)
+        try:
+            await notifier_for(runner).bind_requests(
+                runner, question=question, thread_key=thread_key, origin=origin,
+                requests=claim_notify_requests(question, conversation_id))
+        except Exception:
+            logger.exception("Mercury conversation notification binding failed")
+        try:
+            bind_dispatch_origins(thread_key, origin, question=question,
+                                  conversation_id=conversation_id)
+        except Exception:
+            logger.exception("Mercury conversation dispatch-origin binding failed")
+
     async def _send(self, runner, source, text, *, reply_to=None):
         if not text:
             return False
@@ -509,6 +535,7 @@ class ConversationService:
             return True
         if not row.get("conversation_id") or not row.get("turn_id"):
             return False
+        await self._bind_turn_requests(runner, source, thread_key, row)
         mind_id = self._mind_id()
         try:
             head = await asyncio.to_thread(

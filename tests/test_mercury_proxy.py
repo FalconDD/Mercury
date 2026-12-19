@@ -85,11 +85,11 @@ class ProxyServer:
             with error:
                 return error.code, json.loads(error.read().decode("utf-8"))
 
-    def post(self, path, payload):
+    def post(self, path, payload, headers=None):
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.server.server_port}{path}",
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"}, method="POST")
+            headers={"Content-Type": "application/json", **(headers or {})}, method="POST")
         try:
             with urllib.request.urlopen(request, timeout=5) as response:
                 return response.status, json.loads(response.read().decode("utf-8"))
@@ -304,7 +304,8 @@ class ScriptedProvider:
     Each POST consumes the next script entry: a chat-completion dict is returned with 200, a
     ``("status", code, body)`` tuple with that status, and a callable is called with the request
     messages to produce either (so a scripted reply can react to what the proxy sent). Every
-    request payload is recorded.
+    request payload is recorded in :attr:`calls`; the request headers that carried it are recorded
+    in :attr:`headers` in the same order, so a test can assert what reached the upstream model.
     """
 
     def __init__(self, script=None):
@@ -320,6 +321,8 @@ class ScriptedProvider:
             def do_POST(self):
                 body = self._body()
                 outer.calls.append(body)
+                outer.headers.append({str(key).lower(): value
+                                      for key, value in self.headers.items()})
                 if not outer.script:
                     self._send(500, {"error": "the provider script is exhausted"})
                     return
@@ -334,6 +337,7 @@ class ScriptedProvider:
 
         self.script = list(script or [])
         self.calls = []
+        self.headers = []
         self._stub = _HttpStub(Handler)
 
     @property

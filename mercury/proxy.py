@@ -26,11 +26,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
+from . import identity
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, CoreSelectionStore
 from .dispatch_view import (MAX_RESULT_PAGE, TERMINAL_STATES, _dispatch_brief,
                             _host_turn_completed_at, _short_question, _status_payload)
-from .dispatch_events import EventSubscriptions, validate_lifecycle_kinds
+from .dispatch_events import EventSubscriptions, identity_columns, validate_lifecycle_kinds
 from .tool_surface import MERCURY_PROMPT, TOOLS, _HOST_CONTEXT_TOOLS
 from .history import format_jst, parse_timestamp
 from .skills import SkillError, SkillLibrary
@@ -47,6 +48,52 @@ WORKER_MIND = os.environ.get("MERCURY_WORKER_MIND", "2369150e28ed41c6b5573cfcf77
 # never used as a fallback for a refused selection.
 WORKER_WORKSPACE = os.environ.get("MERCURY_WORKER_WORKSPACE", "9e3cdbc3392e109be211035a")
 SKILLS_CONFIG = HOME / ".local/share/mercury/config.json"
+
+# The identity ledger: one live turn per (mycelium, conversation). It is process-local state and
+# deliberately not persisted: see docs/mercury/IDENTITY.md for the restart consequence.
+IDENTITY_LEDGER = identity.AdmissionLedger()
+
+
+def served_mycelium():
+    """The mycelium id this proxy serves for Control Room identity claims.
+
+    ``MERCURY_MYCELIUM_ID``, else ``mycelium_id`` in Mercury's config (the personal mind id
+    ``scripts/setup_stage_b.py`` provisions). Empty means no mycelium is served, and every
+    identity claim fails closed.
+    """
+    value = os.environ.get("MERCURY_MYCELIUM_ID", "")
+    if value:
+        return value
+    value = identity.config().get("mycelium_id")
+    return value if isinstance(value, str) else ""
+
+
+def verify_identity_request(headers, *, now=None):
+    """Verify and admit one request's Control Room identity claim.
+
+    Returns ``None`` for a request that makes no claim (the legacy direct route), the admitted
+    :class:`identity.Admission` for a verified one, and raises :class:`identity.IdentityRejection`
+    with the HTTP status the proxy answers for anything else. The claim is verified against the
+    configured endpoint bearer, refused unless its mycelium is the one this proxy serves, and
+    admitted by the live-turn ledger.
+    """
+    admission = identity.verify(headers, key=identity.configured_bearer(), now=now)
+    if admission is None:
+        return None
+    served = served_mycelium()
+    if not served or admission.mycelium != served:
+        raise identity.IdentityRejection(
+            403, "Mercury refuses a turn from a mycelium this proxy does not serve.")
+    IDENTITY_LEDGER.admit(admission, now=now)
+    return admission
+
+
+_ADMISSION = threading.local()
+
+
+def current_admission():
+    """The admitted identity of the request this thread is running, or ``None`` (legacy)."""
+    return getattr(_ADMISSION, "value", None)
 
 
 def _skills_dir():
@@ -394,6 +441,14 @@ class Dispatches(EventSubscriptions):
             db.execute("""CREATE TABLE IF NOT EXISTS host_capabilities(
                 host TEXT PRIMARY KEY, continuation INTEGER NOT NULL, checked REAL NOT NULL)""")
             self._init_event_tables(db)
+            # The verified Control Room identity that recorded a notification request or a
+            # dispatch origin, when the turn that recorded it carried one. Nullable and additive:
+            # a legacy row (no identity) keeps NULL in every column and is read by the prompt-text
+            # queries exactly as before, while an identity row is read only by its conversation.
+            for table in ("notify_requests", "dispatch_origins"):
+                self._add_column(db, "mycelium", "TEXT", table=table)
+                self._add_column(db, "conversation_id", "TEXT", table=table)
+                self._add_column(db, "turn_id", "TEXT", table=table)
 
     @staticmethod
     def _add_column(db, name, definition, table="dispatches"):
@@ -577,29 +632,50 @@ class Dispatches(EventSubscriptions):
     # A "tell me when it is done" request is durable operational state: the model registers it
     # during a turn (lantern_worker_notify), the gateway process stamps the conversation that asked
     # onto it and posts the notice when the dispatch ends. Nothing here is prose or memory.
-    def record_notify_request(self, dispatch_id, origin_question, kinds=None):
+    def record_notify_request(self, dispatch_id, origin_question, kinds=None, admission=None):
         """Durably record one chat turn's request to be told when *dispatch_id* ends.
 
         ``kinds`` is the opt-in lifecycle-event subscription this request also carries, in the
-        vocabulary's closed order; NULL is the completion-only default.
+        vocabulary's closed order; NULL is the completion-only default. ``admission`` is the
+        request's verified Control Room identity, when it carries one: the row is then stamped with
+        the admitted conversation and read back only by that conversation, never by prompt text.
         """
         text = str(origin_question or "").strip()
         if not text:
             raise ValueError("A completion-notification request needs the originating chat text.")
+        mycelium, conversation_id, turn_id = identity_columns(admission)
         with self.lock, self._connect() as db:
             cursor = db.execute(
-                "INSERT INTO notify_requests(dispatch_id,origin_question,created_at,kinds) "
-                "VALUES(?,?,?,?)",
+                "INSERT INTO notify_requests(dispatch_id,origin_question,created_at,kinds,mycelium,"
+                "conversation_id,turn_id) VALUES(?,?,?,?,?,?,?)",
                 (str(dispatch_id), text, time.time(),
-                 json.dumps(list(kinds)) if kinds else None))
+                 json.dumps(list(kinds)) if kinds else None,
+                 mycelium, conversation_id, turn_id))
         return cursor.lastrowid
 
     def pending_notify_requests(self, question):
-        """Requests this turn recorded that the current chat turn has not bound yet."""
+        """Requests this LEGACY turn recorded that the current chat turn has not bound yet.
+
+        Identity rows are excluded: they are bound by their admitted conversation
+        (:meth:`identity_notify_requests`), never by matching prompt text.
+        """
         with self._connect() as db:
             rows = db.execute(
-                "SELECT * FROM notify_requests WHERE origin_question=? AND consumed=0 AND created_at>=? "
-                "ORDER BY id", (str(question or ""), time.time() - 900)).fetchall()
+                "SELECT * FROM notify_requests WHERE origin_question=? AND consumed=0 AND "
+                "mycelium IS NULL AND created_at>=? ORDER BY id",
+                (str(question or ""), time.time() - 900)).fetchall()
+        return [dict(row) for row in rows]
+
+    def identity_notify_requests(self, conversation_id):
+        """Unbound notification requests recorded under one admitted conversation, oldest first.
+
+        Read by the conversation that owns *conversation_id*; the row's own conversation column is
+        the only key, so a successor turn on the same conversation still finds them.
+        """
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM notify_requests WHERE mycelium IS NOT NULL AND conversation_id=? "
+                "AND consumed=0 ORDER BY id", (str(conversation_id or ""),)).fetchall()
         return [dict(row) for row in rows]
 
     def consume_notify_request(self, request_id, thread_key):
@@ -878,7 +954,7 @@ def _remember_host_contract():
 
 
 def lantern_start(message, surface="workbench", conversation_id=None, core=None, requires=None,
-                  workspace=None, origin_question=None):
+                  workspace=None, origin_question=None, admission=None):
     question = _worker_question(message)
     surface = (surface or "workbench").strip().lower()
     if surface not in ("workbench", "ide"):
@@ -931,7 +1007,7 @@ def lantern_start(message, surface="workbench", conversation_id=None, core=None,
         dispatch_id = DISPATCHES.create(surface="ide", message=question, conversation_id=cid,
                                         session_id=sid, core_id=card["id"],
                                         workspace_id=target, workspace_name=workspace_name)
-        DISPATCHES.record_dispatch_origin(dispatch_id, origin_question)
+        DISPATCHES.record_dispatch_origin(dispatch_id, origin_question, admission)
         return {"dispatch_id": dispatch_id, "surface": "ide", "status": "running",
                 "conversation_id": cid, "session_id": sid, "card": card["name"],
                 "core_id": card["id"], "workspace": {"id": target, "name": workspace_name}}
@@ -1728,7 +1804,7 @@ def lantern_answer_decision(dispatch_id, decision_id, answer, memory_grant=None)
     return payload
 
 
-def lantern_worker_notify(dispatch_id, origin_question, events=None):
+def lantern_worker_notify(dispatch_id, origin_question, events=None, admission=None):
     """Register one durable completion notification for *dispatch_id*.
 
     The request is recorded in the operational registry and bound to the originating conversation
@@ -1770,7 +1846,7 @@ def lantern_worker_notify(dispatch_id, origin_question, events=None):
                 "message": ("This dispatch already finished, so nothing will notify later. Report its "
                             "state from this result" + (" and read the stored report with "
                             "lantern_worker_result." if brief["result_available"] else "."))}
-    request_id = DISPATCHES.record_notify_request(record["id"], text, kinds=kinds)
+    request_id = DISPATCHES.record_notify_request(record["id"], text, kinds=kinds, admission=admission)
     result = {"id": record["id"], "status": record["status"], "registered": True,
               "request_id": request_id}
     if kinds:
@@ -1818,7 +1894,8 @@ def _run_internal_tool(name, arguments):
         elif name == "lantern_worker_start":
             result = lantern_start(args.get("message", ""), args.get("surface", "workbench"),
                                    args.get("conversation_id"), args.get("core"), args.get("requires"),
-                                   args.get("workspace"), args.get("_origin_question"))
+                                   args.get("workspace"), args.get("_origin_question"),
+                                   admission=current_admission())
         elif name == "lantern_worker_status":
             result = lantern_status(args.get("dispatch_id", ""), refresh=args.get("refresh", True))
         elif name == "lantern_worker_dispatches":
@@ -1834,7 +1911,7 @@ def _run_internal_tool(name, arguments):
                                              args.get("answer"), args.get("memory_grant"))
         elif name == "lantern_worker_notify":
             result = lantern_worker_notify(args.get("dispatch_id", ""), args.get("_origin_question"),
-                                           args.get("events"))
+                                           args.get("events"), admission=current_admission())
         elif name == "request_local_task":
             from .local_tasks import MercuryTaskService
             origin = str(args.get("_origin_question") or "").strip()
@@ -1927,12 +2004,13 @@ def _receipt_keys(messages):
 class ProxyState:
     """Per-request scratch state, keyed so a retry is recognised without a request id.
 
-    The HTTP path carries no conversation, turn or session id, so identity is only what the body
-    shows. ``turns`` is keyed by the byte-identical request key and replays the response — or the
-    messages already advanced past a side-effecting tool batch — for a retry, so a provider
-    timeout after a successful tool execution never re-runs it. ``pending`` carries a mixed
-    batch's internal receipts to the follow-up, keyed by the passthrough tool_call ids Control
-    Room echoes back, which survive system/user drift.
+    A request that carries a verified identity keys its state by that admitted
+    (mycelium, conversation, turn) scope; a legacy direct request, which carries none, keeps the
+    bare byte-identical request key. ``turns`` replays the response — or the messages already
+    advanced past a side-effecting tool batch — for a retry, so a provider timeout after a
+    successful tool execution never re-runs it. ``pending`` carries a mixed batch's internal
+    receipts to the follow-up, keyed by the passthrough tool_call ids Control Room echoes back,
+    which survive system/user drift.
     """
 
     TURN_TTL = 900.0
@@ -1942,33 +2020,40 @@ class ProxyState:
         self.turns = {}
         self.lock = threading.Lock()
 
-    def take_turn(self, key):
+    @staticmethod
+    def _key(key, scope):
+        """One entry's key: the admitted (mycelium, conversation, turn) scope when the request
+        carries an identity, else the bare legacy key. Two conversations with identical prompts
+        therefore never share a receipt or a resumed turn."""
+        return (scope, key) if scope else key
+
+    def take_turn(self, key, scope=None):
         now = time.time()
         with self.lock:
             for stale in [k for k, entry in self.turns.items()
                           if now - entry["at"] > self.TURN_TTL]:
                 del self.turns[stale]
-            return self.turns.get(key)
+            return self.turns.get(self._key(key, scope))
 
-    def store_turn(self, key, messages, response):
+    def store_turn(self, key, messages, response, scope=None):
         entry = {"messages": [dict(m) for m in messages], "response": response, "at": time.time()}
         with self.lock:
-            self.turns[key] = entry
+            self.turns[self._key(key, scope)] = entry
 
-    def drop_turn(self, key):
+    def drop_turn(self, key, scope=None):
         with self.lock:
-            self.turns.pop(key, None)
+            self.turns.pop(self._key(key, scope), None)
 
-    def stash_receipts(self, ids, payload):
+    def stash_receipts(self, ids, payload, scope=None):
         if not ids:
             return
         with self.lock:
-            self.pending[ids] = payload
+            self.pending[self._key(ids, scope)] = payload
 
-    def take_receipts(self, messages):
+    def take_receipts(self, messages, scope=None):
         with self.lock:
             for ids in _receipt_keys(messages):
-                payload = self.pending.pop(ids, None)
+                payload = self.pending.pop(self._key(ids, scope), None)
                 if payload is not None:
                     return payload
         return None
@@ -1995,7 +2080,22 @@ def _is_auxiliary_completion(payload, messages):
     return any(text.startswith(prefix) for prefix in AUXILIARY_SYSTEM_PREFIXES)
 
 
-def run_chat(payload):
+def run_chat(payload, admission=None):
+    """Run one chat turn, bound to *admission* when the request carries a verified identity.
+
+    The admitted identity is published for this thread for the whole turn — so the tools it runs
+    record rows under the same conversation — and every piece of scratch state is scoped to it, so
+    two conversations with identical prompts never share a resumed turn or a receipt. A legacy
+    direct request carries no admission and keeps the previous, unscoped behaviour.
+    """
+    _ADMISSION.value = admission
+    try:
+        return _chat_turn(payload, admission.scope if admission is not None else None)
+    finally:
+        _ADMISSION.value = None
+
+
+def _chat_turn(payload, scope):
     messages = [dict(m) for m in payload.get("messages", [])]
     if not messages:
         raise RuntimeError("No messages in request.")
@@ -2007,7 +2107,7 @@ def run_chat(payload):
     else:
         messages.insert(0, {"role": "system", "content": MERCURY_PROMPT.strip()})
     request_key = _request_key(messages)
-    resumed = STATE.take_turn(request_key)
+    resumed = STATE.take_turn(request_key, scope)
     if resumed is not None:
         # A retry of a request the proxy already handled: replay the stored answer, or resume the
         # messages the turn had already advanced — never execute the same side-effecting batch twice.
@@ -2015,7 +2115,7 @@ def run_chat(payload):
             return resumed["response"]
         messages = [dict(m) for m in resumed["messages"]]
     else:
-        receipts = STATE.take_receipts(messages)
+        receipts = STATE.take_receipts(messages, scope)
         if receipts:
             messages[0]["content"] += ("\n\nMercury tool results from earlier calls in this "
                                        "conversation:\n" + receipts)
@@ -2036,7 +2136,7 @@ def run_chat(payload):
             raise RuntimeError("The upstream returned an unreadable chat response.")
         calls = message.get("tool_calls") or []
         if not calls:
-            STATE.drop_turn(request_key)
+            STATE.drop_turn(request_key, scope)
             return response
         internal = [c for c in calls if (c.get("function") or {}).get("name") in {t["function"]["name"] for t in TOOLS}]
         passthrough = [c for c in calls if c not in internal]
@@ -2055,12 +2155,12 @@ def run_chat(payload):
                                     "result": _run_internal_tool(function.get("name"), args)})
                 STATE.stash_receipts(
                     tuple(sorted(str(c.get("id")) for c in passthrough if c.get("id"))),
-                    json.dumps(results, ensure_ascii=False))
+                    json.dumps(results, ensure_ascii=False), scope)
                 filtered = dict(message)
                 filtered["tool_calls"] = passthrough
                 response = {"choices": [{**response["choices"][0], "message": filtered}],
                             **{k: v for k, v in response.items() if k != "choices"}}
-                STATE.store_turn(request_key, messages, response)
+                STATE.store_turn(request_key, messages, response, scope)
             return response
         # Execute Mercury's own tools and continue the model turn locally.
         messages.append(message)
@@ -2076,7 +2176,7 @@ def run_chat(payload):
                 "role": "tool", "tool_call_id": call.get("id"),
                 "content": _run_internal_tool(function.get("name"), args),
             })
-        STATE.store_turn(request_key, messages, None)
+        STATE.store_turn(request_key, messages, None, scope)
     raise RuntimeError("Mercury tool loop exceeded its limit.")
 
 
@@ -2111,6 +2211,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
             self._json(404, {"error": "Not found."})
             return
+        # Verify the identity claim before reading a byte of the body: an unverified request is
+        # answered and its connection dropped, and its body is never parsed, dispatched or run.
+        try:
+            admission = verify_identity_request(self.headers)
+        except identity.IdentityRejection as rejection:
+            self._json(rejection.status, {"error": {"message": rejection.message,
+                                                    "type": "mercury_proxy_error"}})
+            self.close_connection = True
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0 or length > MAX_BODY:
@@ -2118,7 +2227,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("Invalid request.")
-            response = run_chat(payload)
+            response = run_chat(payload, admission)
             self._json(200, response)
         except Exception as error:
             self._json(502, {"error": {"message": f"Mercury proxy: {error}", "type": "mercury_proxy_error"}})

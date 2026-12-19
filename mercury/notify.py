@@ -269,6 +269,66 @@ def _worker_host():
     return str(getattr(proxy.WORKER, "data_root", "") or "control-room")
 
 
+def origin_from_source(source):
+    """The originating conversation's identity, read from the verified inbound source.
+
+    The host captures this itself so a notice can only ever go back to the conversation that
+    asked; it is never taken from model-supplied tool arguments.
+    """
+    platform = getattr(source, "platform", None)
+    return {
+        "platform": getattr(platform, "value", None) or str(platform or ""),
+        "chat_id": str(getattr(source, "chat_id", "") or ""),
+        "thread_id": str(getattr(source, "thread_id", "") or ""),
+        "scope_id": str(getattr(source, "scope_id", "") or ""),
+        "user_id": str(getattr(source, "user_id", "") or ""),
+        "profile": str(getattr(source, "profile", "") or ""),
+    }
+
+
+def claim_notify_requests(question, conversation_id=""):
+    """The unbound completion-notification rows one turn may bind.
+
+    A legacy turn's rows are found by the byte-identical prompt text; a verified turn's rows were
+    stamped with its admitted conversation, and are found by that id alone, so an identical prompt
+    in another conversation never claims them.
+    """
+    rows = list(proxy.DISPATCHES.pending_notify_requests(question))
+    if conversation_id:
+        rows.extend(proxy.DISPATCHES.identity_notify_requests(conversation_id))
+    return rows
+
+
+def claim_origin_requests(question, conversation_id=""):
+    """The unbound dispatch-origin rows one turn may bind (legacy prompt text, or the admitted
+    conversation), so a mandatory decision notice reaches only the chat that dispatched."""
+    rows = list(proxy.DISPATCHES.pending_origin_requests(question))
+    if conversation_id:
+        rows.extend(proxy.DISPATCHES.identity_origin_requests(conversation_id))
+    return rows
+
+
+def bind_dispatch_origins(thread_key, origin, *, question="", conversation_id=""):
+    """Bind the IDE dispatches one turn started to the conversation that asked, with its origin.
+
+    Recorded by the proxy process while the model ran the turn; the host alone holds the verified
+    inbound origin, so it stamps it here. A bound dispatch can then be announced the moment it
+    pauses on a decision — whether or not anything was subscribed — and only to this conversation.
+    Never model text, never another chat's origin.
+    """
+    for request in claim_origin_requests(question, conversation_id):
+        proxy.DISPATCHES.bind_dispatch_origin(request["dispatch_id"], thread_key, origin)
+
+
+def notifier_for(runner):
+    """The runner's completion-notifier instance, built on first use."""
+    service = getattr(runner, "_mercury_notifier", None)
+    if service is None:
+        service = MercuryNotifier()
+        runner._mercury_notifier = service
+    return service
+
+
 class MercuryNotifier:
     """Binds a turn's notification requests and posts one notice per watched dispatch."""
 
@@ -277,13 +337,16 @@ class MercuryNotifier:
         self.startup_delay = startup_delay
 
     # -- registration, bound to the conversation that asked -----------------------
-    async def bind_requests(self, runner, *, question, thread_key, origin, conversation_uid=""):
+    async def bind_requests(self, runner, *, question, thread_key, origin, conversation_uid="",
+                            requests=None):
         """Bind the requests this turn registered to the conversation that asked.
 
-        A request that cannot be bound stays unconsumed for a later turn of the same conversation
-        instead of being lost.
+        ``requests`` is the row set the caller already claimed — a legacy turn's prompt-text rows
+        plus a verified turn's conversation rows, see :func:`claim_notify_requests`; ``None`` falls
+        back to the bare prompt-text read. A request that cannot be bound stays unconsumed for a
+        later turn of the same conversation instead of being lost.
         """
-        for request in proxy.DISPATCHES.pending_notify_requests(question):
+        for request in claim_notify_requests(question) if requests is None else requests:
             try:
                 await self._bind_one(runner, request, thread_key, origin, conversation_uid)
             except Exception:

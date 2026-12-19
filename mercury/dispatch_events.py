@@ -54,6 +54,17 @@ LIFECYCLE_KINDS = (
 )
 
 
+def identity_columns(admission):
+    """The (mycelium, conversation, turn) a request's verified identity stamps, or all ``None``.
+
+    The legacy direct route carries no identity, so its rows keep every identity column NULL and
+    stay readable by the prompt-text queries; an identity row is never matched by those.
+    """
+    if admission is None:
+        return None, None, None
+    return admission.mycelium, admission.conversation, admission.turn
+
+
 def validate_lifecycle_kinds(values):
     """Validate an opt-in subscription's kinds against the closed set.
 
@@ -220,29 +231,52 @@ class EventSubscriptions:
     # These are not a subscription. A dispatch that may hold a pending decision is announced to
     # the conversation that started it whether or not anything was subscribed, so the two tables
     # here carry the origin the host binds and the one-notice claim that both paths take.
-    def record_dispatch_origin(self, dispatch_id, origin_question):
+    def record_dispatch_origin(self, dispatch_id, origin_question, admission=None):
         """Record a dispatch's originating chat text; the host binds the conversation after.
 
         Written by the dispatching process, which knows the turn's own origin text (the gateway
         alone holds the verified inbound origin, so it binds the row in the next turn). A dispatch
         started without an originating chat text records nothing — nothing to bind it to.
         Idempotent per dispatch: the first write wins.
+
+        ``admission`` is the request's verified Control Room identity, when it carries one: the row
+        is then stamped with the admitted conversation and bound from that conversation alone,
+        never from prompt text.
         """
         text = str(origin_question or "").strip()
         if not text:
             return
+        mycelium, conversation_id, turn_id = identity_columns(admission)
         with self.lock, self._connect() as db:
-            db.execute("INSERT INTO dispatch_origins(dispatch_id,origin_question,created_at) "
-                       "VALUES(?,?,?) ON CONFLICT(dispatch_id) DO NOTHING",
-                       (str(dispatch_id), text, time.time()))
+            db.execute("INSERT INTO dispatch_origins(dispatch_id,origin_question,created_at,"
+                       "mycelium,conversation_id,turn_id) VALUES(?,?,?,?,?,?) "
+                       "ON CONFLICT(dispatch_id) DO NOTHING",
+                       (str(dispatch_id), text, time.time(), mycelium, conversation_id, turn_id))
 
     def pending_origin_requests(self, question):
-        """Recorded dispatch origins this chat turn has not bound yet, oldest first."""
+        """Recorded LEGACY dispatch origins this chat turn has not bound yet, oldest first.
+
+        Identity rows are excluded: they are bound by their admitted conversation
+        (:meth:`identity_origin_requests`), never by matching prompt text.
+        """
         with self._connect() as db:
             rows = db.execute(
                 "SELECT dispatch_id, origin_question, created_at FROM dispatch_origins "
-                "WHERE origin_question=? AND consumed=0 AND created_at>=? ORDER BY created_at",
-                (str(question or ""), time.time() - 900)).fetchall()
+                "WHERE origin_question=? AND consumed=0 AND mycelium IS NULL AND created_at>=? "
+                "ORDER BY created_at", (str(question or ""), time.time() - 900)).fetchall()
+        return [dict(row) for row in rows]
+
+    def identity_origin_requests(self, conversation_id):
+        """Unbound dispatch origins recorded under one admitted conversation, oldest first.
+
+        Read by the conversation that owns *conversation_id*; the row's own conversation column is
+        the only key, so a successor turn on the same conversation still finds them.
+        """
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT dispatch_id, origin_question, created_at FROM dispatch_origins "
+                "WHERE mycelium IS NOT NULL AND conversation_id=? AND consumed=0 "
+                "ORDER BY created_at", (str(conversation_id or ""),)).fetchall()
         return [dict(row) for row in rows]
 
     def bind_dispatch_origin(self, dispatch_id, thread_key, origin):

@@ -44,6 +44,7 @@ resumable review workflow.
 - [SKILLS.md](SKILLS.md) — Mercury procedural skill library, decision criterion, versioned history and live verification.
 - [CUTOVER.md](CUTOVER.md) — cutover preparation results, FTS investigation, rollback rehearsal, isolation checks and proposed deployment sequence.
 - [DECISIONS.md](DECISIONS.md) — accepted clarifications, Stage A decisions and open decisions for consultation.
+- [IDENTITY.md](IDENTITY.md) — Control Room conversation and turn identity at the tool proxy: headers, signature, config, fail-closed rejections, rollover and ledger limits.
 
 ## Repository provenance
 

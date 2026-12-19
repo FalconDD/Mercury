@@ -18,6 +18,8 @@ from pathlib import Path
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, format_cores
 from .history import ArchiveError
+from .notify import (bind_dispatch_origins, claim_notify_requests, notifier_for,
+                     origin_from_source)
 from .proxy import DISPATCHES, dispatch_status_text
 from .skills import SkillError, SkillLibrary
 
@@ -101,15 +103,6 @@ def _review_service(runner):
     return service
 
 
-def _notify_service(runner):
-    service = getattr(runner, "_mercury_notifier", None)
-    if service is None:
-        from .notify import MercuryNotifier
-        service = MercuryNotifier()
-        runner._mercury_notifier = service
-    return service
-
-
 CONVERSATION_RUNTIME_ENV = "MERCURY_CONVERSATION_RUNTIME"
 
 
@@ -128,36 +121,6 @@ def _conversation_service(runner):
     return service
 
 
-def _notifier_origin(source):
-    """The originating conversation's identity, read from the verified inbound source.
-
-    The host captures this itself so a notice can only ever go back to the conversation that
-    asked; it is never taken from model-supplied tool arguments.
-    """
-    platform = getattr(source, "platform", None)
-    return {
-        "platform": getattr(platform, "value", None) or str(platform or ""),
-        "chat_id": str(getattr(source, "chat_id", "") or ""),
-        "thread_id": str(getattr(source, "thread_id", "") or ""),
-        "scope_id": str(getattr(source, "scope_id", "") or ""),
-        "user_id": str(getattr(source, "user_id", "") or ""),
-        "profile": str(getattr(source, "profile", "") or ""),
-    }
-
-
-def _bind_decision_origins(text, thread_key, source):
-    """Bind the IDE dispatches this turn started to the conversation that asked, with its origin.
-
-    Recorded by the proxy process while the model ran the turn; the host alone holds the verified
-    inbound origin, so it stamps it here. A bound dispatch can then be announced the moment it
-    pauses on a decision — whether or not anything was subscribed — and only to this conversation.
-    Never model text, never another chat's origin.
-    """
-    origin = _notifier_origin(source)
-    for request in DISPATCHES.pending_origin_requests(text):
-        DISPATCHES.bind_dispatch_origin(request["dispatch_id"], thread_key, origin)
-
-
 async def _notify_turn_claim(runner, reply, text, thread_key, source, result):
     """Bind this turn's completion-notification requests and dispatched origins to the conversation
     that asked.
@@ -167,13 +130,16 @@ async def _notify_turn_claim(runner, reply, text, thread_key, source, result):
     notifier's inference-free sweeps. Never a turn, never a queued message.
     """
     try:
-        conversation_uid = ""
+        conversation_uid, conversation_id = "", ""
         if isinstance(result, dict):
             conversation_uid = str(result.get("conversationUid") or result.get("conversationId") or "")
-        _bind_decision_origins(text, thread_key, source)
-        await _notify_service(runner).bind_requests(
-            runner, question=text, thread_key=thread_key, origin=_notifier_origin(source),
-            conversation_uid=conversation_uid)
+            conversation_id = str(result.get("conversationId") or "")
+        origin = origin_from_source(source)
+        bind_dispatch_origins(thread_key, origin, question=text, conversation_id=conversation_id)
+        await notifier_for(runner).bind_requests(
+            runner, question=text, thread_key=thread_key, origin=origin,
+            conversation_uid=conversation_uid,
+            requests=claim_notify_requests(text, conversation_id))
     except Exception:
         logger.exception("Mercury completion-notification binding failed after chat turn")
     return reply
@@ -181,7 +147,7 @@ async def _notify_turn_claim(runner, reply, text, thread_key, source, result):
 
 def spawn_mercury_notifier(runner):
     """Start the host's completion-notification sweep (Mercury chat gateways only, zero inference)."""
-    notifier = _notify_service(runner)
+    notifier = notifier_for(runner)
     runner._spawn_supervised(lambda: notifier.watch(runner), "mercury_notify_watcher")
     runner._spawn_supervised(lambda: _replay_queued_input(runner), "mercury_queue_replay")
 
