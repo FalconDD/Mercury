@@ -15,6 +15,7 @@ unusable URL, or a route that points back at this proxy is an explicit
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -50,6 +51,16 @@ def registry_roots():
         return {str(key): Path(str(value)) for key, value in data.items()}
     config = cores.load_core_config()
     return {str(config["registry_id"]): Path(str(config["registry_root"]))}
+
+
+def fingerprint(base_url):
+    """The sha256 hex of a trusted upstream base URL, identical to the host's binding.
+
+    Control Room signs this value into the turn identity; a routed turn is posted only to the
+    endpoint whose fingerprint the host signed, so a registry that was edited between signing and
+    posting cannot redirect the turn to a different upstream.
+    """
+    return hashlib.sha256(base_url.rstrip("/").encode("utf-8")).hexdigest()
 
 
 def credentials(registry, endpoint, *, proxy_port=None):

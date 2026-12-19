@@ -33,12 +33,19 @@ PAYLOAD = {"model": MODEL,
            "tools": [{"type": "function", "function": {"name": "recall_memories"}}]}
 
 
-def _identity_headers(mycelium=MYCELIUM, conversation=CONVERSATION, turn=TURN, issued=None,
-                      key=BEARER, registry="", endpoint=""):
-    """A version 2 Control Room identity claim, correctly signed unless a test tampers with it.
+# The fingerprint of the trusted upstream a routed turn resolves to; the proxy posts a routed
+# turn only to the endpoint whose base URL hashes here. Here it is the fingerprint of
+# https://api.deepseek.com/v1, the same vector Control Room's own suite asserts.
+DESTINATION = core_routes.fingerprint("https://api.deepseek.com/v1")
 
-    *registry* and *endpoint* are both empty for a personal card (the default upstream) and
-    both non-empty for a routed turn.
+
+def _identity_headers(mycelium=MYCELIUM, conversation=CONVERSATION, turn=TURN, issued=None,
+                      key=BEARER, registry="", endpoint="", destination=""):
+    """A version 3 Control Room identity claim, correctly signed unless a test tampers with it.
+
+    *registry*, *endpoint* and *destination* are all empty for a personal card (the default
+    upstream); *registry* and *endpoint* are non-empty and *destination* is the fingerprint of
+    the upstream they resolve to for a routed turn.
     """
     issued = str(int(time.time()) if issued is None else int(issued))
     return {
@@ -48,8 +55,9 @@ def _identity_headers(mycelium=MYCELIUM, conversation=CONVERSATION, turn=TURN, i
         identity.ISSUED_HEADER: issued,
         identity.REGISTRY_HEADER: registry,
         identity.ENDPOINT_HEADER: endpoint,
+        identity.DESTINATION_HEADER: destination,
         identity.SIGNATURE_HEADER: identity.sign(key, mycelium, conversation, turn, issued,
-                                                 registry, endpoint),
+                                                 registry, endpoint, destination),
     }
 
 
@@ -163,7 +171,35 @@ class RouteClaimVerificationTest(_IdentityStackTestCase):
                                               headers=_version_one_headers())
 
         self.assertEqual(status, 401)
-        self.assertIn("version 2", body["error"]["message"])
+        self.assertIn("version 3", body["error"]["message"])
+        self.assertEqual(self.provider.calls, [])
+
+    def test_a_version_two_claim_is_refused_naming_the_required_version(self):
+        # An un-upgraded Control Room sends the route fields but no destination fingerprint.
+        headers = _identity_headers(registry="main", endpoint="a" * 32)
+        del headers[identity.DESTINATION_HEADER]
+
+        status, body = self.proxy_server.post("/v1/chat/completions", PAYLOAD, headers=headers)
+
+        self.assertEqual(status, 401)
+        self.assertIn("version 3", body["error"]["message"])
+        self.assertEqual(self.provider.calls, [])
+
+    def test_a_route_without_a_destination_fingerprint_is_refused(self):
+        status, _ = self.proxy_server.post(
+            "/v1/chat/completions", PAYLOAD,
+            headers=_identity_headers(registry="main", endpoint="a" * 32))
+
+        self.assertEqual(status, 401)
+        self.assertEqual(self.provider.calls, [])
+
+    def test_the_signature_covers_the_destination_fingerprint(self):
+        headers = _identity_headers(registry="main", endpoint="a" * 32, destination=DESTINATION)
+        headers[identity.DESTINATION_HEADER] = "f" * 64
+
+        status, _ = self.proxy_server.post("/v1/chat/completions", PAYLOAD, headers=headers)
+
+        self.assertEqual(status, 401)
         self.assertEqual(self.provider.calls, [])
 
     def test_only_one_of_the_two_route_fields_is_refused(self):
@@ -175,7 +211,7 @@ class RouteClaimVerificationTest(_IdentityStackTestCase):
         self.assertEqual(self.provider.calls, [])
 
     def test_the_signature_covers_the_registry_and_endpoint_fields(self):
-        headers = _identity_headers(registry="main", endpoint="a" * 32)
+        headers = _identity_headers(registry="main", endpoint="a" * 32, destination=DESTINATION)
         headers[identity.ENDPOINT_HEADER] = "b" * 32
 
         status, _ = self.proxy_server.post("/v1/chat/completions", PAYLOAD, headers=headers)
@@ -197,11 +233,13 @@ class RouteClaimVerificationTest(_IdentityStackTestCase):
 
     def test_the_route_property_names_the_registry_and_endpoint(self):
         admission = identity.verify(
-            _identity_headers(registry="main", endpoint="a" * 32), key=BEARER)
+            _identity_headers(registry="main", endpoint="a" * 32, destination=DESTINATION),
+            key=BEARER)
         self.assertEqual(admission.route, ("main", "a" * 32))
+        self.assertEqual(admission.destination, DESTINATION)
 
     def test_the_wire_vector_matches_control_room(self):
-        """The exact canonical string and signature Control Room signs for identity v2.
+        """The exact canonical string and signature Control Room signs for identity v3.
 
         Control Room asserts this same vector in
         ``personal/tests/test_conversation_identity.py``, so a drift on either side
@@ -210,13 +248,14 @@ class RouteClaimVerificationTest(_IdentityStackTestCase):
         mycelium, conversation = "a" * 32, "b" * 32
         endpoint = "4da6b7c3c9d84b1e8b0a2c5d7e9f1a3b"
         self.assertEqual(
-            identity.canonical(mycelium, conversation, "turn-1", "1700000000", "main", endpoint),
-            "control-room-identity:2:"
-            f"{mycelium}:{conversation}:turn-1:1700000000:main:{endpoint}")
+            identity.canonical(mycelium, conversation, "turn-1", "1700000000", "main", endpoint,
+                               DESTINATION),
+            "control-room-identity:3:"
+            f"{mycelium}:{conversation}:turn-1:1700000000:main:{endpoint}:{DESTINATION}")
         self.assertEqual(
             identity.sign("synthetic-endpoint-bearer", mycelium, conversation, "turn-1",
-                          "1700000000", "main", endpoint),
-            "1bc0f797978957eb51d05e62810ca76c1e50c32b51c75da64acd93339f548764")
+                          "1700000000", "main", endpoint, DESTINATION),
+            "d60bee58ab17bfeb9652672041fb21577257dc0d31b735bf414d99e57a28bdfd")
 
 
 class CoreRouteExecutionTest(_IdentityStackTestCase):
@@ -253,6 +292,10 @@ class CoreRouteExecutionTest(_IdentityStackTestCase):
     def _provider(self, base_url, key, name):
         return {"name": name, "base_url": base_url, "api_key": key, "models": [MODEL]}
 
+    def _destination(self, provider):
+        """The fingerprint Control Room signs for the upstream this provider serves."""
+        return core_routes.fingerprint(provider.base_url)
+
     def test_two_providers_with_the_same_model_id_route_to_their_own_upstream(self):
         self._write_store({
             self.FIRST: self._provider(self.first.base_url, "key-first", "First"),
@@ -264,14 +307,16 @@ class CoreRouteExecutionTest(_IdentityStackTestCase):
         status, body = self.proxy_server.post(
             "/v1/chat/completions", PAYLOAD,
             headers=_identity_headers(conversation="conv-a", turn="turn-a",
-                                      registry=self.REGISTRY, endpoint=self.FIRST))
+                                      registry=self.REGISTRY, endpoint=self.FIRST,
+                                      destination=self._destination(self.first)))
         self.assertEqual(status, 200)
         self.assertEqual(body["choices"][0]["message"]["content"], "from the first")
 
         status, body = self.proxy_server.post(
             "/v1/chat/completions", PAYLOAD,
             headers=_identity_headers(conversation="conv-b", turn="turn-b",
-                                      registry=self.REGISTRY, endpoint=self.SECOND))
+                                      registry=self.REGISTRY, endpoint=self.SECOND,
+                                      destination=self._destination(self.second)))
         self.assertEqual(status, 200)
         self.assertEqual(body["choices"][0]["message"]["content"], "from the second")
 
@@ -297,7 +342,8 @@ class CoreRouteExecutionTest(_IdentityStackTestCase):
                 status, body = self.proxy_server.post(
                     "/v1/chat/completions", PAYLOAD,
                     headers=_identity_headers(conversation=f"conv-{label}", turn=f"turn-{label}",
-                                              registry=registry, endpoint=endpoint))
+                                              registry=registry, endpoint=endpoint,
+                                              destination=DESTINATION))
                 self.assertEqual(status, 502)
                 self.assertEqual(body["error"]["type"], "mercury_proxy_error")
 
@@ -323,6 +369,23 @@ class CoreRouteExecutionTest(_IdentityStackTestCase):
 
         with self.assertRaises(core_routes.CoreRouteError):
             proxy._upstream(PAYLOAD, admission)
+
+    def test_a_turn_whose_upstream_no_longer_matches_the_signed_destination_is_refused(self):
+        # The registry store now resolves this endpoint to the first provider, but the host
+        # signed a different destination: the proxy refuses before any upstream request.
+        self._write_store({self.FIRST: self._provider(self.first.base_url, "key-first", "First")})
+        self.first.script = [_final("never")]
+        elsewhere = core_routes.fingerprint("https://elsewhere.invalid/v1")
+
+        status, body = self.proxy_server.post(
+            "/v1/chat/completions", PAYLOAD,
+            headers=_identity_headers(registry=self.REGISTRY, endpoint=self.FIRST,
+                                      destination=elsewhere))
+
+        self.assertEqual(status, 502)
+        self.assertEqual(body["error"]["type"], "mercury_proxy_error")
+        self.assertEqual(self.first.calls, [])
+        self.assertEqual(self.provider.calls, [])
 
 
 class IdentityLedgerTest(_IdentityStackTestCase):
@@ -379,6 +442,27 @@ class IdentityLedgerTest(_IdentityStackTestCase):
             self._verify(_identity_headers(conversation="conv-b", turn="turn-1", issued=now), now)
 
         self.assertEqual(caught.exception.status, 403)
+
+    def test_a_rollover_that_changes_the_destination_is_refused(self):
+        now = time.time()
+        routed = dict(registry="main", endpoint="a" * 32)
+        self._verify(_identity_headers(turn="turn-a", issued=now, destination=DESTINATION, **routed),
+                     now)
+
+        with self.assertRaises(identity.IdentityRejection) as caught:
+            self._verify(_identity_headers(turn="turn-b", issued=now, destination="f" * 64,
+                                           **routed), now)
+
+        self.assertEqual(caught.exception.status, 403)
+
+    def test_a_rollover_that_keeps_the_destination_is_admitted(self):
+        now = time.time()
+        routed = dict(registry="main", endpoint="a" * 32)
+        self._verify(_identity_headers(turn="turn-a", issued=now, destination=DESTINATION, **routed),
+                     now)
+
+        successor = _identity_headers(turn="turn-b", issued=now, destination=DESTINATION, **routed)
+        self.assertEqual(self._verify(successor, now).turn, "turn-b")
 
 
 class AdmissionStateScopeTest(_IdentityStackTestCase):

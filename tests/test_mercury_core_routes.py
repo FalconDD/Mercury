@@ -43,6 +43,19 @@ class RegistryRootsTest(unittest.TestCase):
                 core_routes.registry_roots()
 
 
+class FingerprintTest(unittest.TestCase):
+    def test_the_fingerprint_is_the_sha256_hex_of_the_base_url(self):
+        import hashlib
+        self.assertEqual(core_routes.fingerprint("https://api.deepseek.com/v1"),
+                         hashlib.sha256(b"https://api.deepseek.com/v1").hexdigest())
+
+    def test_a_trailing_slash_is_stripped_before_hashing(self):
+        # Both ends compute the fingerprint the same way, so a store that saved the URL with a
+        # trailing slash still settles the same value the host signed.
+        self.assertEqual(core_routes.fingerprint("https://api.deepseek.com/v1/"),
+                         core_routes.fingerprint("https://api.deepseek.com/v1"))
+
+
 class CredentialsTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

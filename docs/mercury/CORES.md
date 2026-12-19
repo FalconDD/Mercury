@@ -134,13 +134,24 @@ that registry's read-only provider store, `<data_root>/openai-compatible.json`:
   "models": ["..."], "vision": {}, "detected_vision": {}}}}
 ```
 
+Both ends read the same file. Control Room resolves the endpoint's `base_url`
+from its own read-only copy of `<data_root>/openai-compatible.json` when the
+card is selected, binds the sha256 hex of that URL as the turn's
+`registryDestination`, and signs it into the turn identity (see
+[IDENTITY.md](IDENTITY.md)); Mercury recomputes the fingerprint from its own
+read of the same store and refuses the turn `502` **before any upstream
+request** when the two differ. A registry edited between signing and posting
+therefore cannot redirect an admitted turn to a different upstream, and a
+conversation's first turn pins its destination for its whole life.
+
 The registry id → data root map is `MERCURY_CORE_ROUTE_REGISTRIES`
 (`{"main": "/abs/data/root"}`) when set, else Mercury's own core config
 (`MERCURY_REGISTRY_ID`/`MERCURY_REGISTRY_ROOT` through
 `mercury/cores.py:load_core_config`). The store is read-only: Mercury never
 writes, logs, or returns it. Resolution lives in `mercury/core_routes.py`, and
 a named route that does not resolve (unknown registry or endpoint, missing
-key, unusable URL, or a loopback host on `MERCURY_PROXY_PORT`) is an explicit
+key, unusable URL, a base URL whose fingerprint differs from the signed
+destination, or a loopback host on `MERCURY_PROXY_PORT`) is an explicit
 `502` that **never** falls back to the default ("Mercury Upstream") provider.
 Both route fields empty on a claim is a personal card and keeps the default
 upstream.

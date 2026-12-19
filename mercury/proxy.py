@@ -1962,6 +1962,11 @@ def _upstream(payload, admission=None):
     if route is not None:
         registry, endpoint = route
         base_url, key = core_routes.credentials(registry, endpoint, proxy_port=PROXY_PORT)
+        bound = admission.destination
+        if core_routes.fingerprint(base_url) != bound:
+            raise core_routes.CoreRouteError(
+                "The routed endpoint's upstream no longer matches the destination the host "
+                "signed; refusing to post the turn.")
     else:
         base_url = UPSTREAM_BASE
         key = upstream_key()
