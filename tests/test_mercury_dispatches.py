@@ -17,6 +17,7 @@ from mercury.control_room import ControlRoomError
 from mercury.history import parse_timestamp
 from mercury.gateway import handle_mercury_inbound, _thread_key
 from mercury.local_tasks import MercuryTaskService
+from mercury.tool_surface import TOOLS
 
 
 def _insert(db_path, dispatch_id, *, surface="ide", status="running", answer=None,
@@ -665,6 +666,30 @@ class CapabilityValidationTests(unittest.TestCase):
         self.assertIn("Unknown required capability", unknown["error"])
         self.assertNotIn("dispatch_id", unknown)
         self.assertEqual(self.registry.list(), [])
+
+    def test_the_declared_schema_requires_the_surface(self):
+        schema = next(t for t in TOOLS if t["function"]["name"] == "lantern_worker_start")
+        parameters = schema["function"]["parameters"]
+        self.assertIn("surface", parameters["required"])
+        self.assertEqual(parameters["properties"]["surface"]["enum"], ["workbench", "ide"])
+
+    def test_a_request_without_a_named_surface_is_refused_and_starts_nothing(self):
+        for surface in (None, "", "  ", "deck"):
+            with self.subTest(surface=surface):
+                result = proxy.lantern_start("Do the work", surface=surface, requires=["research"])
+                self.assertEqual(result["error"], "surface is required: name workbench or ide")
+                self.assertNotIn("dispatch_id", result)
+        self.assertEqual(self.registry.list(), [])
+        self.assertEqual(self.host.questions, [])
+        self.assertEqual(self.host.started(), [])
+        self.assertEqual(self.host.paths, [])
+
+    def test_the_tool_boundary_refuses_a_start_that_omits_surface(self):
+        result = json.loads(proxy._run_internal_tool(
+            "lantern_worker_start", {"message": "Do the work", "requires": ["research"]}))
+        self.assertEqual(result["error"], "surface is required: name workbench or ide")
+        self.assertEqual(self.registry.list(), [])
+        self.assertEqual(self.host.paths, [])
 
     def test_surface_report_comes_from_control_room_configuration(self):
         report = proxy.lantern_surfaces()

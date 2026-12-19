@@ -953,12 +953,14 @@ def _remember_host_contract():
         DISPATCHES.set_host_capability(key, True)
 
 
-def lantern_start(message, surface="workbench", conversation_id=None, core=None, requires=None,
+def lantern_start(message, surface, conversation_id=None, core=None, requires=None,
                   workspace=None, origin_question=None, admission=None):
-    question = _worker_question(message)
-    surface = (surface or "workbench").strip().lower()
+    # Named by the caller, never defaulted: refused before capability validation, workspace
+    # resolution and any dispatch record, so a run cannot land on an unchosen surface.
+    surface = str(surface or "").strip().lower()
     if surface not in ("workbench", "ide"):
-        return {"error": "surface must be workbench or ide."}
+        return {"error": "surface is required: name workbench or ide"}
+    question = _worker_question(message)
     try:
         card = _resolve_worker_card(core)
     except ControlRoomError as error:
@@ -1892,7 +1894,7 @@ def _run_internal_tool(name, arguments):
         elif name == "lantern_worker_surfaces":
             result = lantern_surfaces()
         elif name == "lantern_worker_start":
-            result = lantern_start(args.get("message", ""), args.get("surface", "workbench"),
+            result = lantern_start(args.get("message", ""), args.get("surface"),
                                    args.get("conversation_id"), args.get("core"), args.get("requires"),
                                    args.get("workspace"), args.get("_origin_question"),
                                    admission=current_admission())

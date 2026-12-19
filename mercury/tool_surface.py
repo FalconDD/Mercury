@@ -22,7 +22,8 @@ MERCURY_PROMPT = (
     "same original id even after a rollover, and creates no new dispatch, conversation or turn; it "
     "reports the host's acceptance separately from delivery, which Control Room's steer route "
     "cannot confirm. "
-    "Every lantern_worker_start must declare the capabilities the task needs in requires; a task "
+    "Every lantern_worker_start must name the surface to run on (workbench or ide) and declare "
+    "the capabilities the task needs in requires; a task "
     "needing repository editing, shell execution or Git is refused up front when the surface you "
     "named cannot do it, and a refused dispatch is never rerouted — name a capable surface "
     "yourself or narrow the task. An IDE dispatch may name the workspace to run in through "
@@ -149,7 +150,7 @@ TOOLS = [
                     "conversation_id": {"type": "string"},
                     "core": {"type": "string", "description": "Optional explicit worker core card name or id; omit to use the selected worker core."},
                 },
-                "required": ["message", "requires"], "additionalProperties": False,
+                "required": ["message", "requires", "surface"], "additionalProperties": False,
             },
         },
     },
