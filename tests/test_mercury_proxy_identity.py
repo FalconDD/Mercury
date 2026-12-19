@@ -319,6 +319,39 @@ class RecipientRoutingTest(unittest.TestCase):
             ["d-first", "d-successor"])
         self.assertEqual(self.registry.identity_notify_requests("conv-other"), [])
 
+    def test_an_identity_row_with_no_origin_text_is_recorded_claimed_and_receipted(self):
+        # The native conversation runtime sends the user turn as content parts, so the proxy has
+        # no originating text to stamp; the verified identity alone must record both rows and the
+        # bound row must owe the admitted conversation its acceptance receipt.
+        dispatch_id = self.registry.create(surface="ide", message="audit", session_id=TURN,
+                                           conversation_id=CONVERSATION, core_id="worker-core")
+        admitted = self._admission(CONVERSATION, TURN)
+        ident = self.registry.record_notify_request(dispatch_id, "", admission=admitted)
+        self.registry.record_dispatch_origin(dispatch_id, "", admission=admitted)
+
+        self.assertEqual([r["id"] for r in notify.claim_notify_requests("", CONVERSATION)], [ident])
+        self.assertEqual(
+            [r["dispatch_id"] for r in notify.claim_origin_requests("", CONVERSATION)],
+            [dispatch_id])
+        # The text-keyed legacy reads never see an identity row, empty text or not.
+        self.assertEqual(self.registry.pending_notify_requests(""), [])
+        self.assertEqual(self.registry.pending_origin_requests(""), [])
+
+        bound = notify.bind_dispatch_origins(
+            "thread-1", {"platform": "discord", "chat_id": "chan-1", "user_id": "123"},
+            question="", conversation_id=CONVERSATION)
+        self.assertEqual(bound, [dispatch_id])
+        self.assertEqual([t["dispatch_id"] for t in self.registry.receipt_targets()],
+                         [dispatch_id])
+
+    def test_the_legacy_route_still_needs_the_originating_text(self):
+        with self.assertRaises(ValueError):
+            self.registry.record_notify_request("d-legacy", "")
+        self.registry.record_dispatch_origin("d-legacy", "")
+
+        self.assertEqual(self.registry.pending_notify_requests(""), [])
+        self.assertEqual(self.registry.pending_origin_requests(""), [])
+
     def test_an_identity_dispatch_origin_is_bound_by_conversation(self):
         admitted = self._admission(CONVERSATION, TURN)
         self.registry.record_dispatch_origin("d-ident", "the prompt", admission=admitted)
@@ -348,7 +381,7 @@ class ConversationTurnBindingTest(_IdentityStackTestCase):
 
     QUESTION = "tell me when the audit is done"
 
-    def _admitted_turn(self):
+    def _admitted_turn(self, content=None):
         """One signed HTTP turn whose model starts a dispatch and asks to be notified of it."""
         seed = self.registry.create(surface="ide", message="seed", conversation_id=CONVERSATION,
                                     session_id=TURN, core_id="worker-core")
@@ -361,7 +394,9 @@ class ConversationTurnBindingTest(_IdentityStackTestCase):
         ]
         status, _body = self.proxy_server.post(
             "/v1/chat/completions",
-            {"model": MODEL, "messages": [{"role": "user", "content": self.QUESTION}]},
+            {"model": MODEL,
+             "messages": [{"role": "user",
+                           "content": self.QUESTION if content is None else content}]},
             headers=_identity_headers())
         self.assertEqual(status, 200)
         return seed
@@ -395,6 +430,35 @@ class ConversationTurnBindingTest(_IdentityStackTestCase):
         targets = {t["dispatch_id"]: t for t in self.registry.pending_decision_targets()}
         self.assertEqual(set(targets), {started})
         self.assertEqual(targets[started]["chat_id"], "chan-1")
+
+    def test_a_part_shaped_user_turn_still_stamps_binds_and_receipts_the_rows(self):
+        # The native conversation runtime sends the user turn as an array of content parts, so the
+        # proxy sees no origin text at all; the verified identity alone must stamp both rows, the
+        # host turn must bind them by its admitted conversation, and the acceptance receipt must
+        # reach that conversation rather than being silently dropped.
+        seed = self._admitted_turn([{"type": "text", "text": self.QUESTION}])
+
+        notify_rows = self.registry.identity_notify_requests(CONVERSATION)
+        self.assertEqual([r["dispatch_id"] for r in notify_rows], [seed])
+        self.assertEqual(notify_rows[0]["origin_question"], "")
+        origin_rows = self.registry.identity_origin_requests(CONVERSATION)
+        self.assertEqual(len(origin_rows), 1)
+        started = origin_rows[0]["dispatch_id"]
+
+        service, _host, _config = make_service(self, start_response={
+            "sessionId": "t1", "turnId": "t1", "conversationId": CONVERSATION})
+        adapter = Adapter()
+        service.start_turn("thread", self.QUESTION)
+        asyncio.run(service.poll_once(Runner(adapter), source(), "thread"))
+
+        self.assertEqual(self.registry.identity_notify_requests(CONVERSATION), [])
+        self.assertEqual(self.registry.identity_origin_requests(CONVERSATION), [])
+        self.assertEqual([w["dispatch_id"] for w in self.registry.pending_watches()], [seed])
+        self.assertEqual([t["dispatch_id"] for t in self.registry.pending_decision_targets()],
+                         [started])
+        receipts = [text for _chat, text, _reply in adapter.sent if "was accepted and started" in text]
+        self.assertEqual(len(receipts), 1)
+        self.assertIn(started, receipts[0])
 
 
 if __name__ == "__main__":

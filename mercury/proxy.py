@@ -641,11 +641,13 @@ class Dispatches(EventSubscriptions):
         vocabulary's closed order; NULL is the completion-only default. ``admission`` is the
         request's verified Control Room identity, when it carries one: the row is then stamped with
         the admitted conversation and read back only by that conversation, never by prompt text.
+        An admitted request is read back by its conversation id alone, so it needs no origin text;
+        only the legacy route, which has nothing but the text to match on, still does.
         """
         text = str(origin_question or "").strip()
-        if not text:
-            raise ValueError("A completion-notification request needs the originating chat text.")
         mycelium, conversation_id, turn_id = identity_columns(admission)
+        if not text and mycelium is None:
+            raise ValueError("A completion-notification request needs the originating chat text.")
         with self.lock, self._connect() as db:
             cursor = db.execute(
                 "INSERT INTO notify_requests(dispatch_id,origin_question,created_at,kinds,mycelium,"
@@ -1826,7 +1828,11 @@ def lantern_worker_notify(dispatch_id, origin_question, events=None, admission=N
     if refusal is not None:
         return refusal
     text = str(origin_question or "").strip()
-    if not text:
+    # A verified request carries its own destination: the recorded row is read back by the
+    # admitted conversation alone, so the native conversation runtime's array-shaped user turn
+    # (which yields no origin text at all) still registers. The legacy route has nothing but the
+    # text, so it is still refused without one.
+    if not text and identity_columns(admission)[0] is None:
         return {"error": "Completion notifications can only be registered from the conversation "
                          "that asked for them."}
     record, problem = _resolve_or_error(dispatch_id)

@@ -261,17 +261,20 @@ class EventSubscriptions:
 
         Written by the dispatching process, which knows the turn's own origin text (the gateway
         alone holds the verified inbound origin, so it binds the row in the next turn). A dispatch
-        started without an originating chat text records nothing — nothing to bind it to.
-        Idempotent per dispatch: the first write wins.
+        with neither an originating chat text nor a verified identity records nothing — nothing to
+        bind it to. Idempotent per dispatch: the first write wins.
 
         ``admission`` is the request's verified Control Room identity, when it carries one: the row
         is then stamped with the admitted conversation and bound from that conversation alone,
-        never from prompt text.
+        never from prompt text. The admitted conversation is a destination in its own right, so an
+        admitted dispatch records its row with no origin text at all — the native conversation
+        runtime sends the user turn as content parts, which is deliberately never read as origin
+        text, and gating on text there would drop the row the host has to bind.
         """
         text = str(origin_question or "").strip()
-        if not text:
-            return
         mycelium, conversation_id, turn_id = identity_columns(admission)
+        if not text and mycelium is None:
+            return
         with self.lock, self._connect() as db:
             db.execute("INSERT INTO dispatch_origins(dispatch_id,origin_question,created_at,"
                        "mycelium,conversation_id,turn_id) VALUES(?,?,?,?,?,?) "

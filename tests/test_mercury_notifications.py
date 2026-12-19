@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from gateway.config import Platform
-from mercury import notify, proxy
+from mercury import identity, notify, proxy
 
 QUESTION = "tell me when Ninereeds is done"
 THREAD_KEY = "discord|chan-1||u-1"
@@ -480,6 +480,26 @@ class AcceptanceReceiptTests(_NotifierTestCase):
 
         self.assertEqual(len(self._receipts(self.adapter)), 1)
         self.assertEqual(self.registry.pending_watches(), [])
+
+    async def test_an_admitted_dispatch_with_no_origin_text_still_receipts_and_mentions(self):
+        # The native conversation runtime's user turn is content parts, so the proxy records no
+        # origin text; the verified identity alone stamps the row, and the receipt reaches the
+        # admitted conversation with the one mention its verified user id allows.
+        _insert(self.db_path, "f" * 32, status="running")
+        admitted = identity.Admission("mys-1", "conv-a", "turn-a", str(int(time.time())), "0" * 64)
+        self.registry.record_dispatch_origin("f" * 32, "", admission=admitted)
+
+        bound = notify.bind_dispatch_origins(THREAD_KEY, MENTION_ORIGIN, question="",
+                                             conversation_id="conv-a")
+        self.assertEqual(bound, ["f" * 32])
+
+        await self.notifier.deliver_receipts(self.runner, bound)
+        await self.notifier.reconcile(self.runner)  # the rescue sweep never posts it twice
+
+        receipts = self._receipts(self.adapter)
+        self.assertEqual(len(receipts), 1)
+        self.assertTrue(receipts[0].startswith(f"<@{TRUSTED_ID}>\n"))
+        self.assertEqual(self.adapter.sent[0][0], "chan-1")
 
     async def test_a_failed_receipt_send_is_recovered_by_the_sweep_exactly_once(self):
         bound = self._accept("c" * 32)
