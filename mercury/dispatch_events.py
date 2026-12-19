@@ -29,8 +29,14 @@ from __future__ import annotations
 
 import json
 import time
+from typing import TYPE_CHECKING
 
 from .dispatch_view import TERMINAL_STATES
+
+if TYPE_CHECKING:
+    import sqlite3
+    import threading
+    from collections.abc import Callable
 
 # Control Room's closed lifecycle-event vocabulary, in the host's own order. A subscription names
 # only these; an unknown value is refused with the allowed set, never silently dropped. The kinds
@@ -94,6 +100,12 @@ class EventSubscriptions:
     A mixin over the registry that owns :attr:`lock`, :meth:`_connect` and :meth:`_add_column`;
     its only job is these tables, so the proxy's dispatch registry stays one class.
     """
+
+    # The registry that composes this mixin supplies these; declared so a reader and the type
+    # checker both see the contract the docstring states.
+    lock: threading.Lock
+    _connect: Callable[[], sqlite3.Connection]
+    _add_column: Callable[..., bool]
 
     def _init_event_tables(self, db):
         """Create the subscription tables and their additive columns (safe on an old database).
