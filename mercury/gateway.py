@@ -116,7 +116,7 @@ def _conversation_service(runner):
     service = getattr(runner, "_mercury_conversation_service", None)
     if service is None:
         from .conversation import ConversationService
-        service = ConversationService(config=_config())
+        service = ConversationService(config=_config(), dispatches=DISPATCHES)
         runner._mercury_conversation_service = service
     return service
 

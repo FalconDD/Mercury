@@ -401,13 +401,16 @@ class ConversationStore:
 class ConversationService:
     """Starts host-owned conversation turns and delivers each final answer once."""
 
-    def __init__(self, config=None, client=None, cores=None, *, poll_interval=1.0):
+    def __init__(self, config=None, client=None, cores=None, dispatches=None, *, poll_interval=1.0):
         self.config = config or load_config()
         self.store = ConversationStore(self.config["state_db"])
         self.yolo = YoloStore(self.config["state_db"])
         self.client = client or ControlRoomClient(self.config["personal_root"],
                                                   port=self.config["personal_port"])
         self.cores = cores or CoreDirectory(config=self.config, personal=self.client)
+        # The per-card conversation map lives in the process's dispatch registry
+        # (``DISPATCHES.core_conversations``); a caller may point the service at its own.
+        self.dispatches = dispatches
         self.poll_interval = poll_interval
         self.watchers = {}
         self.inflight = self.store.inflight
@@ -433,6 +436,35 @@ class ConversationService:
     def _native(self, scope, suffix=""):
         return f"/api/mycelia/{scope}/native/{suffix}"
 
+    def _dispatches(self):
+        """The dispatch registry that holds the per-card conversation map.
+
+        Resolved at call time, so the map is the running process's own registry
+        rather than one bound at import.
+        """
+        if self.dispatches is not None:
+            return self.dispatches
+        from . import proxy
+        return proxy.DISPATCHES
+
+    def _card_conversation(self, thread_key, core_id):
+        """The conversation this thread already ran under one card, if any.
+
+        Control Room keeps each card's conversations in that card's own runtime
+        database, so only this map can name the conversation a card's thread was on.
+        """
+        return self._dispatches().conversation_for(str(thread_key), str(core_id))
+
+    def _bind_card_conversation(self, thread_key, core_id, conversation_id):
+        """Record one card's own conversation for this thread.
+
+        The turn row is per thread and can name only the card that last ran, so this
+        map is what a later switch back to a card resumes.
+        """
+        if conversation_id and core_id:
+            self._dispatches().set_conversation_for(
+                str(thread_key), str(core_id), str(conversation_id))
+
     # -- starting one user turn --------------------------------------------------
     def _select_recall(self, mind_id, question):
         """The per-conversation recall selection Mercury sends (G5/G4).
@@ -456,6 +488,19 @@ class ConversationService:
                 break
         return ids
 
+    def _grant_for(self, mind_id, conversation_id):
+        """The host's own execution grant for one conversation, or ``None``.
+
+        A grant is a property of one conversation and outlives a turn, so the host
+        answers this for a conversation this thread is resuming as for one it is
+        already on. Read from the host, never from a turn's evidence.
+        """
+        if not conversation_id:
+            return None
+        result = self.client.request("GET", self._native(mind_id, f"{conversation_id}/grant"), timeout=30)
+        grant = result.get("grant") if isinstance(result, dict) else None
+        return grant if isinstance(grant, dict) else None
+
     def _selected_grant(self, mind_id, row):
         """The stored grant, verified against the host before it is used.
 
@@ -470,25 +515,45 @@ class ConversationService:
         if not conversation_id:
             raise ControlRoomError(403, "This conversation's execution grant can no longer be resolved; "
                                         "grant the workspace again.")
-        result = self.client.request("GET", self._native(mind_id, f"{conversation_id}/grant"), timeout=30)
-        grant = result.get("grant") if isinstance(result, dict) else None
-        if not isinstance(grant, dict) or grant.get("workspaceId") != stored:
+        grant = self._grant_for(mind_id, conversation_id)
+        if not grant or grant.get("workspaceId") != stored:
             raise ControlRoomError(
                 403, "The execution grant for this conversation expired or was revoked. "
                      "Grant the workspace again to run there; I did not fall back to an ungranted turn.")
         return grant
 
     def start_turn(self, thread_key, question, *, message_id=None):
-        """Start one host-owned conversation turn and record it durably."""
+        """Start one host-owned conversation turn and record it durably.
+
+        A conversation belongs to one card: Control Room keeps a card's
+        conversations in that card's own runtime database, so the conversation id in
+        the stored thread row does not exist under another card and replaying it
+        there is refused. When the row's card is not the selected card, the turn
+        starts that card's own conversation instead — the one this thread already ran
+        under it, or a fresh one — carrying neither the row's recall selection nor
+        its workspace grant, both of which belong to the other card's conversation.
+        The row stays per thread: one turn is live at a time.
+        """
         mind = self._mind()
         mind_id = mind["id"]
         core = self._core()
         row = self.store.get(thread_key)
-        conversation_id = row["conversation_id"] if row else None
-        recall_ids = json.loads(row["recall_ids"] or "[]") if row else []
+        switched = bool(row) and row.get("core_id") not in (None, core["id"])
+        if switched:
+            conversation_id = self._card_conversation(thread_key, core["id"])
+            recall_ids = []
+            grant = self._grant_for(mind_id, conversation_id)
+            carried = None
+        else:
+            # ``core_id`` records the card of the last turn Mercury started. A row
+            # without it (written before the column, or by another tool) keeps the
+            # conversation it names rather than being replayed nowhere.
+            conversation_id = row["conversation_id"] if row else None
+            recall_ids = json.loads(row["recall_ids"] or "[]") if row else []
+            grant = self._selected_grant(mind_id, row)
+            carried = row
         if not recall_ids:
             recall_ids = self._select_recall(mind_id, question)
-        grant = self._selected_grant(mind_id, row)
         fields = turn_core_fields(core)
         body = {
             "workspaceId": grant["workspaceId"] if grant else None,
@@ -507,16 +572,18 @@ class ConversationService:
         conversation_id = response.get("conversationId") or conversation_id
         if not conversation_id or not response.get("sessionId"):
             raise ControlRoomError(502, "Control Room did not return this conversation turn.")
-        return self.store.start(
+        row = self.store.start(
             thread_key, conversation_id=conversation_id,
             session_id=response.get("sessionId"), turn_id=response.get("turnId"),
             core_id=core["id"], question=question, recall_ids=recall_ids,
             message_id=message_id,
             core_snapshot=json.dumps(fields.get("coreSnapshot"), ensure_ascii=False, sort_keys=True)
             if fields else None,
-            grant_workspace=(grant or {}).get("workspaceId") if grant else (row or {}).get("grant_workspace"),
-            grant_mode=(grant or {}).get("mode") if grant else (row or {}).get("grant_mode"),
+            grant_workspace=(grant or {}).get("workspaceId") if grant else (carried or {}).get("grant_workspace"),
+            grant_mode=(grant or {}).get("mode") if grant else (carried or {}).get("grant_mode"),
         )
+        self._bind_card_conversation(thread_key, core["id"], conversation_id)
+        return row
 
     def submit_turn(self, thread_key, question, *, message_id=None):
         """Start a turn, or durably queue behind the one still running.
@@ -604,12 +671,15 @@ class ConversationService:
         result = self.client.request(
             "POST", self._native(mind_id, f"{row['session_id']}/answer"),
             {"decisionId": decision_id, "answer": answer.strip()}, timeout=60)
+        conversation_id = result.get("conversationId") or row["conversation_id"]
         self.store.update(
-            thread_key, conversation_id=result.get("conversationId") or row["conversation_id"],
+            thread_key, conversation_id=conversation_id,
             session_id=result.get("sessionId") or row["session_id"],
             turn_id=result.get("turnId") or result.get("sessionId") or row["turn_id"],
             state="watching", answer="", delivered=0, pending_decision=None,
             decision_notified=0)
+        # The answered conversation is the row's card's own: keep the map agreeing with it.
+        self._bind_card_conversation(thread_key, row.get("core_id"), conversation_id)
         return "Answer sent; the conversation continues."
 
     def _grant_command(self, args, row):

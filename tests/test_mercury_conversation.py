@@ -172,6 +172,17 @@ def event(text, message_id="m-1"):
                            message_id=message_id)
 
 
+def conversation_service(config, host, cores=None):
+    """A ConversationService over this test's own stores.
+
+    Mercury's state lives per test: neither the turn store nor the per-card
+    conversation map may reach a real Mercury home.
+    """
+    return ConversationService(
+        config=config, client=host, cores=cores or FakeCores(),
+        dispatches=proxy.Dispatches(Path(config["state_db"]).with_name("dispatches.sqlite3")))
+
+
 def make_service(test, *, memories=(), start_response=None):
     tmp = tempfile.TemporaryDirectory()
     test.addCleanup(tmp.cleanup)
@@ -182,7 +193,7 @@ def make_service(test, *, memories=(), start_response=None):
     host.memories = list(memories)
     if start_response:
         host.start_response = dict(start_response)
-    service = ConversationService(config=config, client=host, cores=FakeCores())
+    service = conversation_service(config, host)
     return service, host, config
 
 
@@ -297,7 +308,7 @@ class ChainDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await service.poll_once(Runner(None), source(), "thread"))
         self.assertEqual(service.store.get("thread")["delivered"], 0)
 
-        revived = ConversationService(config=config, client=host, cores=FakeCores())
+        revived = conversation_service(config, host)
         self.assertEqual(revived.store.pending_thread_keys(), ["thread"])
         adapter = Adapter()
         self.assertTrue(await revived.poll_once(Runner(adapter), source(), "thread"))
@@ -310,7 +321,7 @@ class ChainDeliveryTests(unittest.IsolatedAsyncioTestCase):
         service.start_turn("thread", "question")
         await service.poll_once(Runner(None), source(), "thread")
 
-        revived = ConversationService(config=config, client=host, cores=FakeCores())
+        revived = conversation_service(config, host)
         ensured = []
         revived.ensure_watcher = lambda runner, src, key: ensured.append(key)
         await revived.recover(Runner(None), lambda key: source())
@@ -347,7 +358,7 @@ class ChainDeliveryTests(unittest.IsolatedAsyncioTestCase):
         service.store.update("thread", state="done", delivered=1)
         service.store.enqueue("thread", "second", message_id="m-2")
 
-        revived = ConversationService(config=config, client=host, cores=FakeCores())
+        revived = conversation_service(config, host)
         watched = []
         revived.ensure_watcher = lambda runner, src, key: watched.append(key)
         host.start_response = {"sessionId": "t9", "turnId": "t9", "conversationId": "conv-1"}

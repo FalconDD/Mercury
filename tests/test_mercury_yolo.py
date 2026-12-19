@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mercury import proxy
 from mercury.control_room import ControlRoomClient, ControlRoomError
 from mercury.conversation import ConversationService
 from mercury.gateway import _yolo_command
@@ -216,7 +217,10 @@ class ConversationYoloFlowTests(unittest.IsolatedAsyncioTestCase):
         self.config = {"state_db": str(root / "mercury.sqlite3"),
                        "personal_root": str(root / "unused"), "personal_port": 8877}
         self.host = FakeHost()
-        self.service = ConversationService(config=self.config, client=self.host, cores=FakeCores())
+        # The per-card conversation map is this test's own, never a real Mercury home.
+        self.dispatches = proxy.Dispatches(root / "dispatches.sqlite3")
+        self.service = ConversationService(config=self.config, client=self.host, cores=FakeCores(),
+                                           dispatches=self.dispatches)
 
     async def test_a_turn_never_writes_the_yolo_toggle(self):
         # The model has no path to the toggle: surfacing (and answering) an approval leaves no row.
@@ -361,7 +365,10 @@ class ApprovalEligibilityTests(unittest.IsolatedAsyncioTestCase):
         self.config = {"state_db": str(root / "mercury.sqlite3"),
                        "personal_root": str(root / "unused"), "personal_port": 8877}
         self.host = FakeHost()
-        self.service = ConversationService(config=self.config, client=self.host, cores=FakeCores())
+        # The per-card conversation map is this test's own, never a real Mercury home.
+        self.dispatches = proxy.Dispatches(root / "dispatches.sqlite3")
+        self.service = ConversationService(config=self.config, client=self.host, cores=FakeCores(),
+                                           dispatches=self.dispatches)
 
     async def _poll(self, adapter):
         return await self.service.poll_once(Runner(adapter), source(), THREAD_KEY)
