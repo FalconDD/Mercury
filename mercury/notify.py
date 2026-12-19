@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 
@@ -104,6 +105,45 @@ def notice_text(payload):
 
 def _trim(value, limit=200):
     return " ".join(str(value or "").split())[:limit]
+
+
+# Discord's mention tokens: a user/role/channel reference, or the two broadcast tokens. Only the
+# host's own mention (built from the verified origin) is ever allowed to ping; everything the model
+# or a worker authored is neutralised before it is interpolated.
+_MENTION_TOKEN = re.compile(r"<@[!&]?\d+>|<#[!&]?\d+>|@everyone|@here")
+# The platform value ``origin_from_source`` stamps for Discord (``Platform.DISCORD.value``); kept as
+# a literal so this module needs no gateway import at scope.
+_DISCORD_PLATFORM = "discord"
+
+
+def _neutralize_mentions(text):
+    """Break Discord mention syntax in text the model or a worker authored.
+
+    A zero-width space after the ``@`` stops Discord's parser — which needs the exact token — so a
+    dispatch title, a result snippet, a decision question, an error or any other request-derived
+    text can never ping anyone, while a human reads the same characters. Defence in depth: the
+    send's allowed-mentions restriction is the hard boundary.
+    """
+    return _MENTION_TOKEN.sub(lambda match: match.group(0).replace("@", "@\u200b"),
+                              str(text or ""))
+
+
+def mention_for(watch):
+    """The trusted @-mention for one notice's destination, and its allowed-mentions restriction.
+
+    The user id is the verified inbound origin's own (the ``SessionSource`` the host captured when
+    the dispatch was admitted and stored on the watch/origin row), never model text. A destination
+    with no user id on record, or a non-Discord platform, yields no mention — the notice degrades to
+    exactly the plain text it was before. On Discord the returned restriction allows only that one
+    recipient (no roles, no ``@everyone``/``@here``, no other users); returns ``(prefix, spec)``
+    where *spec* is ``None`` when the platform cannot carry one.
+    """
+    if str(watch.get("platform") or "") != _DISCORD_PLATFORM:
+        return "", None
+    user_id = str(watch.get("user_id") or "").strip()
+    allowed = {"users": [user_id] if user_id.isdigit() else [], "roles": [],
+               "everyone": False, "replied_user": False}
+    return (f"<@{user_id}>" if user_id.isdigit() else ""), allowed
 
 
 def _request_kinds(request):
@@ -707,7 +747,11 @@ async def deliver_notice(runner, watch, text):
     if adapter is None:
         raise RuntimeError(f"no adapter answers {watch.get('platform')} conversation "
                            f"{watch.get('chat_id')}")
-    receipt = await adapter.send(watch["chat_id"], text)
+    mention, allowed_mentions = mention_for(watch)
+    body = _neutralize_mentions(text)
+    metadata = {"allowed_mentions": allowed_mentions} if allowed_mentions else None
+    receipt = await adapter.send(watch["chat_id"], f"{mention}\n{body}" if mention else body,
+                                 metadata=metadata)
     if getattr(receipt, "success", True) is False:
         raise RuntimeError(f"the adapter reported a failed send: "
                            f"{getattr(receipt, 'error', None) or 'unknown'}")

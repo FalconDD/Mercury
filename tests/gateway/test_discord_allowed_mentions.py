@@ -81,7 +81,10 @@ def _ensure_discord_mock():
 
 _ensure_discord_mock()
 
-from plugins.platforms.discord.adapter import _build_allowed_mentions
+from plugins.platforms.discord.adapter import (
+    _build_allowed_mentions,
+    _metadata_allowed_mentions,
+)
 
 
 # The four DISCORD_ALLOW_MENTION_* env vars that _build_allowed_mentions reads.
@@ -118,3 +121,33 @@ def test_env_var_opts_back_into_everyone(monkeypatch):
     assert am.replied_user is True
 
 
+
+
+def test_metadata_restricts_mentions_to_one_user():
+    am = _metadata_allowed_mentions({"allowed_mentions": {
+        "users": ["123456789012345678"], "roles": [], "everyone": False, "replied_user": False}})
+    assert am is not None, "a host notice's override must be honoured"
+    assert am.users == ["123456789012345678"], "exactly the trusted origin's id may ping"
+    assert am.roles is False, "no role may ping"
+    assert am.everyone is False, "no @everyone/@here may ping"
+    assert am.replied_user is False
+
+
+def test_metadata_with_no_users_allows_no_user_pings():
+    am = _metadata_allowed_mentions({"allowed_mentions": {
+        "users": [], "roles": [], "everyone": False, "replied_user": False}})
+    assert am is not None
+    assert am.users is False, "an empty user list must deny every user ping, not fall back to default"
+    assert am.roles is False
+    assert am.everyone is False
+
+
+def test_a_non_numeric_user_id_is_dropped():
+    am = _metadata_allowed_mentions({"allowed_mentions": {"users": ["not-an-id", "42"]}})
+    assert am.users == ["42"], "only real snowflake ids survive"
+
+
+def test_no_override_keeps_the_client_default():
+    assert _metadata_allowed_mentions(None) is None
+    assert _metadata_allowed_mentions({}) is None
+    assert _metadata_allowed_mentions({"allowed_mentions": None}) is None

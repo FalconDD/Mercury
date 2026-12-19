@@ -661,6 +661,28 @@ def _build_allowed_mentions(extra: Optional[dict] = None):
     )
 
 
+def _metadata_allowed_mentions(metadata: Optional[dict] = None):
+    """Per-send ``allowed_mentions`` override a host notice carries in ``metadata``.
+
+    Mercury's host-generated notices (``mercury/notify.py``) pass
+    ``{"allowed_mentions": {"users": [id], "roles": [], "everyone": False}}`` so the send may ping
+    exactly that one recipient — no roles, no ``@everyone``/``@here``, no other users — regardless
+    of the client-wide default. Returns None when the send carries no override, so every other send
+    keeps ``_build_allowed_mentions``.
+    """
+    if not DISCORD_AVAILABLE or discord is None:
+        return None
+    spec = (metadata or {}).get("allowed_mentions")
+    if not isinstance(spec, dict):
+        return None
+    users = [str(uid) for uid in spec.get("users") or () if str(uid).isdigit()]
+    roles = [str(rid) for rid in spec.get("roles") or () if str(rid).isdigit()]
+    return discord.AllowedMentions(  # ty: ignore[missing-attribute]
+        users=users or False, roles=roles or False,
+        everyone=bool(spec.get("everyone")), replied_user=bool(spec.get("replied_user")),
+    )
+
+
 def _discord_ready_timeout_seconds() -> float:
     """Return the Discord ready wait timeout during gateway startup."""
     raw = os.getenv("HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT", "").strip()
@@ -2567,9 +2589,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 channel = await self._resolve_channel(chat_id)
                 if not channel:
                     return SendResult(success=False, error=f"Channel {chat_id} not found")
+            # A host notice that mentions one user restricts the send to that user alone.
+            allowed_mentions = _metadata_allowed_mentions(metadata)
             # Forum channels reject channel.send() — create a thread post instead.
             if self._is_forum_parent(channel):
-                result = await self._send_to_forum(channel, content)
+                result = await self._send_to_forum(channel, content, allowed_mentions=allowed_mentions)
                 return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
             formatted = self.format_message(content)
             chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
@@ -2580,8 +2604,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     chunk_reference = reference
                 else:  # "first" (default) or "off"
                     chunk_reference = reference if i == 0 else None
+                send_kwargs: dict[str, Any] = {"content": chunk, "reference": chunk_reference}
+                if allowed_mentions is not None:
+                    send_kwargs["allowed_mentions"] = allowed_mentions
                 try:
-                    msg = await channel.send(content=chunk, reference=chunk_reference)
+                    msg = await channel.send(**send_kwargs)
                 except Exception as e:
                     if chunk_reference is not None and self._is_reply_reference_rejected(e):
                         logger.warning(
@@ -2589,7 +2616,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                             self.name, reply_to,
                         )
                         reference = None
-                        msg = await channel.send(content=chunk, reference=None)
+                        send_kwargs["reference"] = None
+                        msg = await channel.send(**send_kwargs)
                     else:
                         raise
                 message_ids.append(str(msg.id))
@@ -2628,15 +2656,20 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         message_id = str(getattr(starter_msg, "id", thread_id)) if starter_msg else thread_id
         return thread_channel, thread_id, starter_msg, message_id
 
-    async def _send_to_forum(self, forum_channel: Any, content: str) -> SendResult:
+    async def _send_to_forum(self, forum_channel: Any, content: str, *,
+                             allowed_mentions: Any = None) -> SendResult:
         """Create a forum thread post with the message as starter (forum channels reject direct
-        sends; name from the first line). Chunk failures land in ``raw_response['warnings']``."""
+        sends; name from the first line). Chunk failures land in ``raw_response['warnings']``.
+        ``allowed_mentions`` rides through when a host notice restricts the send to one user."""
         formatted = self.format_message(content)
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
         thread_name = _derive_forum_thread_name(content)
         starter_content = chunks[0] if chunks else thread_name
+        thread_kwargs: dict[str, Any] = {"name": thread_name, "content": starter_content}
+        if allowed_mentions is not None:
+            thread_kwargs["allowed_mentions"] = allowed_mentions
         try:
-            thread = await forum_channel.create_thread(name=thread_name, content=starter_content)
+            thread = await forum_channel.create_thread(**thread_kwargs)
         except Exception as e:
             logger.error("[%s] Failed to create forum thread in %s: %s", self.name, forum_channel.id, e)
             return SendResult(success=False, error=f"Forum thread creation failed: {e}")
@@ -2645,7 +2678,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         warnings: list[str] = []
         for chunk in chunks[1:]:
             try:
-                msg = await thread_channel.send(content=chunk)
+                chunk_kwargs: dict[str, Any] = {"content": chunk}
+                if allowed_mentions is not None:
+                    chunk_kwargs["allowed_mentions"] = allowed_mentions
+                msg = await thread_channel.send(**chunk_kwargs)
                 message_ids.append(str(msg.id))
             except Exception as e:
                 warning = f"Failed to send follow-up chunk to forum thread {thread_id}: {e}"

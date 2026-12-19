@@ -24,6 +24,9 @@ QUESTION = "tell me when Ninereeds is done"
 THREAD_KEY = "discord|chan-1||u-1"
 ORIGIN = {"platform": "discord", "chat_id": "chan-1", "thread_id": None, "user_id": "u-1",
           "scope_id": None, "profile": None}
+# A verified Discord origin's own user id — the only mention a notice may ping.
+TRUSTED_ID = "123456789012345678"
+MENTION_ORIGIN = {**ORIGIN, "user_id": TRUSTED_ID}
 
 
 def _insert(db_path, dispatch_id, *, surface="ide", status="running", answer=None, error=None,
@@ -50,6 +53,7 @@ class _Adapter:
 
     def __init__(self, fail_chat_ids=(), failures=0):
         self.sent = []
+        self.metadata = []
         self.fail_chat_ids = set(fail_chat_ids)
         self.failures = failures
 
@@ -59,6 +63,7 @@ class _Adapter:
             return SimpleNamespace(success=False, error="discord 500")
         if chat_id in self.fail_chat_ids:
             return SimpleNamespace(success=False, error="channel gone")
+        self.metadata.append(metadata)
         self.sent.append((chat_id, content))
         return SimpleNamespace(success=True, message_id="sent", error=None)
 
@@ -563,3 +568,126 @@ class NoInferenceTests(_NotifierTestCase):
 
         self.assertEqual(len(self.adapter.sent), 1)
         self.assertTrue(task.done())
+
+
+class MentionTests(_NotifierTestCase):
+    """The trusted @-mention: read from the verified origin alone, never from model text.
+
+    On Discord a host notice may ping exactly the user the host verified as the one who asked,
+    and nobody and nothing else — no role, no ``@everyone``/``@here``, no arbitrary id a worker or
+    the model wrote into a result, an error or a decision question.
+    """
+
+    async def test_the_mention_comes_from_the_trusted_origin_not_the_worker_text(self):
+        _insert(self.db_path, "a" * 32, status="running")
+        await self._register("a" * 32, origin=MENTION_ORIGIN)
+        self.registry.update(
+            "a" * 32, status="completed", answer="Done.\nOutcome: success",
+            error="ping <@999999999999999999> and @everyone and <@&555>")
+
+        await self.notifier.reconcile(self.runner)
+
+        chat_id, text = self.adapter.sent[0]
+        self.assertEqual(chat_id, "chan-1")
+        # The one live ping is the host's, from the verified origin — never the id in the text.
+        self.assertTrue(text.startswith(f"<@{TRUSTED_ID}>\n"))
+        self.assertEqual(text.count(f"<@{TRUSTED_ID}>"), 1)
+        # Worker/model-authored mention syntax is neutralised, not deleted.
+        self.assertNotIn("<@999999999999999999>", text)
+        self.assertNotIn("@everyone", text)
+        self.assertNotIn("<@&555>", text)
+        self.assertIn("<@\u200b999999999999999999>", text)
+        self.assertIn("@\u200beveryone", text)
+
+    async def test_the_send_is_restricted_to_that_one_recipient(self):
+        _insert(self.db_path, "b" * 32, status="running")
+        await self._register("b" * 32, origin=MENTION_ORIGIN)
+        self.registry.update("b" * 32, status="completed", answer="Outcome: success")
+
+        await self.notifier.reconcile(self.runner)
+
+        self.assertEqual(self.adapter.metadata, [{"allowed_mentions": {
+            "users": [TRUSTED_ID], "roles": [], "everyone": False, "replied_user": False}}])
+
+    async def test_a_decision_question_can_never_ping(self):
+        watch = {**MENTION_ORIGIN, "dispatch_id": "c" * 32}
+        text = notify.decision_notice_text(
+            {"id": "c" * 32, "surface": "ide", "core_id": "core-1"},
+            "dec-1", "please ping <@999999999999999999> and @here")
+
+        await notify.deliver_notice(self.runner, watch, text)
+
+        _chat, sent = self.adapter.sent[0]
+        self.assertTrue(sent.startswith(f"<@{TRUSTED_ID}>\n"))
+        self.assertIn("please ping", sent)  # the host's question is still verbatim
+        self.assertNotIn("<@999999999999999999>", sent)
+        self.assertNotIn("@here", sent)
+
+    async def test_exactly_once_is_preserved_with_a_mention(self):
+        _insert(self.db_path, "d" * 32, status="running")
+        await self._register("d" * 32, origin=MENTION_ORIGIN)
+        self.registry.update("d" * 32, status="completed", answer="Outcome: success")
+
+        await self.notifier.reconcile(self.runner)
+        await self.notifier.reconcile(self.runner)
+        await notify.MercuryNotifier(interval=0.01, startup_delay=0).reconcile(self.runner)
+
+        self.assertEqual(len(self.adapter.sent), 1)
+        self.assertTrue(self.adapter.sent[0][1].startswith(f"<@{TRUSTED_ID}>"))
+        self.assertEqual(self.registry.pending_watches(), [])
+
+    async def test_the_acceptance_receipt_mentions_once(self):
+        _insert(self.db_path, "e" * 32, status="running")
+        self.registry.record_dispatch_origin("e" * 32, QUESTION)
+        bound = notify.bind_dispatch_origins(THREAD_KEY, MENTION_ORIGIN, question=QUESTION)
+
+        await self.notifier.deliver_receipts(self.runner, bound)
+        await self.notifier.deliver_receipts(self.runner, bound)
+
+        receipts = [text for _chat, text in self.adapter.sent if "was accepted and started" in text]
+        self.assertEqual(len(receipts), 1)
+        self.assertTrue(receipts[0].startswith(f"<@{TRUSTED_ID}>\n"))
+        self.assertEqual(self.adapter.metadata[-1]["allowed_mentions"]["users"], [TRUSTED_ID])
+
+    async def test_a_still_running_dispatch_is_never_announced(self):
+        _insert(self.db_path, "f" * 32, status="running")
+        await self._register("f" * 32, origin=MENTION_ORIGIN)
+        self.registry.update("f" * 32, status="running", answer="working on it")
+
+        await self.notifier.reconcile(self.runner)
+
+        self.assertEqual(self.adapter.sent, [])
+        self.assertEqual(len(self.registry.pending_watches()), 1)
+
+    async def test_no_registration_and_a_running_dispatch_send_nothing(self):
+        _insert(self.db_path, "0" * 32, status="running")
+
+        await self.notifier.reconcile(self.runner)
+
+        self.assertEqual(self.adapter.sent, [])
+        self.assertEqual(self.registry.pending_watches(), [])
+
+    async def test_a_discord_watch_without_a_snowflake_user_id_gets_no_mention(self):
+        _insert(self.db_path, "g" * 32, status="running")
+        await self._register("g" * 32)  # ORIGIN's "u-1" is not a Discord user id
+        self.registry.update("g" * 32, status="completed", answer="Outcome: success")
+
+        await self.notifier.reconcile(self.runner)
+
+        _chat, text = self.adapter.sent[0]
+        self.assertNotIn("<@", text)
+        # Still restricted: nothing that rides along may ping a user either.
+        self.assertEqual(self.adapter.metadata, [{"allowed_mentions": {
+            "users": [], "roles": [], "everyone": False, "replied_user": False}}])
+
+    async def test_a_non_discord_origin_yields_no_mention_and_no_restriction(self):
+        _insert(self.db_path, "h" * 32, status="running")
+        await self._register("h" * 32, origin={**ORIGIN, "platform": "slack"},
+                             thread_key="slack|chan-1||u-1")
+        self.registry.update("h" * 32, status="completed", answer="Outcome: success")
+
+        await self.notifier.reconcile(self.runner)
+
+        _chat, text = self.adapter.sent[0]
+        self.assertNotIn("<@", text)
+        self.assertEqual(self.adapter.metadata, [None])
