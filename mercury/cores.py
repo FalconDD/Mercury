@@ -250,24 +250,42 @@ class CoreDirectory:
                 f"(docs/mercury/CORES.md).",
             )
 
-    def _eligible(self, scope, card, runtimes=None):
+    def _eligibility(self, scope, card, runtimes=None):
+        """Whether *card* is selectable for *scope*, and why not when it is not.
+
+        This is the single place the per-scope contract lives: ``_eligible`` is
+        its boolean half, and the reason is the operator-facing half the
+        dashboard shows for a registry card a scope cannot use, so a provider
+        restriction (e.g. a ChatGPT-plan card) reads as itself instead of a bare
+        "unavailable".
+        """
         if scope == "conversation":
-            return bool(card.get("endpoint") and card.get("model")
-                        and card.get("provider") == "openai-compatible")
+            provider = card.get("provider")
+            if provider != "openai-compatible":
+                return False, f"provider {provider or 'unknown'} is not an OpenAI-compatible chat card"
+            if not (card.get("endpoint") and card.get("model")):
+                return False, "has no saved connection and model"
+            return True, None
         if scope == "local":
             cli = card.get("cli")
             if not cli:
-                return False
-            if card.get("provider") not in ("configured", "openai-compatible"):
-                return False
+                return False, "has no CLI runtime"
+            provider = card.get("provider")
+            if provider not in ("configured", "openai-compatible"):
+                return False, f"provider {provider or 'unknown'} is not available for the local core"
             if runtimes is not None:
                 ids = {str(r.get("id")) for r in runtimes}
                 if ids and str(cli) not in ids:
-                    return False
-            return True
+                    return False, f"runtime {cli} is not available on the personal host"
+            return True, None
         if scope == "worker":
-            return bool(card.get("model") or card.get("runtimeId") or card.get("endpoint"))
-        return False
+            if not (card.get("model") or card.get("runtimeId") or card.get("endpoint")):
+                return False, "has no model, runtime or connection"
+            return True, None
+        return False, f"unsupported scope {scope}"
+
+    def _eligible(self, scope, card, runtimes=None):
+        return self._eligibility(scope, card, runtimes)[0]
 
     def cards(self, scope):
         self._host(scope)
@@ -379,8 +397,14 @@ class CoreDirectory:
         for scope in SCOPES:
             source_cards = worker_cards if scope == "worker" else registry_cards
             source_available = (not worker_error) if scope == "worker" else (not registry_error)
-            eligible = [card_snapshot(dict(card), labels[scope]) for card in source_cards
-                        if self._eligible(scope, card, runtimes)]
+            eligible, excluded = [], []
+            for card in source_cards:
+                ok, reason = self._eligibility(scope, card, runtimes)
+                if ok:
+                    eligible.append(card_snapshot(dict(card), labels[scope]))
+                else:
+                    excluded.append({"id": card.get("id"), "name": card.get("name"),
+                                     "reason": reason, "registry": labels[scope]})
             record = selections.get(scope)
             chosen = None
             valid = False
@@ -394,6 +418,7 @@ class CoreDirectory:
                 "available": source_available,
                 "execution_available": (scope == "worker") or out["personal_available"],
                 "cards": [_card_view(c) for c in eligible],
+                "excluded": excluded,
                 "selected": {**_card_view(chosen), "id": chosen.get("id"), "name": chosen.get("name"),
                              "valid": valid} if chosen else None,
                 "selected_id": record.get("core_id") if record else None,
@@ -422,7 +447,9 @@ def format_cores(summary, max_chars=1900):
         for card in info.get("cards", []):
             prefix = "* " if selected and card.get("id") == selected.get("id") else "  - "
             lines.append(prefix + card_line(card))
-        if not info.get("cards"):
+        for card in info.get("excluded", []):
+            lines.append(f"  - {card.get('name')} — not offered here: {card.get('reason')}")
+        if not info.get("cards") and not info.get("excluded"):
             lines.append("  (no eligible cards in the registry)")
     lines.append(f"Worker Control Room: {worker_state}")
     winfo = summary["scopes"]["worker"]

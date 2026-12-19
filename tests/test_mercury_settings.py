@@ -155,6 +155,21 @@ class SettingsRouteTest(unittest.TestCase):
         self.assertNotIn("worker_available", body)
         self.assertEqual(body["registry_id"], "main")
 
+    def test_cores_names_why_a_card_is_excluded_per_scope(self):
+        status, body = self.client.request("GET", "/settings/cores", headers={"Cookie": self.cookie})
+        self.assertEqual(status, 200)
+        local_excluded = {row["id"]: row for row in body["scopes"]["local"]["excluded"]}
+        self.assertIn(INELIGIBLE, local_excluded)
+        self.assertIn("runtime missing", local_excluded[INELIGIBLE]["reason"])
+        # A subscription card is excluded from chat with the provider named, so
+        # the dashboard shows the restriction rather than a bare "unavailable".
+        self.directory.registry.cards.append(
+            card("5" * 32, "Astra", endpoint=None, model="gpt-plan", cli="codex", provider="chatgpt-plan"))
+        status, body = self.client.request("GET", "/settings/cores", headers={"Cookie": self.cookie})
+        self.assertEqual(status, 200)
+        conv_excluded = {row["id"]: row for row in body["scopes"]["conversation"]["excluded"]}
+        self.assertIn("chatgpt-plan", conv_excluded["5" * 32]["reason"])
+
     def test_unreachable_registry_is_a_clear_503(self):
         self.directory.registry.down = True
         status, body = self.client.request("GET", "/settings/cores", headers={"Cookie": self.cookie})

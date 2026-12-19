@@ -102,6 +102,25 @@ class CoreDirectoryTests(unittest.TestCase):
         self.assertIn("Worker B", text)
         self.assertIn("No automatic routing", text)
 
+    def test_ineligible_registry_cards_are_reported_with_a_reason_per_scope(self):
+        # A subscription card the registry lists but a scope cannot use: it is
+        # named under "excluded" with the provider reason instead of vanishing,
+        # and never appears among the selectable cards.
+        self.registry.cards.append(
+            card("p-plan", "Astra", endpoint=None, model="gpt-plan", cli="codex", provider="chatgpt-plan"))
+        summary = self.directory.summary()
+        conv = summary["scopes"]["conversation"]
+        self.assertNotIn("p-plan", [c["id"] for c in conv["cards"]])
+        conv_excluded = {row["id"]: row for row in conv["excluded"]}
+        self.assertIn("p-plan", conv_excluded)
+        self.assertIn("chatgpt-plan", conv_excluded["p-plan"]["reason"])
+        local_excluded = {row["id"]: row for row in summary["scopes"]["local"]["excluded"]}
+        self.assertIn("chatgpt-plan", local_excluded["p-plan"]["reason"])
+        # A card the scope cannot use for another reason names that reason too.
+        self.assertIn("p-unusable", local_excluded)
+        self.assertIn("runtime missing", local_excluded["p-unusable"]["reason"])
+        self.assertIn("Astra", format_cores(summary))
+
     def test_explicit_selection_is_required_and_switches_without_mind_change(self):
         with self.assertRaises(ControlRoomError) as missing:
             self.directory.resolve_selected("conversation")
