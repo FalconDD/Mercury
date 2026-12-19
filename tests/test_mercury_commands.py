@@ -9,11 +9,12 @@ from mercury.gateway import handle_mercury_inbound, _parse_command
 
 _REQUIRED = object()
 _EXPECTED_NAMES = ("core", "cores", "skills", "skill", "status",
-                   "steer", "cancel", "answer", "grant", "ripcord", "approve", "deny")
+                   "steer", "cancel", "answer", "grant", "ripcord", "yolo", "approve", "deny")
 # One sample value per spec arg so every template renders into a real command string.
 _SAMPLE_ARGS = {"args": "conversation Mercury DeepSeek", "filter": "probe",
                 "name": "probe-skill", "request": "apply it", "message": "be brief",
-                "decision": "d-1", "text": "yes", "workspace": "off", "mode": "read"}
+                "decision": "d-1", "text": "yes", "workspace": "off", "mode": "read",
+                "action": "status"}
 
 
 class CommandSpecTests(unittest.TestCase):

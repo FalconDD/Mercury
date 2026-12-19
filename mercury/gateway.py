@@ -665,8 +665,47 @@ async def _chat_command(runner, event, source, command, args):
             return f"Conversation {command} failed: {error}"
     if command == "ripcord":
         return "No active local task."
+    if command == "yolo":
+        if not _conversation_runtime_enabled():
+            return "The conversation runtime is disabled."
+        return await _yolo_command(runner, source, args)
     return ("That command isn't available in Mercury chat. Available: /status, /cancel, /steer, "
-            "/answer, /approve, /deny, /grant, /ripcord, /core, /cores, /skills, /skill.")
+            "/answer, /approve, /deny, /grant, /ripcord, /yolo, /core, /cores, /skills, /skill.")
+
+
+async def _yolo_command(runner, source, args):
+    """Handle /yolo outside the conversation queue: it is an operator toggle, not a turn."""
+    from .yolo import YoloStore, describe, operator_key
+    store = YoloStore(_config()["state_db"])
+    operator = operator_key(_thread_key(source))
+    action = str(args or "").strip().lower()
+    if action in ("", "status"):
+        return describe(store.state(operator))
+    if action == "off":
+        store.disable(operator)
+        return "YOLO mode is off. Conversation tool requests will ask for approval again."
+    if action == "confirm":
+        return describe(store.enable(operator)) + " It now auto-approves tool requests."
+    if action == "on":
+        adapter = runner._delivery_adapter_for(source)
+        supports = getattr(adapter, "supports_conversation_approval_buttons", None)
+        if adapter is not None and supports is not None and supports():
+            try:
+                result = await adapter.send_conversation_approval(
+                    source.chat_id, thread_key=_thread_key(source),
+                    text=("YOLO mode auto-approves this conversation's tool requests for 3 hours "
+                          "without asking. Enable it?"),
+                    actions=(("Enable YOLO", "yolo_enable", "success"),
+                             ("Cancel", "cancel", "secondary")),
+                    metadata={"thread_id": source.thread_id} if getattr(source, "thread_id", None) else None)
+            except Exception:
+                logger.exception("Mercury YOLO confirmation card failed")
+                result = None
+            if getattr(result, "success", False):
+                return None  # the card is the prompt
+        return ("YOLO mode is not enabled. Reply /yolo confirm to enable it for 3 hours, or ignore "
+                "this message.")
+    return "Usage: /yolo [on|confirm|off]"
 
 
 def _chat_error_reply(error):

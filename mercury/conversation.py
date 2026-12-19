@@ -34,6 +34,7 @@ from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory
 from .notify import (bind_dispatch_origins, claim_notify_requests, notifier_for,
                      origin_from_source)
+from .yolo import YoloStore, operator_key
 
 logger = logging.getLogger(__name__)
 PROFILE = "conversation"
@@ -50,6 +51,14 @@ _HEX_ID = re.compile(r"[a-f0-9]{32}")
 APPROVAL_STATUS = "approval"
 APPROVAL_EVENT = "approval"
 APPROVAL_RESOLVED_EVENT = "approvalResolved"
+# The card's buttons: Mercury resolves them itself (never the gateway approval queue), so the
+# labels and the action keys are Mercury's own, and the styles are the adapter-neutral vocabulary.
+APPROVAL_ACTIONS = (("Approve", "approve", "success"), ("Deny", "deny", "danger"))
+YOLO_WARNING_ACTIONS = (("Continue", "yolo_continue", "success"),
+                        ("Disable YOLO", "yolo_disable", "danger"))
+# A host ``detail`` longer than this is posted as its own message ahead of the card, so a full
+# command or patch is never silently truncated by the card's size cap.
+DETAIL_INLINE_LIMIT = 1500
 
 
 def _now():
@@ -79,6 +88,21 @@ def _pending_approvals(raw):
                         "kind": str(item.get("kind") or ""),
                         "detail": str(item.get("detail") or "")})
     return out
+
+
+def drop_pending_approval(store, thread_key, request_id):
+    """Remove one answered request from a conversation row's stored set and settle its state.
+
+    Shared with the out-of-band button resolver (``mercury.buttons``), which answers a request from
+    a Discord press without a live service instance.
+    """
+    row = store.get(thread_key) or {}
+    pending = [item for item in _pending_approvals(row.get("pending_approvals"))
+               if item["requestId"] != request_id]
+    store.update(
+        thread_key,
+        pending_approvals=json.dumps(pending, ensure_ascii=False) if pending else None,
+        state="awaiting_approval" if pending else "watching")
 
 
 def _event_cursor(page):
@@ -314,6 +338,7 @@ class ConversationService:
     def __init__(self, config=None, client=None, cores=None, *, poll_interval=1.0):
         self.config = config or load_config()
         self.store = ConversationStore(self.config["state_db"])
+        self.yolo = YoloStore(self.config["state_db"])
         self.client = client or ControlRoomClient(self.config["personal_root"],
                                                   port=self.config["personal_port"])
         self.cores = cores or CoreDirectory(config=self.config, personal=self.client)
@@ -585,13 +610,7 @@ class ConversationService:
 
     def _drop_pending_approval(self, thread_key, request_id):
         """Remove one answered request from the stored set and settle the turn's state."""
-        row = self.store.get(thread_key) or {}
-        pending = [item for item in _pending_approvals(row.get("pending_approvals"))
-                   if item["requestId"] != request_id]
-        self.store.update(
-            thread_key,
-            pending_approvals=json.dumps(pending, ensure_ascii=False) if pending else None,
-            state="awaiting_approval" if pending else "watching")
+        drop_pending_approval(self.store, thread_key, request_id)
 
     # -- following the host-owned chain ------------------------------------------
     def _read_chain(self, mind_id, conversation_id, head):
@@ -765,17 +784,24 @@ class ConversationService:
             state="awaiting_approval" if pending else "watching")
         # Marked announced before the send, exactly as the decision announcement is: a request is
         # surfaced at most once, never a duplicate on a later poll.
+        operator = operator_key(thread_key)
+        eligible = self.yolo.eligible(operator)
         for item in fresh:
-            await self._announce_approval(runner, source, thread_key, row, item)
+            if eligible:
+                # The operator opted in and is inside the confirmation window: answer on their
+                # behalf without a prompt. A failure falls back to the ordinary card below, so an
+                # unanswered request is never silently dropped.
+                if await self._auto_approve(thread_key, row, item):
+                    continue
+                await self._announce_approval(runner, source, thread_key, row, item)
+            elif (self.yolo.state(operator) or {}).get("enabled"):
+                await self._warn_yolo(runner, source, thread_key, row, item, operator)
+            else:
+                await self._announce_approval(runner, source, thread_key, row, item)
         return self.store.get(thread_key) or row
 
-    async def _announce_approval(self, runner, source, thread_key, row, approval):
-        """Surface one fresh native approval with the exact id /approve and /deny address.
-
-        The requestId is the host's own identity for the pause, so it is named verbatim; the
-        host's ``detail`` is quoted unedited, never paraphrased. When several requests are pending
-        the usage line names this one, because the bare command would be ambiguous.
-        """
+    def _approval_lines(self, thread_key, approval):
+        """The shared header/detail lines for an approval prompt (usage line left to the caller)."""
         request_id = approval["requestId"]
         several = len(_pending_approvals((self.store.get(thread_key) or {}).get("pending_approvals"))) > 1
         lines = ["The conversation turn is waiting for your approval.",
@@ -785,12 +811,111 @@ class ConversationService:
         if approval.get("detail"):
             lines.append("Detail (verbatim, as Control Room recorded it):")
             lines.append(approval["detail"])
+        return lines, several
+
+    async def _announce_approval(self, runner, source, thread_key, row, approval):
+        """Surface one fresh native approval with the exact id /approve and /deny address.
+
+        The requestId is the host's own identity for the pause, so it is named verbatim; the
+        host's ``detail`` is quoted unedited, never paraphrased. When several requests are pending
+        the usage line names this one, because the bare command would be ambiguous. A button
+        adapter gets the actionable card; otherwise the plain-text prompt is the fallback.
+        """
+        request_id = approval["requestId"]
+        lines, several = self._approval_lines(thread_key, approval)
         lines.append(f"Use /approve {request_id} or /deny {request_id}." if several
                      else "Use /approve or /deny.")
+        text = "\n".join(lines)
+        if await self._send_approval_card(runner, source, thread_key, row, approval, text,
+                                          APPROVAL_ACTIONS):
+            return
+        try:
+            await self._send(runner, source, text, reply_to=row.get("message_id"))
+        except Exception:
+            logger.exception("Mercury conversation approval announcement failed")
+
+    async def _send_approval_card(self, runner, source, thread_key, row, approval, text, actions):
+        """Send the actionable card when the adapter renders one; False to fall back to text.
+
+        A ``detail`` longer than the card can hold is posted as its own message first, so the full
+        command or patch is never silently truncated.
+        """
+        adapter = runner._delivery_adapter_for(source)
+        supports = getattr(adapter, "supports_conversation_approval_buttons", None)
+        if adapter is None or supports is None or not supports():
+            return False
+        detail = str(approval.get("detail") or "")
+        card_text = text
+        if detail and len(detail) > DETAIL_INLINE_LIMIT:
+            posted = await self._send(
+                runner, source,
+                f"Approval request {approval['requestId']} detail (verbatim, as Control Room "
+                f"recorded it):\n{detail}",
+                reply_to=row.get("message_id"))
+            if posted:
+                card_text = text.replace(detail, "(the full detail was posted above)")
+        metadata = {"thread_id": source.thread_id} if getattr(source, "thread_id", None) else None
+        session_id = str(row.get("event_session") or row.get("session_id") or "")
+        try:
+            result = await adapter.send_conversation_approval(
+                source.chat_id, thread_key=thread_key, text=card_text, actions=actions,
+                request_id=approval.get("requestId"), session_id=session_id,
+                kind=approval.get("kind"), detail=detail, metadata=metadata)
+        except Exception:
+            logger.exception("Mercury conversation approval card failed")
+            return False
+        return bool(getattr(result, "success", False))
+
+    async def _auto_approve(self, thread_key, row, approval):
+        """Approve one request on the operator's behalf (YOLO). True when it is no longer pending."""
+        request_id = approval["requestId"]
+        session_id = str(row.get("event_session") or row.get("session_id") or "")
+        try:
+            await asyncio.to_thread(
+                self.client.native_decide, self._mind_id(), session_id, request_id, "approve")
+        except ControlRoomError as error:
+            if error.status == 400:
+                self._drop_pending_approval(thread_key, request_id)
+                return True
+            logger.warning("Mercury YOLO auto-approval failed for %s: %s", request_id, error)
+            return False
+        except (OSError, RuntimeError, ValueError):
+            logger.exception("Mercury YOLO auto-approval failed for %s", request_id)
+            return False
+        self._drop_pending_approval(thread_key, request_id)
+        return True
+
+    async def _warn_yolo(self, runner, source, thread_key, row, item, operator):
+        """Surface the once-per-request YOLO reconfirmation card; approve nothing without an answer.
+
+        The request is marked announced by the caller and warned here, so a later poll never warns
+        it again — no answer means no approval and no repeat prompt. The card's Continue renews the
+        toggle and approves this request; Disable YOLO disables the toggle and re-announces the
+        still-pending request as an ordinary approval.
+        """
+        request_id = item["requestId"]
+        if self.yolo.was_warned(operator, request_id):
+            return
+        self.yolo.mark_warned(operator, request_id)
+        lines, several = self._approval_lines(thread_key, item)
+        lines.append("YOLO mode is still enabled, but its 3-hour confirmation window has passed, so "
+                     "it is no longer auto-approving.")
+        lines.append("Continue without individual tool approvals? Continuing renews YOLO for another "
+                     "3 hours and approves this request.")
+        card_text = "\n".join(lines)
+        if await self._send_approval_card(runner, source, thread_key, row, item, card_text,
+                                          YOLO_WARNING_ACTIONS):
+            return
+        # No card: fall back to the plain approval prompt so the request can still be answered, and
+        # name the commands that renew or disable the stale toggle.
+        lines[-1] = (f"Use /approve {request_id} or /deny {request_id} to answer this request, "
+                     "/yolo confirm to renew YOLO, or /yolo off to disable it." if several else
+                     "Use /approve or /deny to answer this request, /yolo confirm to renew YOLO, "
+                     "or /yolo off to disable it.")
         try:
             await self._send(runner, source, "\n".join(lines), reply_to=row.get("message_id"))
         except Exception:
-            logger.exception("Mercury conversation approval announcement failed")
+            logger.exception("Mercury YOLO reconfirmation announcement failed")
 
     async def _announce_decision(self, runner, source, thread_key, row, pending):
         if row.get("decision_notified"):

@@ -324,7 +324,7 @@ def _ensure_discord_mock() -> None:
         green=1, grey=2, blurple=2, red=3,
     )
     discord_mod.Color = SimpleNamespace(
-        orange=lambda: 1, green=lambda: 2, blue=lambda: 3,
+        orange=lambda: 1, green=lambda: 2, blue=lambda: 3, blurple=lambda: 8,
         red=lambda: 4, purple=lambda: 5, greyple=lambda: 6,
         gold=lambda: 7,
     )

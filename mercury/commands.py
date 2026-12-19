@@ -46,6 +46,9 @@ def mercury_command_specs(required):
           ("mode", str, "", "read or write (default read)", None)),
          "/grant {workspace} {mode}", None),
         ("ripcord", "Ripcord the active Mercury local task, keeping its work.", (), "/ripcord", None),
+        ("yolo", "Operator toggle: auto-approve conversation tool requests for 3 hours.",
+         (("action", str, "", "on, confirm, or off (blank reports the state)", None),),
+         "/yolo {action}", None),
         ("approve", "Approve the pending Mercury local-task request.", (), "/approve", None),
         ("deny", "Deny the pending Mercury local-task request.", (), "/deny", None),
     )

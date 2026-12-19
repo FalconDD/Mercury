@@ -21,11 +21,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mercury import identity, proxy
 from mercury.control_room import ControlRoomError
 from mercury.conversation import (
-    HOST_OWNER, PROFILE, ConversationService, ConversationStore)
+    APPROVAL_ACTIONS, DETAIL_INLINE_LIMIT, HOST_OWNER, PROFILE, YOLO_WARNING_ACTIONS,
+    ConversationService, ConversationStore)
 from mercury.gateway import (CONVERSATION_RUNTIME_ENV, _thread_key,
                              handle_mercury_inbound)
 from mercury.local_tasks import LocalStore
 from mercury.proxy import Dispatches
+from mercury.yolo import CONFIRMATION_WINDOW, operator_key
 
 RECALL = "a" * 32
 DECISION = "d" * 32
@@ -126,6 +128,27 @@ class Adapter:
     async def send(self, chat_id, content, reply_to=None, metadata=None, **kwargs):
         self.sent.append((chat_id, content, reply_to))
         return SimpleNamespace(success=True, message_id="sent", error=None)
+
+
+class CardAdapter(Adapter):
+    """An adapter that renders Mercury's operator cards, recording every card and text send."""
+
+    def __init__(self, *, card_success=True):
+        super().__init__()
+        self.cards = []
+        self.card_success = card_success
+
+    def supports_conversation_approval_buttons(self):
+        return True
+
+    async def send_conversation_approval(self, chat_id, *, thread_key, text, actions,
+                                         request_id=None, session_id=None, kind=None,
+                                         detail=None, metadata=None):
+        self.cards.append({"chat_id": chat_id, "thread_key": thread_key, "text": text,
+                           "actions": tuple(actions), "request_id": request_id,
+                           "session_id": session_id, "kind": kind, "detail": detail,
+                           "metadata": metadata})
+        return SimpleNamespace(success=self.card_success, message_id="card", error=None)
 
 
 class Runner:
@@ -786,6 +809,93 @@ class IdentityBoundTurnTests(unittest.IsolatedAsyncioTestCase):
         receipts = [text for _chat, text, _reply in adapter.sent if "was accepted and started" in text]
         self.assertEqual(len(receipts), 1)
         self.assertIn("d-settled", receipts[0])
+
+
+class ConversationApprovalCardTests(unittest.IsolatedAsyncioTestCase):
+    """The actionable card path: an adapter that renders Mercury's own buttons gets the card, and
+    the plain-text ``/approve`` prompt is the fallback whenever the card cannot be sent."""
+
+    def _raise(self, service, host, *, request_ids=(APPROVAL,), detail=None):
+        host.events = [{"type": "approval", "cursor": index + 1, "requestId": request_id,
+                        "kind": "shell",
+                        "detail": detail if detail is not None else f"run {request_id}"}
+                       for index, request_id in enumerate(request_ids)]
+        host.event_status = "approval"
+        host.turns = {"t1": {"id": "t1", "terminal": False}}
+        service.start_turn("thread", "question", message_id="m-1")
+
+    async def test_an_approval_sends_the_card_and_not_the_text_prompt(self):
+        service, host, _ = make_service(self)
+        self._raise(service, host)
+        adapter = CardAdapter()
+
+        await service.poll_once(Runner(adapter), source(), "thread")
+
+        self.assertEqual(len(adapter.cards), 1)
+        card = adapter.cards[0]
+        self.assertEqual(card["chat_id"], "chan-1")
+        self.assertEqual(card["thread_key"], "thread")
+        self.assertEqual(card["actions"], APPROVAL_ACTIONS)
+        self.assertEqual(card["request_id"], APPROVAL)
+        self.assertEqual(card["session_id"], "t1")
+        self.assertEqual(card["kind"], "shell")
+        self.assertIn(f"Approval request: {APPROVAL}", card["text"])
+        self.assertEqual(adapter.sent, [])  # never a duplicate text prompt
+
+    async def test_a_card_that_cannot_be_sent_falls_back_to_the_text_prompt(self):
+        service, host, _ = make_service(self)
+        self._raise(service, host)
+        adapter = CardAdapter(card_success=False)
+
+        await service.poll_once(Runner(adapter), source(), "thread")
+
+        self.assertEqual(len(adapter.cards), 1)
+        self.assertEqual(len(adapter.sent), 1)
+        self.assertIn("Use /approve or /deny.", adapter.sent[0][1])
+
+    async def test_a_long_detail_is_posted_verbatim_before_the_card(self):
+        service, host, _ = make_service(self)
+        long_detail = "x" * (DETAIL_INLINE_LIMIT + 50)
+        self._raise(service, host, detail=long_detail)
+        adapter = CardAdapter()
+
+        await service.poll_once(Runner(adapter), source(), "thread")
+
+        self.assertEqual(len(adapter.sent), 1)
+        self.assertIn(long_detail, adapter.sent[0][1])  # the full detail went out unedited
+        self.assertEqual(len(adapter.cards), 1)
+        self.assertNotIn(long_detail, adapter.cards[0]["text"])
+        self.assertIn("(the full detail was posted above)", adapter.cards[0]["text"])
+        self.assertEqual(adapter.cards[0]["detail"], long_detail)
+
+    async def test_a_stale_toggle_reconfirms_with_the_warning_actions(self):
+        service, host, _ = make_service(self)
+        operator = operator_key("thread")
+        service.yolo.enable(operator)
+        confirmed = service.yolo.state(operator)["confirmed_at"]
+        self._raise(service, host)
+        adapter = CardAdapter()
+
+        with patch("mercury.yolo.time.time", return_value=confirmed + CONFIRMATION_WINDOW + 1):
+            await service.poll_once(Runner(adapter), source(), "thread")
+
+        self.assertEqual(len(adapter.cards), 1)
+        self.assertEqual(adapter.cards[0]["actions"], YOLO_WARNING_ACTIONS)
+        self.assertIn("confirmation window has passed", adapter.cards[0]["text"])
+        self.assertEqual(host.decisions, [])
+
+    async def test_a_request_the_host_already_dropped_settles_silently(self):
+        service, host, _ = make_service(self)
+        service.yolo.enable(operator_key("thread"))
+        self._raise(service, host)
+        host.decide_error = ControlRoomError(400, "that request is no longer pending")
+        adapter = CardAdapter()
+
+        await service.poll_once(Runner(adapter), source(), "thread")
+
+        self.assertEqual(adapter.cards, [])  # a gone request is not announced as a prompt
+        self.assertEqual(adapter.sent, [])
+        self.assertIsNone(service.store.get("thread")["pending_approvals"])
 
 
 if __name__ == "__main__":
