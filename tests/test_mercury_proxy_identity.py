@@ -200,6 +200,24 @@ class RouteClaimVerificationTest(_IdentityStackTestCase):
             _identity_headers(registry="main", endpoint="a" * 32), key=BEARER)
         self.assertEqual(admission.route, ("main", "a" * 32))
 
+    def test_the_wire_vector_matches_control_room(self):
+        """The exact canonical string and signature Control Room signs for identity v2.
+
+        Control Room asserts this same vector in
+        ``personal/tests/test_conversation_identity.py``, so a drift on either side
+        fails its own suite instead of surfacing as a 401 on a live turn.
+        """
+        mycelium, conversation = "a" * 32, "b" * 32
+        endpoint = "4da6b7c3c9d84b1e8b0a2c5d7e9f1a3b"
+        self.assertEqual(
+            identity.canonical(mycelium, conversation, "turn-1", "1700000000", "main", endpoint),
+            "control-room-identity:2:"
+            f"{mycelium}:{conversation}:turn-1:1700000000:main:{endpoint}")
+        self.assertEqual(
+            identity.sign("synthetic-endpoint-bearer", mycelium, conversation, "turn-1",
+                          "1700000000", "main", endpoint),
+            "1bc0f797978957eb51d05e62810ca76c1e50c32b51c75da64acd93339f548764")
+
 
 class CoreRouteExecutionTest(_IdentityStackTestCase):
     """A verified route resolves from its registry's store and posts only there."""
