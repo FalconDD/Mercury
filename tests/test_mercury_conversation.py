@@ -1,0 +1,519 @@
+"""Ordinary Mercury chat on Control Room's native ``conversation`` profile.
+
+The contracts here are the ones the conversation runtime must keep to be a
+drop-in replacement for the simple-chat path: a start that names its profile,
+core, mind and recall; a grant the host must still confirm; one delivery per
+answer however often the chain is read; and clean command routing.
+"""
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mercury.control_room import ControlRoomError
+from mercury.conversation import (
+    HOST_OWNER, PROFILE, ConversationService, ConversationStore)
+from mercury.gateway import (CONVERSATION_RUNTIME_ENV, _thread_key,
+                             handle_mercury_inbound)
+from mercury.local_tasks import LocalStore
+from mercury.proxy import Dispatches
+
+RECALL = "a" * 32
+DECISION = "d" * 32
+
+
+class FakeCores:
+    def resolve_selected(self, scope, *, key=None):
+        assert scope == "conversation"
+        return {"id": "core-conv", "name": "Conversation Core"}
+
+
+class FakeHost:
+    """The personal Control Room: records starts and serves turns and grants."""
+
+    def __init__(self):
+        self.mind = {"id": "mind-1"}
+        self.requests = []
+        self.memory_calls = []
+        self.memories = []
+        self.start_response = {"sessionId": "t1", "turnId": "t1", "conversationId": "conv-1"}
+        self.grants = {}
+        self.turns = {}
+        self.turn_reads = []
+
+    def personal_ai(self):
+        return self.mind
+
+    def worker_memory(self, mind_id, query="", *, limit=6):
+        self.memory_calls.append((mind_id, query, limit))
+        return {"memories": [{"id": memory} for memory in self.memories]}
+
+    def turn(self, mind_id, conversation_id, turn_id, timeout=30):
+        self.turn_reads.append((conversation_id, turn_id))
+        return self.turns.get(turn_id)
+
+    def request(self, method, path, body=None, timeout=None):
+        self.requests.append((method, path, body))
+        if path.endswith("/start"):
+            return dict(self.start_response)
+        if path.endswith("/grant"):
+            conversation_id = path.split("/native/")[1].split("/")[0]
+            if method == "GET":
+                grant = self.grants.get(conversation_id)
+                return {"grant": grant} if grant else {}
+            if method == "POST":
+                grant = {"workspaceId": body["workspaceId"], "mode": body["mode"],
+                         "expiresAt": "2026-12-19T00:00:00Z"}
+                self.grants[conversation_id] = grant
+                return {"grant": grant}
+            if method == "DELETE":
+                self.grants.pop(conversation_id, None)
+                return {"status": "revoked"}
+        if path.endswith("/steer"):
+            return {"status": "running"}
+        if path.endswith("/cancel"):
+            return {"status": "cancelling"}
+        if path.endswith("/answer"):
+            return {"conversationId": "conv-1", "sessionId": "t2", "turnId": "t2"}
+        raise AssertionError(f"unexpected personal request {method} {path}")
+
+    def paths(self, suffix):
+        return [path for _method, path, _body in self.requests if path.endswith(suffix)]
+
+    def last(self, suffix):
+        return [row for row in self.requests if row[1].endswith(suffix)][-1]
+
+    def body(self, suffix):
+        return self.last(suffix)[2]
+
+
+class Adapter:
+    """A recording outbound adapter: no conversation, no turn, just a send."""
+
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None, **kwargs):
+        self.sent.append((chat_id, content, reply_to))
+        return SimpleNamespace(success=True, message_id="sent", error=None)
+
+
+class Runner:
+    def __init__(self, adapter):
+        self.adapter = adapter
+
+    def _delivery_adapter_for(self, source):
+        return self.adapter
+
+
+def source(chat_id="chan-1", user_id="u-1"):
+    return SimpleNamespace(platform="discord", chat_id=chat_id, thread_id=None,
+                           user_id=user_id, message_id="m-1")
+
+
+def event(text, message_id="m-1"):
+    return SimpleNamespace(text=text, media_urls=[], media_types=[], media_filenames=[],
+                           message_id=message_id)
+
+
+def make_service(test, *, memories=(), start_response=None):
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    root = Path(tmp.name)
+    config = {"state_db": str(root / "mercury.sqlite3"),
+              "personal_root": str(root / "unused"), "personal_port": 8877}
+    host = FakeHost()
+    host.memories = list(memories)
+    if start_response:
+        host.start_response = dict(start_response)
+    service = ConversationService(config=config, client=host, cores=FakeCores())
+    return service, host, config
+
+
+class StartTurnTests(unittest.TestCase):
+    def test_the_first_turn_names_its_profile_core_and_selected_recall(self):
+        service, host, _ = make_service(self, memories=[RECALL, "b" * 32, "not-a-memory"])
+        row = service.start_turn("thread", "hello", message_id="m-1")
+
+        body = host.body("/native/start")
+        self.assertEqual(body["profile"], PROFILE)
+        self.assertEqual(body["presetId"], "core-conv")
+        self.assertEqual(body["question"], "hello")
+        self.assertTrue(body["rollover"])
+        self.assertEqual(body["continuationOwner"], HOST_OWNER)
+        self.assertIsNone(body["workspaceId"])
+        self.assertNotIn("conversationId", body)
+        self.assertEqual(body["recallIds"], [RECALL, "b" * 32])
+        self.assertEqual(row["conversation_id"], "conv-1")
+        self.assertEqual(row["session_id"], "t1")
+        self.assertEqual(json.loads(row["recall_ids"]), [RECALL, "b" * 32])
+
+    def test_a_later_turn_reuses_the_conversation_and_resends_the_same_recall(self):
+        service, host, _ = make_service(self, memories=[RECALL])
+        service.start_turn("thread", "first")
+        service.start_turn("thread", "second")
+
+        body = host.body("/native/start")
+        self.assertEqual(body["conversationId"], "conv-1")
+        self.assertEqual(body["recallIds"], [RECALL])
+        self.assertEqual(len(host.memory_calls), 1)
+
+    def test_a_grant_the_host_still_confirms_scopes_the_turn(self):
+        service, host, _ = make_service(self)
+        service.start_turn("thread", "first")
+        service.store.update("thread", grant_workspace="ws-1", grant_mode="read")
+        host.grants["conv-1"] = {"workspaceId": "ws-1", "mode": "read"}
+
+        service.start_turn("thread", "second")
+
+        self.assertEqual(host.body("/native/start")["workspaceId"], "ws-1")
+
+    def test_a_revoked_grant_refuses_the_turn_without_a_null_workspace_fallback(self):
+        service, host, _ = make_service(self)
+        service.start_turn("thread", "first")
+        service.store.update("thread", grant_workspace="ws-1", grant_mode="read")
+
+        with self.assertRaises(ControlRoomError) as caught:
+            service.start_turn("thread", "second")
+
+        self.assertEqual(caught.exception.status, 403)
+        self.assertIn("revoked", str(caught.exception))
+        self.assertEqual(len(host.paths("/start")), 1)
+
+    def test_a_grant_the_host_reports_under_another_workspace_is_refused(self):
+        service, host, _ = make_service(self)
+        service.start_turn("thread", "first")
+        service.store.update("thread", grant_workspace="ws-1", grant_mode="read")
+        host.grants["conv-1"] = {"workspaceId": "ws-other", "mode": "read"}
+
+        with self.assertRaises(ControlRoomError) as caught:
+            service.start_turn("thread", "second")
+
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(len(host.paths("/start")), 1)
+
+
+class ChainDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_host_owned_chain_delivers_its_terminal_answer_once(self):
+        service, host, _ = make_service(self)
+        host.turns = {
+            "t1": {"id": "t1", "terminal": False,
+                   "continuation": {"state": "started", "owner": "host", "sessionId": "t2"}},
+            "t2": {"id": "t2", "terminal": True, "answer": "Final answer."},
+        }
+        service.start_turn("thread", "question", message_id="m-1")
+        adapter = Adapter()
+        runner = Runner(adapter)
+
+        self.assertTrue(await service.poll_once(runner, source(), "thread"))
+        self.assertEqual(adapter.sent, [("chan-1", "Final answer.", "m-1")])
+        self.assertTrue(await service.poll_once(runner, source(), "thread"))
+        self.assertEqual(len(adapter.sent), 1)
+
+        row = service.store.get("thread")
+        self.assertEqual((row["state"], row["delivered"]), ("done", 1))
+        self.assertEqual(row["session_id"], "t2")
+
+    async def test_a_checkpoint_is_announced_once_and_waits_for_an_answer(self):
+        service, host, _ = make_service(self)
+        host.turns = {"t1": {"id": "t1", "terminal": False,
+                             "pendingDecision": {"id": DECISION, "question": "Which way?"}}}
+        service.start_turn("thread", "question", message_id="m-1")
+        adapter = Adapter()
+        runner = Runner(adapter)
+
+        self.assertFalse(await service.poll_once(runner, source(), "thread"))
+        self.assertFalse(await service.poll_once(runner, source(), "thread"))
+
+        self.assertEqual(len(adapter.sent), 1)
+        self.assertIn(DECISION, adapter.sent[0][1])
+        self.assertIn("Which way?", adapter.sent[0][1])
+        row = service.store.get("thread")
+        self.assertEqual(row["state"], "awaiting_decision")
+        self.assertEqual(row["decision_notified"], 1)
+
+    async def test_an_answer_the_dead_process_never_delivered_is_resumed_once(self):
+        service, host, config = make_service(self)
+        host.turns = {"t1": {"id": "t1", "terminal": True, "answer": "Owed."}}
+        service.start_turn("thread", "question")
+
+        # No transport: the claim is restored so a later boot still delivers it.
+        self.assertFalse(await service.poll_once(Runner(None), source(), "thread"))
+        self.assertEqual(service.store.get("thread")["delivered"], 0)
+
+        revived = ConversationService(config=config, client=host, cores=FakeCores())
+        self.assertEqual(revived.store.pending_thread_keys(), ["thread"])
+        adapter = Adapter()
+        self.assertTrue(await revived.poll_once(Runner(adapter), source(), "thread"))
+        self.assertEqual([text for _c, text, _r in adapter.sent], ["Owed."])
+        self.assertEqual(revived.store.pending_thread_keys(), [])
+
+    async def test_recover_resumes_an_owed_answer_only_when_a_transport_exists(self):
+        service, host, config = make_service(self)
+        host.turns = {"t1": {"id": "t1", "terminal": True, "answer": "Owed."}}
+        service.start_turn("thread", "question")
+        await service.poll_once(Runner(None), source(), "thread")
+
+        revived = ConversationService(config=config, client=host, cores=FakeCores())
+        ensured = []
+        revived.ensure_watcher = lambda runner, src, key: ensured.append(key)
+        await revived.recover(Runner(None), lambda key: source())
+        self.assertEqual(ensured, [])
+        await revived.recover(Runner(Adapter()), lambda key: source())
+        self.assertEqual(ensured, ["thread"])
+
+    async def test_a_second_message_behind_an_owed_answer_is_queued_then_started(self):
+        service, host, _ = make_service(self)
+        host.turns = {"t1": {"id": "t1", "terminal": True, "answer": "First."}}
+        service.start_turn("thread", "first", message_id="m-1")
+        service.ensure_watcher = lambda *args, **kwargs: None
+
+        outcome = service.submit_turn("thread", "second", message_id="m-2")
+
+        self.assertTrue(outcome["queued"])
+        self.assertEqual(len(host.paths("/start")), 1)  # never overwrites the owed turn
+        adapter = Adapter()
+        runner = Runner(adapter)
+
+        self.assertTrue(await service.poll_once(runner, source(), "thread"))
+        self.assertEqual([text for _c, text, _r in adapter.sent], ["First."])
+
+        host.start_response = {"sessionId": "t2", "turnId": "t2", "conversationId": "conv-1"}
+        await service.drain_next(runner, source(), "thread")
+        self.assertEqual(host.body("/native/start")["question"], "second")
+        host.turns["t2"] = {"id": "t2", "terminal": True, "answer": "Second."}
+        self.assertTrue(await service.poll_once(runner, source(), "thread"))
+        self.assertEqual([text for _c, text, _r in adapter.sent], ["First.", "Second."])
+
+    async def test_recovery_starts_a_queued_message_when_no_turn_is_owed(self):
+        service, host, config = make_service(self)
+        service.start_turn("thread", "first")
+        service.store.update("thread", state="done", delivered=1)
+        service.store.enqueue("thread", "second", message_id="m-2")
+
+        revived = ConversationService(config=config, client=host, cores=FakeCores())
+        watched = []
+        revived.ensure_watcher = lambda runner, src, key: watched.append(key)
+        host.start_response = {"sessionId": "t9", "turnId": "t9", "conversationId": "conv-1"}
+
+        await revived.recover(Runner(Adapter()), lambda key: source())
+
+        self.assertEqual(host.body("/native/start")["question"], "second")
+        self.assertEqual(watched, ["thread"])
+
+    def test_a_settled_answer_can_never_be_claimed_twice(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = ConversationStore(Path(tmp.name) / "conversation.sqlite3")
+        store.start("thread", conversation_id="conv-1", session_id="t1", turn_id="t1",
+                    core_id="core-conv", question="q", recall_ids=[], message_id="m-1",
+                    grant_workspace=None, grant_mode=None)
+
+        self.assertTrue(store.claim_delivery("thread"))
+        self.assertFalse(store.claim_delivery("thread"))
+
+
+class CommandRoutingTests(unittest.TestCase):
+    def test_steer_goes_to_the_recorded_host_session(self):
+        service, host, _ = make_service(self)
+        service.start_turn("thread", "question")
+
+        result = service.command("steer", "be brief", "thread")
+
+        self.assertIn("Steer sent", result)
+        method, path, body = host.last("/steer")
+        self.assertEqual((method, body), ("POST", {"message": "be brief"}))
+        self.assertTrue(path.endswith("/t1/steer"))
+
+    def test_cancel_ends_the_recorded_turn(self):
+        service, host, _ = make_service(self)
+        service.start_turn("thread", "question")
+
+        result = service.command("cancel", "", "thread")
+
+        self.assertEqual(result, "Conversation turn cancelled.")
+        self.assertEqual(host.last("/cancel")[0], "POST")
+        row = service.store.get("thread")
+        self.assertEqual((row["state"], row["delivered"]), ("cancelled", 1))
+        self.assertIn("No active conversation turn", service.command("steer", "x", "thread"))
+
+    def test_answer_routes_the_decision_and_reopens_the_watch(self):
+        service, host, _ = make_service(self)
+        service.start_turn("thread", "question")
+
+        result = service.command("answer", f"{DECISION} yes please", "thread")
+
+        self.assertIn("Answer sent", result)
+        method, path, body = host.last("/answer")
+        self.assertEqual(body, {"decisionId": DECISION, "answer": "yes please"})
+        self.assertEqual(method, "POST")
+        self.assertTrue(path.endswith("/t1/answer"))
+        row = service.store.get("thread")
+        self.assertEqual((row["state"], row["delivered"]), ("watching", 0))
+        self.assertEqual(row["session_id"], "t2")
+
+    def test_answer_without_a_decision_id_is_refused_without_a_host_call(self):
+        service, host, _ = make_service(self)
+        service.start_turn("thread", "question")
+
+        result = service.command("answer", "not-a-decision-id text", "thread")
+
+        self.assertIn("Usage: /answer", result)
+        self.assertEqual(host.paths("/answer"), [])
+
+    def test_grant_records_then_off_revokes(self):
+        service, host, _ = make_service(self)
+        service.start_turn("thread", "question")
+
+        granted = service.command("grant", "ws-1 write", "thread")
+
+        self.assertIn("ws-1", granted)
+        self.assertEqual(host.last("/grant")[0], "POST")
+        self.assertEqual(host.body("/grant"), {"workspaceId": "ws-1", "mode": "write"})
+        self.assertEqual(service.store.get("thread")["grant_workspace"], "ws-1")
+
+        revoked = service.command("grant", "off", "thread")
+
+        self.assertIn("revoked", revoked)
+        self.assertEqual(host.last("/grant")[0], "DELETE")
+        self.assertIsNone(service.store.get("thread")["grant_workspace"])
+
+
+async def _noop(*args, **kwargs):
+    return None
+
+
+class RollbackFlagTests(unittest.IsolatedAsyncioTestCase):
+    def make_runner(self, conversations=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        store = LocalStore(root / "tasks.sqlite3")
+        task_service = SimpleNamespace(store=store, recover=_noop)
+
+        class Runner:
+            def __init__(self):
+                self._mercury_task_service = task_service
+                self._mercury_review_service = SimpleNamespace(
+                    pending_request=lambda text: None, pending_notice=lambda: None,
+                    recover=lambda: None)
+                self._mercury_notifier = SimpleNamespace(bind_requests=_noop)
+                self.adapter = Adapter()
+
+            def _delivery_adapter_for(self, src):
+                return self.adapter
+
+        runner = Runner()
+        if conversations is not None:
+            runner._mercury_conversation_service = conversations
+        # The host's dispatch registry is host state; the origin stamping it drives is
+        # exercised by the notification tests, not here.
+        patch("mercury.gateway.DISPATCHES", Dispatches(root / "dispatch.sqlite3")).start()
+        self.addCleanup(patch.stopall)
+        return runner
+
+    async def test_with_the_flag_off_a_chat_message_takes_the_simple_chat_path(self):
+        runner = self.make_runner()
+        with patch.dict(os.environ, {CONVERSATION_RUNTIME_ENV: ""}):
+            with patch("mercury.gateway.MercuryChat") as chat:
+                chat.return_value.send.return_value = {"reply": "Simple reply."}
+                chat.return_value.provenance_footer.return_value = ""
+                reply = await handle_mercury_inbound(runner, event("hello"), source(), False)
+
+        self.assertEqual(reply, "Simple reply.")
+        chat.return_value.send.assert_called_once()
+
+    async def test_with_the_flag_on_a_chat_message_starts_a_conversation_turn(self):
+        service, host, _ = make_service(self)
+        service.ensure_watcher = lambda *args, **kwargs: None
+        runner = self.make_runner(conversations=service)
+        with patch.dict(os.environ, {CONVERSATION_RUNTIME_ENV: "1"}):
+            with patch("mercury.gateway.MercuryChat") as chat:
+                reply = await handle_mercury_inbound(runner, event("hello"), source(), False)
+
+        self.assertIsNone(reply)  # the watcher, not this turn, sends the reply
+        chat.assert_not_called()
+        self.assertEqual(len(host.paths("/start")), 1)
+        self.assertEqual(host.body("/native/start")["profile"], PROFILE)
+
+    async def test_with_the_flag_on_a_message_behind_an_owed_answer_is_queued(self):
+        service, host, _ = make_service(self)
+        service.ensure_watcher = lambda *args, **kwargs: None
+        runner = self.make_runner(conversations=service)
+        with patch.dict(os.environ, {CONVERSATION_RUNTIME_ENV: "1"}):
+            first = await handle_mercury_inbound(runner, event("hello"), source(), False)
+            second = await handle_mercury_inbound(runner, event("second"), source(), False)
+
+        self.assertIsNone(first)
+        self.assertEqual(second, "Queued for the current conversation turn.")
+        self.assertEqual(len(host.paths("/start")), 1)
+        self.assertEqual(service.store.queued_thread_keys(), [_thread_key(source())])
+        self.assertIsNone(runner._mercury_task_service.store.queued_head(_thread_key(source())))
+
+    async def test_with_the_flag_on_a_command_routes_to_the_conversation(self):
+        service, host, _ = make_service(self)
+        service.ensure_watcher = lambda *args, **kwargs: None
+        runner = self.make_runner(conversations=service)
+        with patch.dict(os.environ, {CONVERSATION_RUNTIME_ENV: "1"}):
+            await handle_mercury_inbound(runner, event("hello"), source(), False)
+            reply = await handle_mercury_inbound(runner, event("/steer be brief"), source(), False)
+
+        self.assertIn("Steer sent", reply)
+        self.assertTrue(host.last("/steer")[1].endswith("/t1/steer"))
+
+
+class DurableIngressTests(unittest.IsolatedAsyncioTestCase):
+    def make_runner(self, conversations):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        store = LocalStore(root / "tasks.sqlite3")
+        task_service = SimpleNamespace(store=store, recover=_noop)
+
+        class Runner:
+            def __init__(self):
+                self._mercury_task_service = task_service
+                self._mercury_conversation_service = conversations
+                self._mercury_review_service = SimpleNamespace(recover=lambda: None)
+                self.adapter = Adapter()
+
+            def _delivery_adapter_for(self, src):
+                return self.adapter
+
+        patch("mercury.gateway.DISPATCHES", Dispatches(root / "dispatch.sqlite3")).start()
+        self.addCleanup(patch.stopall)
+        return Runner(), store, root
+
+    async def test_a_turn_the_host_died_inside_is_reported_not_replayed(self):
+        service, _host, _ = make_service(self)
+
+        def crash(*args, **kwargs):
+            raise asyncio.CancelledError()
+
+        service.start_turn = crash
+        runner, _store, root = self.make_runner(service)
+        src = source()
+        thread_key = _thread_key(src)
+
+        with patch.dict(os.environ, {CONVERSATION_RUNTIME_ENV: "1"}):
+            with self.assertRaises(asyncio.CancelledError):
+                await handle_mercury_inbound(runner, event("hello"), src, False)
+
+        # The dying process left the row claimed-but-unsettled: it is visible to a restart...
+        revived = LocalStore(root / "tasks.sqlite3")
+        stale = revived.started_queued(thread_key)
+        self.assertEqual(len(stale), 1)
+        self.assertEqual(stale[0]["text"], "hello")
+        # ...which reports it interrupted, and can never re-run it as fresh queued work.
+        self.assertIsNone(revived.claim_queued(thread_key))
+        self.assertIn(thread_key, revived.queued_thread_keys())
+
+
+if __name__ == "__main__":
+    unittest.main()
