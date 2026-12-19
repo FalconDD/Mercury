@@ -58,6 +58,7 @@ class FakeHost:
         self.event_reads = []
         self.decisions = []
         self.decide_error = None
+        self.decide_hook = None
 
     def personal_ai(self):
         return self.mind
@@ -70,10 +71,12 @@ class FakeHost:
         cursor = max([int(after)] + [int(item.get("cursor") or 0) for item in self.events])
         return {"events": events, "cursor": cursor, "status": self.event_status}
 
-    def native_decide(self, mind_id, session_id, request_id, decision, *, timeout=30):
+    def native_decide(self, mind_id, session_id, request_id, decision, *, approval=None, timeout=30):
+        self.decisions.append((session_id, request_id, decision, approval))
+        if self.decide_hook is not None:
+            self.decide_hook()  # a test can settle the request as the decision lands
         if self.decide_error is not None:
             raise self.decide_error
-        self.decisions.append((session_id, request_id, decision))
         return {"status": "answered"}
 
     def worker_memory(self, mind_id, query="", *, limit=6):
@@ -409,7 +412,8 @@ class NativeApprovalTests(unittest.IsolatedAsyncioTestCase):
         result = service.command("approve", "", "thread")
 
         self.assertEqual(result, f"Approval request {APPROVAL} approved.")
-        self.assertEqual(host.decisions, [("t1", APPROVAL, "approve")])
+        # The manual path names no approval source: the host applies its own "operator" default.
+        self.assertEqual(host.decisions, [("t1", APPROVAL, "approve", None)])
         row = service.store.get("thread")
         self.assertEqual(row["state"], "watching")
         self.assertIsNone(row["pending_approvals"])
@@ -422,7 +426,7 @@ class NativeApprovalTests(unittest.IsolatedAsyncioTestCase):
         result = service.command("deny", "", "thread")
 
         self.assertEqual(result, f"Approval request {APPROVAL} denied.")
-        self.assertEqual(host.decisions, [("t1", APPROVAL, "decline")])
+        self.assertEqual(host.decisions, [("t1", APPROVAL, "decline", None)])
 
     async def test_an_approval_with_nothing_pending_is_refused_without_a_host_call(self):
         service, host, _ = make_service(self)
@@ -451,19 +455,35 @@ class NativeApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.decisions, [])
         self.assertEqual(service.command("approve", APPROVAL_TWO, "thread"),
                          f"Approval request {APPROVAL_TWO} approved.")
-        self.assertEqual(host.decisions, [("t1", APPROVAL_TWO, "approve")])
+        self.assertEqual(host.decisions, [("t1", APPROVAL_TWO, "approve", None)])
 
-    async def test_a_stale_request_id_is_dropped_with_an_honest_refusal(self):
+    async def test_a_refusal_for_a_settled_request_is_dropped_honestly(self):
         service, host, _ = make_service(self)
         self._raise(service, host)
         await service.poll_once(Runner(Adapter()), source(), "thread")
+        # The host settles the request out from under us; a decision now is refused, and the
+        # refusal is verified against the host's own (now empty) page before anything is dropped.
+        host.events = []
+        host.event_status = "watching"
         host.decide_error = ControlRoomError(400, "that request is no longer pending")
 
         result = service.command("approve", "", "thread")
 
-        self.assertIn("no longer pending", result)
+        self.assertIn("no longer pending on the host", result)
         self.assertNotIn("approved", result)
         self.assertIsNone(service.store.get("thread")["pending_approvals"])
+
+    async def test_a_refusal_for_a_still_pending_request_keeps_it(self):
+        service, host, _ = make_service(self)
+        self._raise(service, host)
+        await service.poll_once(Runner(Adapter()), source(), "thread")
+        host.decide_error = ControlRoomError(400, "the decision could not be read")
+
+        result = service.command("approve", "", "thread")
+
+        # A refusal never claims the request settled: the host still holds it, so it stays pending.
+        self.assertIn("still pending on the host", result)
+        self.assertIsNotNone(service.store.get("thread")["pending_approvals"])
 
     async def test_a_resolved_event_drops_the_request_without_re_announcing_it(self):
         service, host, _ = make_service(self)
@@ -817,7 +837,7 @@ class ConversationApprovalCardTests(unittest.IsolatedAsyncioTestCase):
 
     def _raise(self, service, host, *, request_ids=(APPROVAL,), detail=None):
         host.events = [{"type": "approval", "cursor": index + 1, "requestId": request_id,
-                        "kind": "shell",
+                        "kind": "shell", "autoApprovable": True,
                         "detail": detail if detail is not None else f"run {request_id}"}
                        for index, request_id in enumerate(request_ids)]
         host.event_status = "approval"
@@ -888,6 +908,10 @@ class ConversationApprovalCardTests(unittest.IsolatedAsyncioTestCase):
         service, host, _ = make_service(self)
         service.yolo.enable(operator_key("thread"))
         self._raise(service, host)
+        # The host consumes the request as the decision lands: the follow-up read shows it gone, so
+        # the auto path's refusal is verified as settled rather than announced as a prompt.
+        host.decide_hook = lambda: (setattr(host, "events", []),
+                                    setattr(host, "event_status", "watching"))
         host.decide_error = ControlRoomError(400, "that request is no longer pending")
         adapter = CardAdapter()
 

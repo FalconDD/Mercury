@@ -123,6 +123,46 @@ either installation.
   semantics; do not introduce a rolling transcript window or injection.
 - `_record_memory` calls `Conversations.record_exchange` when remember is on.
 
+### Native approvals and the operator YOLO window
+
+Read at Control Room `f2827a2`: the native approval contract a conversation turn
+is answered through, and what Mercury must (and must not) do with it.
+
+- Approval events are served by `GET /api/mycelia/<mind>/native/<sessionId>/events`
+  (one page; `after` is the exclusive cursor). Each `type="approval"` event
+  carries `autoApprovable`, the host's own strict boolean policy verdict
+  (`AUTO_APPROVABLE_METHODS` minus `grantRoot`/`networkApprovalContext`). Only a
+  host-sent `true` is auto-approvable: a missing (legacy host), `false`,
+  malformed or unknown value is a **mandatory human confirmation**.
+- `POST /api/mycelia/<mind>/native/<sessionId>/decide` answers one request with
+  `{requestId, decision}`, plus an optional `approval` field naming who answered
+  (`f2827a2`). Omitted `approval` takes the host's `"operator"` default — the
+  authenticated manual path, and the only form a host predating the field
+  accepts, because the host rejects unexpected JSON fields. `approval="auto"`
+  is the operator-scoped YOLO window acting on its own, and the host refuses it
+  for any request it did not mark auto-approvable.
+- A refused decision returns a bare HTTP 400 that does **not** say whether the
+  request was consumed or is still pending. Neither Mercury caller may assume a
+  refusal settled anything: the host's own event log is the authority
+  (`conversation.host_request_resolved`), and only a request the host no longer
+  holds is dropped.
+
+Mercury obligations (this integration):
+
+- Preserve `autoApprovable` (normalised to a strict bool) on the pending
+  approvals it stores, so a later poll or the out-of-band button resolver reads
+  the same verdict.
+- Auto-approve only when the operator YOLO toggle is *eligible* **and** the host
+  marked the request `autoApprovable: true`; otherwise present the ordinary
+  interactive card, always.
+- Reconfirm the 3-hour window only for an otherwise auto-approvable request; a
+  human-only request is always individual and never offers a reconfirm.
+- The manual `/approve` and `/deny` path (and the card's own operator press)
+  omits `approval`, so it stays valid against a legacy host.
+- Answer the automatic path with `approval="auto"`, and on a 400 verify against
+  the host's own state before dropping: a still-pending or unreadable request is
+  re-presented as the ordinary card, never silently lost.
+
 ### Conversations and capture
 
 - `personal/conversations.py`: `Conversations` (line 107).

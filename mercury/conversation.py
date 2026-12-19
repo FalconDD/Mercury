@@ -74,9 +74,21 @@ def _json_list(raw):
     return list(items) if isinstance(items, list) else []
 
 
+def _auto_approvable(item):
+    """Whether the host positively marked this request eligible for an automatic approval.
+
+    Only the host's own strict ``true`` counts. A missing, ``false``, malformed or unknown value
+    is a mandatory human confirmation, so a legacy host (or a future verdict Mercury does not
+    understand) always gets the ordinary interactive approval card.
+    """
+    return item.get("autoApprovable") is True
+
+
 def _pending_approvals(raw):
-    """The pending native approval requests a stored row carries, each ``{requestId, kind,
-    detail}``. Malformed entries are dropped rather than invented; the requestId is required.
+    """The pending native approval requests a stored row carries, each ``{requestId, kind, detail,
+    autoApprovable}``. Malformed entries are dropped rather than invented; the requestId is
+    required, and ``autoApprovable`` is preserved as the host's own strict verdict (anything but
+    ``true`` is ineligible).
     """
     out = []
     for item in _json_list(raw):
@@ -86,8 +98,55 @@ def _pending_approvals(raw):
         if request_id:
             out.append({"requestId": request_id,
                         "kind": str(item.get("kind") or ""),
-                        "detail": str(item.get("detail") or "")})
+                        "detail": str(item.get("detail") or ""),
+                        "autoApprovable": _auto_approvable(item)})
     return out
+
+
+def _host_pending_request(page, request_id):
+    """Whether the host's own event page still holds ``request_id`` as a pending approval.
+
+    ``True``/``False`` when the page answers and ``None`` when it cannot: a page whose log was
+    trimmed may not mention a request it still holds, so absence there is not proof.
+    """
+    if not isinstance(page, dict):
+        return None
+    pending = set()
+    for item in page.get("events") or []:
+        if not isinstance(item, dict):
+            continue
+        rid = str(item.get("requestId") or "").strip()
+        if not rid:
+            continue
+        if item.get("type") == APPROVAL_RESOLVED_EVENT:
+            pending.discard(rid)
+        elif item.get("type") == APPROVAL_EVENT:
+            pending.add(rid)
+    if request_id in pending:
+        return True
+    if page.get("status") != APPROVAL_STATUS:
+        return False
+    if page.get("truncated"):
+        return None
+    return False
+
+
+def host_request_resolved(client, mind_id, session_id, request_id):
+    """Whether the host no longer holds ``request_id``, read from its own event log.
+
+    The decide route answers a refusal with a bare 400 that does not say whether the request was
+    consumed or is still pending, so a refusal is never assumed to settle it: the host's own log is
+    the authority. Returns ``True`` (settled), ``False`` (still pending) or ``None`` (the host
+    cannot be read), and the caller must treat ``None`` as possibly pending.
+    """
+    if not session_id or not request_id:
+        return None
+    try:
+        page = client.native_events(mind_id, session_id, after=0)
+    except ControlRoomError:
+        return None
+    pending = _host_pending_request(page, request_id)
+    return None if pending is None else (not pending)
 
 
 def drop_pending_approval(store, thread_key, request_id):
@@ -577,9 +636,11 @@ class ConversationService:
 
         The requestId is the host's own identity for the pause, so it is addressed verbatim: an
         explicit first argument names it, a sole pending request needs no argument, and several
-        pending requests are refused with their ids named rather than guessed between. The host
-        refuses an id that is no longer pending; that stale id is dropped and the refusal is
-        honest, never a claim that something was answered.
+        pending requests are refused with their ids named rather than guessed between. This is the
+        authenticated manual path, so the decision carries no ``approval`` source and takes the
+        host's own ``"operator"`` default. The host refuses an id that is no longer pending; a
+        refusal is verified against the host's own event log, never assumed to have settled it, and
+        the refusal is honest, never a claim that something was answered.
         """
         decision = "approve" if command == "approve" else "decline"
         pending = _pending_approvals((row or {}).get("pending_approvals"))
@@ -600,13 +661,30 @@ class ConversationService:
         try:
             self.client.native_decide(self._mind_id(), session_id, request_id, decision)
         except ControlRoomError as error:
-            if error.status == 400:
-                self._drop_pending_approval(thread_key, request_id)
-                return (f"Approval request {request_id} is no longer pending on the host; "
-                        "nothing was answered.")
-            raise
+            if error.status != 400:
+                raise
+            return self._refusal_reply(thread_key, session_id, request_id)
         self._drop_pending_approval(thread_key, request_id)
         return f"Approval request {request_id} {'approved' if decision == 'approve' else 'denied'}."
+
+    def _refusal_reply(self, thread_key, session_id, request_id):
+        """The honest reply to a refused decision, after verifying the host's own state.
+
+        A 400 says only that the decision was refused; it does not say whether the request is
+        settled or still pending (a refusal that leaves it answerable, or a body the host could not
+        parse). The host's event log is the authority: only a settled request is dropped, and an
+        unreadable host leaves the request pending rather than claim it was answered.
+        """
+        resolved = host_request_resolved(self.client, self._mind_id(), session_id, request_id)
+        if resolved is None:
+            return (f"Control Room refused to answer approval request {request_id}, and its state "
+                    "could not be read; the request may still be pending.")
+        if not resolved:
+            return (f"Control Room refused approval request {request_id}; it is still pending on "
+                    "the host.")
+        self._drop_pending_approval(thread_key, request_id)
+        return (f"Approval request {request_id} is no longer pending on the host; "
+                "nothing was answered.")
 
     def _drop_pending_approval(self, thread_key, request_id):
         """Remove one answered request from the stored set and settle the turn's state."""
@@ -767,9 +845,12 @@ class ConversationService:
             if item.get("type") == APPROVAL_RESOLVED_EVENT:
                 pending.pop(request_id, None)
             elif item.get("type") == APPROVAL_EVENT:
+                # The host's own autoApprovable verdict is recorded with the request, so a later
+                # poll (or the out-of-band button resolver) reads the same eligibility.
                 pending[request_id] = {"requestId": request_id,
                                        "kind": str(item.get("kind") or ""),
-                                       "detail": str(item.get("detail") or "")}
+                                       "detail": str(item.get("detail") or ""),
+                                       "autoApprovable": _auto_approvable(item)}
         if page.get("status") != APPROVAL_STATUS:
             pending = {}
         announced = set(_json_list(row.get("announced_approvals")))
@@ -785,19 +866,34 @@ class ConversationService:
         # Marked announced before the send, exactly as the decision announcement is: a request is
         # surfaced at most once, never a duplicate on a later poll.
         operator = operator_key(thread_key)
-        eligible = self.yolo.eligible(operator)
+        # The toggle is a Mercury-side read; a database error there must never suppress an approval
+        # prompt, so an unreadable toggle reads as off (and the ordinary card is presented).
+        try:
+            eligible = self.yolo.eligible(operator)
+            enabled = bool((self.yolo.state(operator) or {}).get("enabled"))
+        except sqlite3.Error:
+            logger.exception("Mercury YOLO state could not be read; presenting the approval card")
+            eligible = enabled = False
         for item in fresh:
+            if not _auto_approvable(item):
+                # The host did not positively mark this request auto-approvable (missing, false,
+                # malformed, or a future value Mercury does not understand): it is a mandatory
+                # human confirmation, so it always gets the ordinary card. YOLO neither answers it
+                # nor offers to reconfirm for it.
+                await self._announce_approval(runner, source, thread_key, row, item)
+                continue
             if eligible:
-                # The operator opted in and is inside the confirmation window: answer on their
-                # behalf without a prompt. A failure falls back to the ordinary card below, so an
-                # unanswered request is never silently dropped.
+                # The operator opted in, is inside the confirmation window, and the host marked
+                # this request eligible: answer on their behalf without a prompt. A refusal falls
+                # through to the ordinary card below, so an unanswered request is never dropped.
                 if await self._auto_approve(thread_key, row, item):
                     continue
-                await self._announce_approval(runner, source, thread_key, row, item)
-            elif (self.yolo.state(operator) or {}).get("enabled"):
+            elif enabled:
+                # Enabled but stale, and this request is otherwise auto-approvable: reconfirm the
+                # window once before answering anything.
                 await self._warn_yolo(runner, source, thread_key, row, item, operator)
-            else:
-                await self._announce_approval(runner, source, thread_key, row, item)
+                continue
+            await self._announce_approval(runner, source, thread_key, row, item)
         return self.store.get(thread_key) or row
 
     def _approval_lines(self, thread_key, approval):
@@ -872,11 +968,22 @@ class ConversationService:
         session_id = str(row.get("event_session") or row.get("session_id") or "")
         try:
             await asyncio.to_thread(
-                self.client.native_decide, self._mind_id(), session_id, request_id, "approve")
+                self.client.native_decide, self._mind_id(), session_id, request_id, "approve",
+                approval="auto")
         except ControlRoomError as error:
             if error.status == 400:
-                self._drop_pending_approval(thread_key, request_id)
-                return True
+                # A refusal does not say whether the request settled, so it is never assumed: the
+                # host's own event log is the authority. Only a settled request is dropped; a
+                # still-pending or unreadable one returns False, so the caller presents the
+                # ordinary interactive card rather than silently losing the request.
+                resolved = await asyncio.to_thread(
+                    host_request_resolved, self.client, self._mind_id(), session_id, request_id)
+                if resolved:
+                    self._drop_pending_approval(thread_key, request_id)
+                    return True
+                logger.warning("Mercury YOLO auto-approval refused for %s (settled=%s)",
+                               request_id, resolved)
+                return False
             logger.warning("Mercury YOLO auto-approval failed for %s: %s", request_id, error)
             return False
         except (OSError, RuntimeError, ValueError):

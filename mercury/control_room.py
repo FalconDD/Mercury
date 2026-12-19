@@ -165,15 +165,21 @@ class ControlRoomClient:
             timeout=timeout)
 
     def native_decide(self, mind_id: str, session_id: str, request_id: str, decision: str, *,
-                      timeout: int = 30):
+                      approval: str | None = None, timeout: int = 30):
         """Answer one pending native approval request on the live turn that raised it.
 
         ``decision`` is ``approve`` or ``decline``; the host refuses a request that is no longer
-        pending rather than answering it twice.
+        pending rather than answering it twice. ``approval`` names who answered: omit it for the
+        operator's own authenticated decision — the host's ``"operator"`` default, which a host
+        that predates the field still accepts, so an existing client is unchanged — or pass
+        ``"auto"`` for the operator-scoped YOLO window acting on its own. The host refuses
+        ``"auto"`` for any request it did not mark auto-approvable.
         """
+        body = {"requestId": str(request_id), "decision": str(decision)}
+        if approval is not None:
+            body["approval"] = str(approval)
         return self.request(
-            "POST", f"/api/mycelia/{mind_id}/native/{session_id}/decide",
-            {"requestId": str(request_id), "decision": str(decision)}, timeout=timeout)
+            "POST", f"/api/mycelia/{mind_id}/native/{session_id}/decide", body, timeout=timeout)
 
     def memory_access_check(self, preset_id: str):
         return self.request("POST", "/api/memory-access/check", {"presetId": preset_id})

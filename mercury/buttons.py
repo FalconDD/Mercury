@@ -11,7 +11,8 @@ from __future__ import annotations
 import json
 
 from .control_room import ControlRoomClient, ControlRoomError
-from .conversation import ConversationStore, _json_list, drop_pending_approval, load_config
+from .conversation import (ConversationStore, _json_list, drop_pending_approval,
+                           host_request_resolved, load_config)
 from .yolo import YoloStore, describe, operator_key, operator_user_id
 
 
@@ -39,9 +40,13 @@ def _decide(store, config, thread_key, session_id, request_id, decision):
         client.native_decide(mind_id, session_id, request_id, decision)
     except ControlRoomError as error:
         if error.status == 400:
-            drop_pending_approval(store, thread_key, request_id)
-            return ("gone",
-                    f"Approval request {request_id} is no longer pending on the host; nothing was answered.")
+            # A refusal does not say whether the request settled. Verify against the host's own
+            # event log: only a settled request is dropped; a still-pending or unreadable one
+            # leaves the card live rather than claim the press was answered.
+            if host_request_resolved(client, mind_id, session_id, request_id):
+                drop_pending_approval(store, thread_key, request_id)
+                return ("gone",
+                        f"Approval request {request_id} is no longer pending on the host; nothing was answered.")
         return "refused", f"Control Room refused the decision ({error}); the card stays open."
     drop_pending_approval(store, thread_key, request_id)
     return ("approved" if decision == "approve" else "denied",

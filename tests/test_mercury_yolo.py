@@ -6,6 +6,7 @@ confirmation window, and a stale toggle warns once and approves nothing until th
 """
 import asyncio
 import json
+import sqlite3
 import sys
 import tempfile
 import time
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mercury.control_room import ControlRoomClient, ControlRoomError
 from mercury.conversation import ConversationService
 from mercury.gateway import _yolo_command
 from mercury.yolo import (CONFIRMATION_WINDOW, YoloStore, describe, operator_key,
@@ -144,10 +146,10 @@ class FakeHost:
         cursor = max([int(after)] + [int(item.get("cursor") or 0) for item in self.events])
         return {"events": events, "cursor": cursor, "status": self.event_status}
 
-    def native_decide(self, mind_id, session_id, request_id, decision, *, timeout=30):
+    def native_decide(self, mind_id, session_id, request_id, decision, *, approval=None, timeout=30):
+        self.decisions.append((session_id, request_id, decision, approval))
         if self.decide_error is not None:
             raise self.decide_error
-        self.decisions.append((session_id, request_id, decision))
         return {"status": "answered"}
 
     def worker_memory(self, mind_id, query="", *, limit=6):
@@ -191,9 +193,18 @@ def source():
                            user_id="u-1", message_id="m-1")
 
 
-def _raise(service, host):
-    host.events = [{"type": "approval", "cursor": 1, "requestId": APPROVAL,
-                    "kind": "shell", "detail": "run it"}]
+def _raise(service, host, auto_approvable=True):
+    """A live turn whose host holds one native approval, marked (or not) auto-approvable.
+
+    ``auto_approvable`` is written verbatim into the event: ``True``/``False`` as the host's own
+    strict verdict, a non-bool for a malformed verdict, and ``None`` for a legacy host that sends
+    no verdict at all.
+    """
+    event = {"type": "approval", "cursor": 1, "requestId": APPROVAL,
+             "kind": "shell", "detail": "run it"}
+    if auto_approvable is not None:
+        event["autoApprovable"] = auto_approvable
+    host.events = [event]
     service.start_turn(THREAD_KEY, "question", message_id="m-1")
 
 
@@ -226,7 +237,7 @@ class ConversationYoloFlowTests(unittest.IsolatedAsyncioTestCase):
 
         await self.service.poll_once(Runner(adapter), source(), THREAD_KEY)
 
-        self.assertEqual(self.host.decisions, [("t1", APPROVAL, "approve")])
+        self.assertEqual(self.host.decisions, [("t1", APPROVAL, "approve", "auto")])
         self.assertEqual(adapter.sent, [])
         self.assertIsNone(self.service.store.get(THREAD_KEY)["pending_approvals"])
 
@@ -333,6 +344,131 @@ class YoloCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_unknown_action_shows_usage(self):
         self.assertIn("Usage", await _yolo_command(Runner(Adapter()), source(), "maybe"))
+
+
+class ApprovalEligibilityTests(unittest.IsolatedAsyncioTestCase):
+    """The host's own ``autoApprovable`` verdict gates the YOLO path.
+
+    Only the host's strict ``true`` is auto-approvable; a missing (legacy host), ``false``,
+    malformed or unknown verdict is a mandatory human confirmation, so it always gets the ordinary
+    interactive card and never a reconfirm offer.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.config = {"state_db": str(root / "mercury.sqlite3"),
+                       "personal_root": str(root / "unused"), "personal_port": 8877}
+        self.host = FakeHost()
+        self.service = ConversationService(config=self.config, client=self.host, cores=FakeCores())
+
+    async def _poll(self, adapter):
+        return await self.service.poll_once(Runner(adapter), source(), THREAD_KEY)
+
+    async def test_a_legacy_host_without_the_verdict_prompts_the_operator(self):
+        self.service.yolo.enable(OPERATOR)
+        _raise(self.service, self.host, None)
+        adapter = Adapter()
+
+        await self._poll(adapter)
+
+        self.assertEqual(self.host.decisions, [])
+        self.assertEqual(len(adapter.sent), 1)  # the ordinary prompt, not an auto-approval
+        self.assertIn(APPROVAL, adapter.sent[0][1])
+
+    async def test_a_false_verdict_prompts_the_operator(self):
+        self.service.yolo.enable(OPERATOR)
+        _raise(self.service, self.host, False)
+        adapter = Adapter()
+
+        await self._poll(adapter)
+
+        self.assertEqual(self.host.decisions, [])
+        self.assertEqual(len(adapter.sent), 1)
+
+    async def test_a_malformed_verdict_prompts_the_operator(self):
+        self.service.yolo.enable(OPERATOR)
+        _raise(self.service, self.host, "true")  # a truthy string is not the host's strict bool
+        adapter = Adapter()
+
+        await self._poll(adapter)
+
+        self.assertEqual(self.host.decisions, [])
+        self.assertEqual(len(adapter.sent), 1)
+
+    async def test_a_stale_toggle_only_reconfirms_a_marked_request(self):
+        # A stale toggle reconfirms an otherwise auto-approvable request; a request the host did
+        # not mark is human-only, so it gets the ordinary prompt and no YOLO offer.
+        self.service.yolo.enable(OPERATOR)
+        confirmed = self.service.yolo.state(OPERATOR)["confirmed_at"]
+        _raise(self.service, self.host, False)
+        adapter = Adapter()
+
+        with patch("mercury.yolo.time.time", return_value=confirmed + CONFIRMATION_WINDOW + 1):
+            await self._poll(adapter)
+
+        self.assertEqual(len(adapter.sent), 1)
+        self.assertIn(APPROVAL, adapter.sent[0][1])
+        self.assertNotIn("confirmation window has passed", adapter.sent[0][1])
+        self.assertEqual(self.host.decisions, [])
+
+    async def test_a_toggle_read_error_prompts_rather_than_suppressing_the_card(self):
+        _raise(self.service, self.host)
+        adapter = Adapter()
+        with patch.object(self.service.yolo, "eligible", side_effect=sqlite3.Error("boom")), \
+                patch.object(self.service.yolo, "state", side_effect=sqlite3.Error("boom")):
+            await self._poll(adapter)
+
+        self.assertEqual(len(adapter.sent), 1)
+        self.assertIn(APPROVAL, adapter.sent[0][1])
+        self.assertEqual(self.host.decisions, [])
+
+    async def test_a_refused_auto_approval_leaves_a_pending_request_on_the_card(self):
+        self.service.yolo.enable(OPERATOR)
+        _raise(self.service, self.host)
+        self.host.decide_error = ControlRoomError(400, "refused")
+        adapter = Adapter()
+
+        await self._poll(adapter)
+
+        # The attempt was made with the "auto" source, refused, and verified as still pending: the
+        # request is surfaced for a human instead of being silently dropped.
+        self.assertEqual(self.host.decisions, [("t1", APPROVAL, "approve", "auto")])
+        self.assertEqual(len(adapter.sent), 1)
+        self.assertIn(APPROVAL, adapter.sent[0][1])
+        self.assertIsNotNone(self.service.store.get(THREAD_KEY)["pending_approvals"])
+
+
+class NativeDecideBodyTests(unittest.TestCase):
+    """The decide body carries ``approval`` only when the caller names a source, so a legacy host
+    that rejects the unknown field still accepts the operator's own manual decision."""
+
+    def _client(self):
+        captured = []
+        client = ControlRoomClient(Path("/nonexistent"))
+        client.request = lambda method, path, body=None, timeout=None: (
+            captured.append((method, path, body)) or {"status": "answered"})
+        return client, captured
+
+    def test_a_manual_decision_omits_the_approval_field(self):
+        client, captured = self._client()
+
+        client.native_decide("mind-1", "s1", "r1", "approve")
+
+        method, path, body = captured[-1]
+        self.assertEqual(method, "POST")
+        self.assertTrue(path.endswith("/api/mycelia/mind-1/native/s1/decide"))
+        self.assertEqual(body, {"requestId": "r1", "decision": "approve"})
+        self.assertNotIn("approval", body)
+
+    def test_an_automatic_decision_names_the_approval_source(self):
+        client, captured = self._client()
+
+        client.native_decide("mind-1", "s1", "r1", "decline", approval="auto")
+
+        self.assertEqual(captured[-1][2], {"requestId": "r1", "decision": "decline",
+                                           "approval": "auto"})
 
 
 if __name__ == "__main__":
