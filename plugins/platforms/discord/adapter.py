@@ -675,8 +675,12 @@ def _metadata_allowed_mentions(metadata: Optional[dict] = None):
     spec = (metadata or {}).get("allowed_mentions")
     if not isinstance(spec, dict):
         return None
-    users = [str(uid) for uid in spec.get("users") or () if str(uid).isdigit()]
-    roles = [str(rid) for rid in spec.get("roles") or () if str(rid).isdigit()]
+    # ``AllowedMentions.to_dict`` serializes ``x.id`` for every entry, so a bare id string would
+    # raise ``'str' object has no attribute 'id'`` at send time. Use the adapter's Snowflake
+    # stand-in (discord.Object is unconstructible under stubbed-discord tests) whose ``.id`` is the
+    # integer Discord expects.
+    users = [_Snowflake(int(uid)) for uid in spec.get("users") or () if str(uid).isdigit()]
+    roles = [_Snowflake(int(rid)) for rid in spec.get("roles") or () if str(rid).isdigit()]
     return discord.AllowedMentions(  # ty: ignore[missing-attribute]
         users=users or False, roles=roles or False,
         everyone=bool(spec.get("everyone")), replied_user=bool(spec.get("replied_user")),

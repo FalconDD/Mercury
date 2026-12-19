@@ -127,7 +127,8 @@ def test_metadata_restricts_mentions_to_one_user():
     am = _metadata_allowed_mentions({"allowed_mentions": {
         "users": ["123456789012345678"], "roles": [], "everyone": False, "replied_user": False}})
     assert am is not None, "a host notice's override must be honoured"
-    assert am.users == ["123456789012345678"], "exactly the trusted origin's id may ping"
+    assert [str(user.id) for user in am.users] == ["123456789012345678"], (
+        "exactly the trusted origin's id may ping")
     assert am.roles is False, "no role may ping"
     assert am.everyone is False, "no @everyone/@here may ping"
     assert am.replied_user is False
@@ -144,7 +145,7 @@ def test_metadata_with_no_users_allows_no_user_pings():
 
 def test_a_non_numeric_user_id_is_dropped():
     am = _metadata_allowed_mentions({"allowed_mentions": {"users": ["not-an-id", "42"]}})
-    assert am.users == ["42"], "only real snowflake ids survive"
+    assert [str(user.id) for user in am.users] == ["42"], "only real snowflake ids survive"
 
 
 def test_no_override_keeps_the_client_default():
