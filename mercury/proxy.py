@@ -1894,16 +1894,84 @@ def _upstream_models():
     return json.loads(raw.decode("utf-8"))
 
 
-def _fingerprint(messages):
+def _request_key(messages):
+    """The byte-identical retry key: the request's own system+user content, nothing else.
+
+    The proxy HTTP path carries no conversation, turn or session id, so a retry can only be
+    recognised by an identical body. This key is used for exactly that and never to identify a
+    conversation.
+    """
     import hashlib
     parts = [(m.get("role"), m.get("content")) for m in messages if m.get("role") in ("system", "user")]
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
+def _receipt_keys(messages):
+    """The tool_call-id tuples that identify a returned batch Control Room sends back.
+
+    A Control Room turn re-sends the assistant message the proxy returned, so the tool_call ids
+    in that message identify the batch regardless of any drift in the system or user text around
+    it. Returns the non-empty id tuples, the newest assistant message first.
+    """
+    keys = []
+    for message in reversed(messages):
+        if message.get("role") != "assistant":
+            continue
+        ids = tuple(sorted(str(call.get("id")) for call in (message.get("tool_calls") or [])
+                           if isinstance(call, dict) and call.get("id")))
+        if ids:
+            keys.append(ids)
+    return keys
+
+
 class ProxyState:
+    """Per-request scratch state, keyed so a retry is recognised without a request id.
+
+    The HTTP path carries no conversation, turn or session id, so identity is only what the body
+    shows. ``turns`` is keyed by the byte-identical request key and replays the response — or the
+    messages already advanced past a side-effecting tool batch — for a retry, so a provider
+    timeout after a successful tool execution never re-runs it. ``pending`` carries a mixed
+    batch's internal receipts to the follow-up, keyed by the passthrough tool_call ids Control
+    Room echoes back, which survive system/user drift.
+    """
+
+    TURN_TTL = 900.0
+
     def __init__(self):
         self.pending = {}
+        self.turns = {}
         self.lock = threading.Lock()
+
+    def take_turn(self, key):
+        now = time.time()
+        with self.lock:
+            for stale in [k for k, entry in self.turns.items()
+                          if now - entry["at"] > self.TURN_TTL]:
+                del self.turns[stale]
+            return self.turns.get(key)
+
+    def store_turn(self, key, messages, response):
+        entry = {"messages": [dict(m) for m in messages], "response": response, "at": time.time()}
+        with self.lock:
+            self.turns[key] = entry
+
+    def drop_turn(self, key):
+        with self.lock:
+            self.turns.pop(key, None)
+
+    def stash_receipts(self, ids, payload):
+        if not ids:
+            return
+        with self.lock:
+            self.pending[ids] = payload
+
+    def take_receipts(self, messages):
+        with self.lock:
+            for ids in _receipt_keys(messages):
+                payload = self.pending.pop(ids, None)
+                if payload is not None:
+                    return payload
+        return None
 
 
 STATE = ProxyState()
@@ -1938,11 +2006,19 @@ def run_chat(payload):
         first_system["content"] = str(first_system.get("content") or "") + MERCURY_PROMPT
     else:
         messages.insert(0, {"role": "system", "content": MERCURY_PROMPT.strip()})
-    key = _fingerprint(messages)
-    with STATE.lock:
-        pending = STATE.pending.pop(key, None)
-    if pending:
-        messages[0]["content"] += "\n\nMercury tool results from earlier calls in this conversation:\n" + pending
+    request_key = _request_key(messages)
+    resumed = STATE.take_turn(request_key)
+    if resumed is not None:
+        # A retry of a request the proxy already handled: replay the stored answer, or resume the
+        # messages the turn had already advanced — never execute the same side-effecting batch twice.
+        if resumed["response"] is not None:
+            return resumed["response"]
+        messages = [dict(m) for m in resumed["messages"]]
+    else:
+        receipts = STATE.take_receipts(messages)
+        if receipts:
+            messages[0]["content"] += ("\n\nMercury tool results from earlier calls in this "
+                                       "conversation:\n" + receipts)
     supplied = payload.get("tools") or []
     supplied_names = {((t.get("function") or {}).get("name")) for t in supplied if isinstance(t, dict)}
     tools = [*supplied, *[t for t in TOOLS if t["function"]["name"] not in supplied_names]]
@@ -1960,6 +2036,7 @@ def run_chat(payload):
             raise RuntimeError("The upstream returned an unreadable chat response.")
         calls = message.get("tool_calls") or []
         if not calls:
+            STATE.drop_turn(request_key)
             return response
         internal = [c for c in calls if (c.get("function") or {}).get("name") in {t["function"]["name"] for t in TOOLS}]
         passthrough = [c for c in calls if c not in internal]
@@ -1976,12 +2053,14 @@ def run_chat(payload):
                         args = {**args, "_origin_question": origin_question}
                     results.append({"name": function.get("name"), "id": call.get("id"),
                                     "result": _run_internal_tool(function.get("name"), args)})
-                with STATE.lock:
-                    STATE.pending[key] = json.dumps(results, ensure_ascii=False)
+                STATE.stash_receipts(
+                    tuple(sorted(str(c.get("id")) for c in passthrough if c.get("id"))),
+                    json.dumps(results, ensure_ascii=False))
                 filtered = dict(message)
                 filtered["tool_calls"] = passthrough
                 response = {"choices": [{**response["choices"][0], "message": filtered}],
                             **{k: v for k, v in response.items() if k != "choices"}}
+                STATE.store_turn(request_key, messages, response)
             return response
         # Execute Mercury's own tools and continue the model turn locally.
         messages.append(message)
@@ -1997,6 +2076,7 @@ def run_chat(payload):
                 "role": "tool", "tool_call_id": call.get("id"),
                 "content": _run_internal_tool(function.get("name"), args),
             })
+        STATE.store_turn(request_key, messages, None)
     raise RuntimeError("Mercury tool loop exceeded its limit.")
 
 

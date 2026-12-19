@@ -72,6 +72,7 @@ class ProxyLoopTests(unittest.TestCase):
     def setUp(self):
         with proxy.STATE.lock:
             proxy.STATE.pending.clear()
+            proxy.STATE.turns.clear()
 
     def test_internal_tool_loop_returns_final_response(self):
         requests = []
