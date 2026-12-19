@@ -30,7 +30,7 @@ import threading
 import time
 from pathlib import Path
 
-from .control_room import ControlRoomClient, ControlRoomError
+from .control_room import ControlRoomClient, ControlRoomError, turn_core_fields
 from .cores import CoreDirectory
 from .notify import (bind_dispatch_origins, claim_notify_requests, notifier_for,
                      origin_from_source)
@@ -214,6 +214,7 @@ class ConversationStore:
                 session_id TEXT,
                 turn_id TEXT,
                 core_id TEXT,
+                core_snapshot TEXT,
                 question TEXT NOT NULL DEFAULT '',
                 answer TEXT NOT NULL DEFAULT '',
                 recall_ids TEXT,
@@ -241,7 +242,11 @@ class ConversationStore:
             for name, definition in (("event_session", "TEXT"),
                                      ("event_cursor", "INTEGER NOT NULL DEFAULT 0"),
                                      ("pending_approvals", "TEXT"),
-                                     ("announced_approvals", "TEXT")):
+                                     ("announced_approvals", "TEXT"),
+                                     # The exact registry definition the turn was started with, so a
+                                     # later turn or restart can re-send it verbatim rather than
+                                     # re-resolve a card the registry may have since changed.
+                                     ("core_snapshot", "TEXT")):
                 self._add_column(db, name, definition)
             db.execute("""CREATE TABLE IF NOT EXISTS conversation_queue (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -275,29 +280,31 @@ class ConversationStore:
         return dict(row) if row else None
 
     def start(self, thread_key, *, conversation_id, session_id, turn_id, core_id, question,
-              recall_ids, message_id, grant_workspace, grant_mode):
+              recall_ids, message_id, grant_workspace, grant_mode, core_snapshot=None):
         now = _now()
         with self.lock, self._db() as db:
             db.execute(
                 "INSERT INTO conversation_turns(thread_key,conversation_id,session_id,turn_id,core_id,"
-                "question,recall_ids,message_id,grant_workspace,grant_mode,state,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,'watching',?,?) "
+                "core_snapshot,question,recall_ids,message_id,grant_workspace,grant_mode,state,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,'watching',?,?) "
                 "ON CONFLICT(thread_key) DO UPDATE SET conversation_id=excluded.conversation_id,"
                 "session_id=excluded.session_id, turn_id=excluded.turn_id, core_id=excluded.core_id,"
+                "core_snapshot=excluded.core_snapshot, "
                 "question=excluded.question, recall_ids=excluded.recall_ids, answer='', "
                 "pending_decision=NULL, decision_notified=0, event_session=NULL, event_cursor=0, "
                 "pending_approvals=NULL, announced_approvals=NULL, "
                 "message_id=excluded.message_id, "
                 "grant_workspace=excluded.grant_workspace, grant_mode=excluded.grant_mode, "
                 "state='watching', delivered=0, error=NULL, updated_at=excluded.updated_at",
-                (str(thread_key), conversation_id, session_id, turn_id, core_id, str(question or ""),
-                 json.dumps(list(recall_ids or [])), message_id, grant_workspace, grant_mode, now, now),
+                (str(thread_key), conversation_id, session_id, turn_id, core_id, core_snapshot,
+                 str(question or ""), json.dumps(list(recall_ids or [])), message_id,
+                 grant_workspace, grant_mode, now, now),
             )
         return self.get(thread_key)
 
     def update(self, thread_key, **fields):
         allowed = {
-            "conversation_id", "session_id", "turn_id", "core_id", "question", "answer",
+            "conversation_id", "session_id", "turn_id", "core_id", "core_snapshot", "question", "answer",
             "recall_ids", "grant_workspace", "grant_mode", "pending_decision",
             "decision_notified", "event_session", "event_cursor", "pending_approvals",
             "announced_approvals", "message_id", "state", "delivered", "error",
@@ -482,6 +489,7 @@ class ConversationService:
         if not recall_ids:
             recall_ids = self._select_recall(mind_id, question)
         grant = self._selected_grant(mind_id, row)
+        fields = turn_core_fields(core)
         body = {
             "workspaceId": grant["workspaceId"] if grant else None,
             "question": str(question or ""),
@@ -489,6 +497,7 @@ class ConversationService:
             "profile": PROFILE,
             "rollover": True,
             "continuationOwner": HOST_OWNER,
+            **fields,
         }
         if conversation_id:
             body["conversationId"] = conversation_id
@@ -503,6 +512,8 @@ class ConversationService:
             session_id=response.get("sessionId"), turn_id=response.get("turnId"),
             core_id=core["id"], question=question, recall_ids=recall_ids,
             message_id=message_id,
+            core_snapshot=json.dumps(fields.get("coreSnapshot"), ensure_ascii=False, sort_keys=True)
+            if fields else None,
             grant_workspace=(grant or {}).get("workspaceId") if grant else (row or {}).get("grant_workspace"),
             grant_mode=(grant or {}).get("mode") if grant else (row or {}).get("grant_mode"),
         )

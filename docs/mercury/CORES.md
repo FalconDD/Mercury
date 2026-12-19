@@ -1,42 +1,51 @@
 # Mercury — Control Room core cards and explicit selections
 
-Status at 2026-12-17: **core-card integration implemented and exercised in the
-isolated Mercury environment. No production cutover.**
+Status at 2026-12-19: **core selection unified on the MAIN Control Room
+registry; conversation and local turns bind the resolved registry definition
+per turn. No production cutover.** The personal host does not yet implement the
+execution contract below, so a live Vestia turn fails clearly until it does.
 
 ## Source of truth
 
 Mercury does not maintain a model or provider registry. `mercury/cores.py`
-reads the active cards from Control Room's `/api/core-presets` on two hosts:
+reads cards from Control Room hosts, and the registry that owns the
+conversation/local cards is the **MAIN Control Room** (default
+`127.0.0.1:8765`, `registry_id` `main`; `MERCURY_REGISTRY_ROOT/PORT/ID`):
 
+- **Registry host** (`127.0.0.1:8765`): conversation candidates and local
+  agentic-mode candidates. Read from `/api/core-presets`.
 - **Personal Control Room** (`127.0.0.1:8877`, dedicated data root
-  `~/.local/share/mercury/mycelium`): conversation candidates and local
-  agentic-mode candidates.
-- **Worker Control Room** (`127.0.0.1:8765`, existing worker installation):
-  worker delegation candidates. Worker cards are read live when available.
+  `~/.local/share/mercury/mycelium`): executes conversation and local turns,
+  keeps the personal Mycelium. It is *not* the selection registry.
+- **Worker Control Room** (`127.0.0.1:8765`): worker delegation candidates,
+  read live from `/api/core-presets`. The worker role stays separate: a worker
+  selection never leaks into chat, and a worker card carries no registry
+  execution fields.
 
 Card eligibility is derived from the cards themselves, not from a Mercury
 list:
 
-- **Conversation**: personal card with an `openai-compatible` endpoint and a
+- **Conversation**: registry card with an `openai-compatible` endpoint and a
   model (the card points at Mercury's loopback proxy).
-- **Local agentic**: personal card with a CLI/runtime binding that is present
-  in Control Room's `/api/ide-runtimes`.
+- **Local agentic**: registry card with a CLI/runtime binding that is present
+  in the personal host's `/api/ide-runtimes`.
 - **Worker**: any active worker card with a model/runtime/endpoint binding.
 
 Mercury stores only the explicit selection (`core_selections` table in
 `~/.local/share/mercury/mercury.sqlite3`: `scope`, `core_id`, `core_name`,
-`host`, `updated`). It does not copy model lists, keys or provider config.
+`host`, `updated`, `registry`, `digest`, `definition`). It does not copy model
+lists, keys or provider config.
 
 ## Explicit selection — no automatic router
 
 Discord commands (implemented in the early Mercury inbound route, before any
 Hermes native session/prompt machinery):
 
-- `/cores` (or `/core`) lists personal and worker cards discovered from
-  Control Room, marks the current selection, and shows unavailable instances.
+- `/cores` (or `/core`) lists registry and worker cards, marks the current
+  selection, and shows unavailable instances and the personal execution host.
 - `/core conversation <name-or-id>` selects the conversational core.
 - `/core local <name-or-id>` selects the core used by future local agentic
-  tasks (an active task keeps its recorded `core_id`).
+  tasks (an active task keeps its recorded snapshot).
 - `/core worker <name-or-id>` selects the core used by future worker
   dispatches.
 - `/core set <scope> <name-or-id>` is accepted as the same explicit selector.
@@ -48,54 +57,82 @@ tool so Mercury can answer questions about available cards without switching
 them. `lantern_worker_start` accepts an optional explicit `core` argument; an
 omitted argument uses the selected worker core.
 
+## Execution contract (personal host)
+
+A selection names a card that lives in the registry, but the personal host
+executes the turn. The two are joined by a contract the personal host must
+implement:
+
+- `GET /api/core-registry` → `{"protocol": "core-registry/v1", "registries":
+  [{"id": "main"}, …]}` advertises the registry ids the host will resolve.
+  A host without the route answers `404`; Mercury reads that as "cannot
+  execute registry cores" and never falls back to a personal card.
+- A personal-scope turn body carries `coreRegistry` (the registry id),
+  `coreDigest` (the definition digest) and `coreSnapshot` (the exact
+  `{id, name, endpoint, model, cli, internet, provider, runtimeId}`). The host
+  resolves the registry reference once and freezes the snapshot for the turn.
+- Conversation turns send these on `POST /api/mycelia/{mind}/native/start`
+  (and on the `simple_chat` path `MercuryChat.send` uses); local-task turns
+  send them on the same native start route alongside `presetId`.
+
+`coreDigest` is a SHA-256 over `{id, endpoint, model, cli, internet}` only — the
+display name is deliberately excluded, so a **rename keeps the selection
+valid** and only an execution-relevant change invalidates it.
+
 ## Identity and continuity
 
 - The personal mind id (`59733dfb61c64179a76447754278e401`) and its personal
   Mycelium are never changed by a core selection.
-- `core_conversations(thread_key, core_id, conversation_id)` stores Control
-  Room conversation mappings per Discord thread *and* card. Switching
-  conversation cards starts/uses that card's mapping; switching back resumes
-  the old card mapping/continuation. Old histories remain in the same personal
-  Mycelium.
+- `conversation_turns(thread_key, …, core_id, core_snapshot)` records the
+  thread's turn and the exact registry snapshot it ran with, so history is
+  preserved per conversation; `dispatches` keeps the stable conversation UID
+  independent of the card.
 - Worker selections never touch the project Mycelium/mind identity; each
   dispatch records its `core_id` so existing dispatches keep their card.
-- Local tasks record `core_id` and call Control Room `native/start` with
-  `presetId`; the producer/memory provenance remains the same personal mind.
+- Local tasks record `core_id` and `core_snapshot` and replay the snapshot on
+  every rollover/resume: a registry edit mid-task cannot change its execution.
+
+## Migration
+
+The unification is additive; no existing row is rewritten or deleted:
+
+- `core_selections` gains `registry`, `digest`, `definition`.
+- `conversation_turns` gains `core_snapshot`; `local_tasks` gains
+  `core_snapshot`.
+
+A selection written before the unification keeps its `core_id`/`core_name` and
+no registry metadata. It still resolves when that id is present in the
+registry; when it is not, it is reported as no longer available and must be
+reselected — it is never auto-replaced.
 
 ## Personal versus worker failure
 
-- **Personal unavailable:** Control Room is a hard dependency. Chat reports
-  personal Mycelium unavailable and saves nothing; local agentic mode does not
-  start. Recovery is external. The earlier read-only fallback runner was
-  removed; Mercury has no parallel inference or memory architecture.
-- **Worker unavailable:** personal Control Room remains up, so conversation
-  and core discovery continue normally. Worker delegation tools return a
-  clear "Worker Control Room is unavailable; chat continues, and no worker
-  task was started" error instead of crashing the turn or substituting
-  another card. Mercury can still use local agentic mode on the personal
-  instance to investigate/maintain the worker within an explicitly
-  commissioned task.
+- **Personal unavailable or without the contract:** Control Room is a hard
+  dependency. Chat reports the personal Mycelium unavailable and saves
+  nothing; a personal turn whose host cannot resolve registry cores fails
+  with `409 … The host must implement the core-registry/v1 execution
+  contract` and no fallback. Local agentic mode does not start. Recovery is
+  external.
+- **Worker unavailable:** the registry and personal host remain up, so
+  conversation and core discovery continue normally. Worker delegation tools
+  return a clear "Worker Control Room is unavailable; chat continues, and no
+  worker task was started" error instead of crashing the turn or substituting
+  another card.
 
-## Verification performed (isolated Mercury environment)
+## Verification
 
-- Provisioned the personal local card `Mercury Local · Qwen4`
-  (`153bcaa1b4774ddf8e76850cb3ec758f`) with `cli=omp-model-e394c33d8801adc9f4e502c5`
-  discovered from `/api/ide-runtimes`; setup selected conversation
-  `Mercury · DeepSeek`, local `Mercury Local · Qwen4`, worker `Qwen・Local`.
-- `/cores` returned both hosts' cards and explicit selections; `/core
-  conversation Does Not Exist` failed with a clear unknown-card error.
-- Created a temporary second personal conversation card `Mercury · DeepSeek
-  Alt` (same loopback provider, model `deepseek/deepseek-v4.1-flash`), ran a
-  real chat turn on the original (`core-original-ok`), selected Alt, ran
-  `core-alt-ok`, switched back, ran `core-return-ok`; the original card mapping
-  was reused, Alt had its own conversation mapping, and every call used the
-  same personal mind id. The Alt card was archived and the original selection
-  restored afterwards.
-- Local live task started with `presetId=153bcaa1…` (task `core_id` recorded),
-  read `core_probe.txt` and completed with `core-local-ok-77`.
-- Worker selection switched to `DS 4.1Flash・OpenRouter` and a real Workbench
-  dispatch completed `core-worker-ok` with that card's `core_id`; selection
-  was restored to `Qwen・Local`.
-- Unit tests: discovery/no-registry, missing-selection error, archived-card
-  error without auto-replacement, per-core conversation continuity with the
-  same mind, worker-down error while personal discovery/selection works.
+`tests/test_mercury_cores.py` covers: registry-host card discovery and
+per-scope filtering; explicit-selection-required and no-auto-replacement;
+missing/archived card error; definition-digest mismatch (`409`); rename-safe
+stable-id selection; the personal-host execution-contract failure (`409`, no
+fallback) with worker scope unaffected; legacy selection without registry
+metadata still resolving; and per-turn binding — the conversation start body
+carries `coreRegistry`/`coreDigest`/`coreSnapshot` and persists
+`core_snapshot`, and a local task replays its recorded snapshot while a
+task without one sends no registry fields.
+
+The earlier isolated-environment walkthrough (personal card selection,
+per-card conversation continuity, worker dispatch) predates the unification and
+does not exercise the host contract; the personal host must implement
+`GET /api/core-registry` and resolve `coreRegistry`/`coreDigest`/`coreSnapshot`
+before a live Vestia turn succeeds.

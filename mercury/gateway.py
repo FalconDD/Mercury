@@ -412,7 +412,7 @@ class MercuryChat:
         if new_conversation:
             result = self.client.simple_chat(
                 mind["id"], preset_id, question, files=files or None, remember=True,
-                new_conversation=True,
+                new_conversation=True, core=core,
             )
             returned = result.get("conversationId") or result.get("conversationUid")
             if returned:
@@ -421,7 +421,7 @@ class MercuryChat:
         if not uid:
             result = self.client.simple_chat(
                 mind["id"], preset_id, question, files=files or None, remember=True,
-                new_conversation=True,
+                new_conversation=True, core=core,
             )
             returned = result.get("conversationId") or result.get("conversationUid")
             if not returned:
@@ -430,7 +430,7 @@ class MercuryChat:
             return result
         result = self.client.simple_chat(
             mind["id"], preset_id, question, files=files or None, remember=True,
-            conversation_id=uid, conversation_uid=uid,
+            conversation_id=uid, conversation_uid=uid, core=core,
         )
         returned = result.get("conversationUid") or result.get("conversationId") or uid
         if returned != uid:

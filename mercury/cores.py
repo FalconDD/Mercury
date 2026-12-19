@@ -1,9 +1,18 @@
 """Control Room core-card directory and explicit Mercury core selections.
 
-Control Room is the single source of truth for available cores. Mercury does not
-keep a model/provider registry: it reads the active cards from the personal and
-worker Control Room instances and stores only which card the operator explicitly
-selected for each role (conversation, local agentic mode, worker delegation).
+The main Control Room (`127.0.0.1:8765`) is the single source of truth for the
+core definitions Vestia may select for conversation and local agentic turns. The
+personal Control Room (`127.0.0.1:8877`) still executes those turns and owns the
+personal Mycelium; its own core DB is not the selection registry and no card is
+copied into it. Worker delegation keeps its own independent selection against
+the worker host's active cards.
+
+A turn is bound to the definition resolved when it starts: Mercury sends the
+registry id, the definition digest and the resolved snapshot with the turn, and
+the execution host resolves/freezes that same definition. Renaming or archiving
+a card afterwards therefore cannot change or interrupt a running turn. A
+missing, archived, changed or unsupported core fails clearly; there is no
+automatic router and no fallback to another card.
 
 Changing a selected card never changes the personal Mycelium mind identity.
 Conversation mappings are kept per (Discord thread, core card), so changing a
@@ -11,6 +20,7 @@ core neither mixes card conversations nor destroys the old conversation.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -18,13 +28,19 @@ import threading
 import time
 from pathlib import Path
 
-from .control_room import ControlRoomClient, ControlRoomError
+from .control_room import SNAPSHOT_FIELDS, ControlRoomClient, ControlRoomError
 
 HOME = Path.home()
 DEFAULT_CONFIG = HOME / ".local/share/mercury/config.json"
 DEFAULT_STATE_DB = HOME / ".local/share/mercury/mercury.sqlite3"
 SCOPES = ("conversation", "local", "worker")
 SCOPE_LABELS = {"conversation": "Conversation core", "local": "Local agentic core", "worker": "Worker core"}
+REGISTRY_PROTOCOL = "core-registry/v1"
+# The execution identity of a card. A rename must not invalidate a selection, so
+# the display name is deliberately not covered; every execution-relevant field
+# is sealed on the registry side and covered here.
+DIGEST_FIELDS = ("id", "endpoint", "model", "cli", "internet")
+_EXECUTION_TTL = 60.0
 
 
 def load_core_config(config=None):
@@ -36,15 +52,33 @@ def load_core_config(config=None):
             data = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
+    worker_root = os.environ.get("MERCURY_WORKER_ROOT") or data.get("worker_root") \
+        or str(HOME / ".local/share/control-room/personal")
+    worker_port = int(os.environ.get("MERCURY_WORKER_PORT") or data.get("worker_port") or 8765)
     return {
         "personal_root": os.environ.get("MERCURY_PERSONAL_ROOT") or data.get("personal_root")
         or str(HOME / ".local/share/mercury/mycelium"),
         "personal_port": int(os.environ.get("MERCURY_PERSONAL_PORT") or data.get("personal_port") or 8877),
-        "worker_root": os.environ.get("MERCURY_WORKER_ROOT") or data.get("worker_root")
-        or str(HOME / ".local/share/control-room/personal"),
-        "worker_port": int(os.environ.get("MERCURY_WORKER_PORT") or data.get("worker_port") or 8765),
+        "worker_root": worker_root,
+        "worker_port": worker_port,
+        # The registry is normally the same installation as the worker host, but
+        # the two roles stay separate: worker selection never leaks into chat.
+        "registry_root": os.environ.get("MERCURY_REGISTRY_ROOT") or data.get("registry_root") or worker_root,
+        "registry_port": int(os.environ.get("MERCURY_REGISTRY_PORT")
+                             or data.get("registry_port") or worker_port),
+        "registry_id": os.environ.get("MERCURY_REGISTRY_ID") or data.get("registry_id") or "main",
         "state_db": os.environ.get("MERCURY_STATE_DB") or data.get("state_db") or str(DEFAULT_STATE_DB),
     }
+
+
+def card_snapshot(card, registry):
+    """The immutable per-turn view of one card, with a stable execution digest."""
+    definition = {field: card.get(field) for field in SNAPSHOT_FIELDS}
+    canonical = {field: definition.get(field) for field in DIGEST_FIELDS}
+    digest = hashlib.sha256(
+        json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {**definition, "registry": registry, "digest": digest}
 
 
 class CoreSelectionStore:
@@ -58,21 +92,51 @@ class CoreSelectionStore:
                 core_id TEXT NOT NULL,
                 core_name TEXT NOT NULL,
                 host TEXT NOT NULL,
-                updated REAL NOT NULL)""")
+                updated REAL NOT NULL,
+                registry TEXT,
+                digest TEXT,
+                definition TEXT)""")
+            # Additive on a selection written before the registry unification: it
+            # keeps its id/name and is reported as no longer available instead of
+            # being auto-replaced or deleted.
+            for name in ("registry", "digest", "definition"):
+                self._add_column(db, name, "TEXT")
+
+    @staticmethod
+    def _add_column(db, name, definition):
+        try:
+            db.execute(f"ALTER TABLE core_selections ADD COLUMN {name} {definition}")
+        except sqlite3.OperationalError as error:
+            if "duplicate column name" not in str(error).lower():
+                raise
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=8)
         db.row_factory = sqlite3.Row
         return db
 
-    def select(self, scope, card, host):
+    def select(self, scope, card, host, registry=None, snapshot=None):
+        snapshot = snapshot or card_snapshot(card, registry)
         with self.lock, self._connect() as db:
             db.execute(
-                "INSERT INTO core_selections(scope,core_id,core_name,host,updated) VALUES(?,?,?,?,?) "
+                "INSERT INTO core_selections(scope,core_id,core_name,host,updated,registry,digest,definition) "
+                "VALUES(?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(scope) DO UPDATE SET core_id=excluded.core_id, core_name=excluded.core_name, "
-                "host=excluded.host, updated=excluded.updated",
-                (scope, str(card["id"]), str(card.get("name") or ""), host, time.time()),
+                "host=excluded.host, updated=excluded.updated, registry=excluded.registry, "
+                "digest=excluded.digest, definition=excluded.definition",
+                (scope, str(card["id"]), str(card.get("name") or ""), host, time.time(),
+                 snapshot.get("registry"), snapshot.get("digest"),
+                 json.dumps(snapshot, ensure_ascii=False, sort_keys=True)),
             )
+
+    def update_name(self, scope, name):
+        with self.lock, self._connect() as db:
+            db.execute("UPDATE core_selections SET core_name=? WHERE scope=? AND core_name<>?",
+                       (str(name or ""), scope, str(name or "")))
+
+    def clear(self, scope):
+        with self.lock, self._connect() as db:
+            db.execute("DELETE FROM core_selections WHERE scope=?", (scope,))
 
     def get(self, scope):
         with self._connect() as db:
@@ -91,6 +155,7 @@ def _card_view(card):
         "model": card.get("model"), "provider": card.get("provider"),
         "endpoint": card.get("endpoint"), "cli": card.get("cli"),
         "runtimeId": card.get("runtimeId"), "internet": bool(card.get("internet")),
+        "registry": card.get("registry"), "digest": card.get("digest"),
     }
 
 
@@ -111,7 +176,9 @@ def card_line(card):
 
 
 class CoreDirectory:
-    def __init__(self, config=None, *, personal=None, worker=None, store=None, timeout=15):
+    """Registry-backed definitions, explicit selection, host-bound execution."""
+
+    def __init__(self, config=None, *, registry=None, personal=None, worker=None, store=None, timeout=15):
         self.config = load_core_config(config)
         self.personal = personal or ControlRoomClient(
             self.config["personal_root"], port=self.config["personal_port"], timeout=timeout,
@@ -119,18 +186,69 @@ class CoreDirectory:
         self.worker = worker or ControlRoomClient(
             self.config["worker_root"], port=self.config["worker_port"], timeout=timeout,
         )
+        self.registry = registry or self.worker
+        self.registry_id = self.config["registry_id"]
         self.store = store or CoreSelectionStore(self.config["state_db"])
+        self._execution = None
 
     def _host(self, scope):
         if scope not in SCOPES:
             raise ControlRoomError(400, "Scope must be conversation, local, or worker.")
         return "worker" if scope == "worker" else "personal"
 
-    def _client(self, scope):
-        return self.worker if self._host(scope) == "worker" else self.personal
+    def _source(self, scope):
+        return self.worker if scope == "worker" else self.registry
+
+    def _registry_label(self, scope):
+        return "worker" if scope == "worker" else self.registry_id
 
     def personal_runtimes(self):
         return self.personal.request("GET", "/api/ide-runtimes", timeout=15).get("runtimes", [])
+
+    def _execution_support(self, *, force=False):
+        """Whether the execution host can resolve registry cores, cached briefly.
+
+        A missing route is the pre-contract personal host: selecting is still
+        allowed (the registry is readable), but starting a turn must refuse
+        rather than pass an unresolvable id or fall back to a personal card.
+        """
+        now = time.time()
+        if not force and self._execution is not None and now - self._execution[2] < _EXECUTION_TTL:
+            return self._execution[0], self._execution[1]
+        try:
+            status = self.personal.registry_status()
+        except ControlRoomError as error:
+            reason = ("the host does not advertise /api/core-registry"
+                      if error.status == 404 else str(error))
+            support, message = False, reason
+        except AttributeError:
+            support, message = False, "this client has no core-registry contract"
+        else:
+            protocol = status.get("protocol") if isinstance(status, dict) else None
+            ids = {str(item.get("id")) for item in (status.get("registries") or [])
+                   if isinstance(item, dict)} if isinstance(status, dict) else set()
+            if protocol != REGISTRY_PROTOCOL:
+                support, message = False, f"the host reports protocol {protocol!r}"
+            elif self.registry_id not in ids:
+                support, message = False, f"registry '{self.registry_id}' is not trusted by the host"
+            else:
+                support, message = True, None
+        self._execution = (support, message, now)
+        return support, message
+
+    def require_execution(self, scope):
+        """Refuse a personal-scope turn the execution host cannot resolve."""
+        if self._host(scope) == "worker":
+            return
+        support, message = self._execution_support()
+        if not support:
+            raise ControlRoomError(
+                409,
+                f"The personal Control Room host cannot execute a core from registry "
+                f"'{self.registry_id}': {message}. No fallback was used. The host must "
+                f"implement the {REGISTRY_PROTOCOL} execution contract "
+                f"(docs/mercury/CORES.md).",
+            )
 
     def _eligible(self, scope, card, runtimes=None):
         if scope == "conversation":
@@ -153,9 +271,11 @@ class CoreDirectory:
 
     def cards(self, scope):
         self._host(scope)
-        cards = self._client(scope).presets()
+        cards = self._source(scope).presets()
         runtimes = self.personal_runtimes() if scope == "local" else None
-        return [dict(card) for card in cards if self._eligible(scope, card, runtimes)]
+        registry = self._registry_label(scope)
+        return [card_snapshot(dict(card), registry) for card in cards
+                if self._eligible(scope, card, runtimes)]
 
     def find(self, scope, key, *, cards=None):
         self._host(scope)
@@ -176,7 +296,7 @@ class CoreDirectory:
     def select(self, scope, key):
         self._host(scope)
         card = self.find(scope, key)
-        self.store.select(scope, card, self._host(scope))
+        self.store.select(scope, card, self._host(scope), self._registry_label(scope), card)
         return card
 
     def selected_record(self, scope):
@@ -186,64 +306,94 @@ class CoreDirectory:
     def resolve_selected(self, scope, *, key=None):
         """Resolve an explicit per-call key, or the stored explicit selection.
 
-        No automatic router or fallback to another card: missing, archived, or
-        ambiguous selections raise a clear error for the operator to resolve.
+        No automatic router or fallback to another card: missing, archived,
+        changed, or ambiguous selections raise a clear error for the operator.
+        A personal-scope turn additionally requires the execution host to accept
+        the registry reference before it can start.
         """
         self._host(scope)
         if key:
-            return self.find(scope, key)
+            card = self.find(scope, key)
+            self.require_execution(scope)
+            return card
         record = self.store.get(scope)
         if record is None:
             raise ControlRoomError(
                 400, f"No {scope} core selected. Use /cores to see available cards and /core {scope} <name>.")
+        registry = self._registry_label(scope)
+        if record.get("registry") not in (None, registry):
+            raise ControlRoomError(
+                400, f"The selected {scope} core '{record.get('core_name')}' belongs to registry "
+                     f"'{record.get('registry')}', not the configured registry '{registry}'. "
+                     f"Choose another with /core {scope} <name>.")
         cards = self.cards(scope)
         match = next((c for c in cards if str(c.get("id")) == record["core_id"]), None)
         if match is None:
             raise ControlRoomError(
-                400, f"The selected {scope} core '{record.get('core_name')}' is no longer available. "
-                     f"Choose another with /core {scope} <name>.")
+                400, f"The selected {scope} core '{record.get('core_name')}' is no longer available in "
+                     f"registry '{registry}'. Choose another with /core {scope} <name>.")
+        if record.get("digest") and record["digest"] != match["digest"]:
+            raise ControlRoomError(
+                409, f"The selected {scope} core '{match.get('name')}' changed after it was selected "
+                     f"(definition digest mismatch). Reselect it with /core {scope} <name>; the old "
+                     f"definition was not used.")
+        self.require_execution(scope)
+        if record.get("core_name") != match.get("name"):
+            self.store.update_name(scope, match.get("name"))
         return match
 
     def summary(self):
-        out = {"scopes": {}, "personal_available": True, "worker_available": True,
-               "personal_error": None, "worker_error": None}
-        personal_cards = []
-        personal_error = None
+        out = {"scopes": {}, "registry_id": self.registry_id,
+               "registry_available": True, "registry_error": None,
+               "personal_available": True, "personal_error": None,
+               "worker_available": True, "worker_error": None}
+        registry_cards = []
+        registry_error = None
         try:
-            personal_cards = [dict(c) for c in self.personal.presets()]
+            registry_cards = [dict(card) for card in self.registry.presets()]
         except ControlRoomError as error:
-            personal_error = str(error)
-            out["personal_available"] = False
-            out["personal_error"] = personal_error
-        worker_cards = []
-        worker_error = None
-        try:
-            worker_cards = [dict(c) for c in self.worker.presets()]
-        except ControlRoomError as error:
-            worker_error = str(error)
-            out["worker_available"] = False
-            out["worker_error"] = worker_error
-        runtimes = None
-        if not personal_error:
+            registry_error = str(error)
+            out["registry_available"] = False
+            out["registry_error"] = registry_error
+        if self.worker is self.registry:
+            worker_cards, worker_error = registry_cards, registry_error
+            out["worker_available"] = out["registry_available"]
+            out["worker_error"] = registry_error
+        else:
+            worker_cards = []
+            worker_error = None
             try:
-                runtimes = self.personal_runtimes()
-            except ControlRoomError:
-                runtimes = None
+                worker_cards = [dict(card) for card in self.worker.presets()]
+            except ControlRoomError as error:
+                worker_error = str(error)
+                out["worker_available"] = False
+                out["worker_error"] = worker_error
+        runtimes = None
+        try:
+            runtimes = self.personal_runtimes()
+        except ControlRoomError as error:
+            out["personal_available"] = False
+            out["personal_error"] = str(error)
         selections = self.store.all()
+        labels = {"conversation": self.registry_id, "local": self.registry_id, "worker": "worker"}
         for scope in SCOPES:
-            source_cards = worker_cards if scope == "worker" else personal_cards
-            available = (not worker_error) if scope == "worker" else (not personal_error)
-            eligible = [dict(c) for c in source_cards if self._eligible(scope, c, runtimes)]
+            source_cards = worker_cards if scope == "worker" else registry_cards
+            source_available = (not worker_error) if scope == "worker" else (not registry_error)
+            eligible = [card_snapshot(dict(card), labels[scope]) for card in source_cards
+                        if self._eligible(scope, card, runtimes)]
             record = selections.get(scope)
             chosen = None
             valid = False
             if record:
                 chosen = next((c for c in eligible if c.get("id") == record.get("core_id")), None)
                 if chosen is None and record.get("core_name"):
-                    chosen = {"id": record.get("core_id"), "name": record.get("core_name")}
-                valid = any(c.get("id") == record.get("core_id") for c in eligible) if available else True
+                    chosen = {"id": record.get("core_id"), "name": record.get("core_name"),
+                              "registry": record.get("registry"), "digest": record.get("digest")}
+                valid = any(c.get("id") == record.get("core_id") for c in eligible) if source_available else True
             out["scopes"][scope] = {
-                "available": available, "cards": [_card_view(c) for c in eligible],
+                "available": source_available,
+                "execution_available": (scope == "worker") or out["personal_available"],
+                "cards": [_card_view(c) for c in eligible],
                 "selected": {**_card_view(chosen), "id": chosen.get("id"), "name": chosen.get("name"),
                              "valid": valid} if chosen else None,
                 "selected_id": record.get("core_id") if record else None,
@@ -253,9 +403,14 @@ class CoreDirectory:
 
 def format_cores(summary, max_chars=1900):
     lines = []
-    personal_state = "available" if summary.get("personal_available") else f"unavailable ({summary.get('personal_error')})"
-    worker_state = "available" if summary.get("worker_available") else f"unavailable ({summary.get('worker_error')})"
-    lines.append(f"Personal Control Room: {personal_state}")
+    registry_state = ("available" if summary.get("registry_available")
+                      else f"unavailable ({summary.get('registry_error')})")
+    personal_state = ("available" if summary.get("personal_available")
+                      else f"unavailable ({summary.get('personal_error')})")
+    worker_state = ("available" if summary.get("worker_available")
+                    else f"unavailable ({summary.get('worker_error')})")
+    lines.append(f"Core registry ({summary.get('registry_id')} · Control Room): {registry_state}")
+    lines.append(f"Personal execution host: {personal_state}")
     for scope in ("conversation", "local"):
         info = summary["scopes"][scope]
         selected = info.get("selected")
@@ -268,7 +423,7 @@ def format_cores(summary, max_chars=1900):
             prefix = "* " if selected and card.get("id") == selected.get("id") else "  - "
             lines.append(prefix + card_line(card))
         if not info.get("cards"):
-            lines.append("  (no eligible cards on the personal host)")
+            lines.append("  (no eligible cards in the registry)")
     lines.append(f"Worker Control Room: {worker_state}")
     winfo = summary["scopes"]["worker"]
     selected = winfo.get("selected")

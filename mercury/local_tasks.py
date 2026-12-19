@@ -21,7 +21,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import proxy
-from .control_room import ControlRoomClient, ControlRoomError
+from .control_room import ControlRoomClient, ControlRoomError, turn_core_fields
 from .cores import CoreDirectory
 
 logger = logging.getLogger(__name__)
@@ -92,6 +92,7 @@ class LocalStore:
                 workspace_id TEXT,
                 runtime_id TEXT,
                 core_id TEXT,
+                core_snapshot TEXT,
                 task_conversation_id TEXT,
                 session_id TEXT,
                 turn_id TEXT,
@@ -123,6 +124,9 @@ class LocalStore:
                 ("approval_request_id", "TEXT"), ("approval_detail", "TEXT"),
                 ("approval_kind", "TEXT"), ("approval_notified", "INTEGER NOT NULL DEFAULT 0"),
                 ("core_id", "TEXT"),
+                # The exact registry execution fields the task started with, re-sent verbatim on
+                # every rollover/resume: a registry edit mid-task must not change its execution.
+                ("core_snapshot", "TEXT"),
             ):
                 if name not in columns:
                     db.execute(f"ALTER TABLE local_tasks ADD COLUMN {name} {definition}")
@@ -183,7 +187,7 @@ class LocalStore:
 
     def create_task(self, *, thread_key, objective, agreed_scope, completion_criteria,
                     originating_conversation_id, authorization_reference, workspace_id, runtime_id,
-                    core_id=None):
+                    core_id=None, core_snapshot=None):
         task_id = uuid4().hex
         now = _now()
         with self.lock, self._db() as db:
@@ -197,10 +201,12 @@ class LocalStore:
                 raise RuntimeError("An active local task already owns this conversation.")
             db.execute(
                 "INSERT INTO local_tasks(task_id,thread_key,state,objective,agreed_scope,completion_criteria,"
-                "originating_conversation_id,authorization_reference,workspace_id,runtime_id,core_id,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "originating_conversation_id,authorization_reference,workspace_id,runtime_id,core_id,"
+                "core_snapshot,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task_id, thread_key, "STARTING_LOCAL_TASK", objective, agreed_scope, completion_criteria,
-                 originating_conversation_id, authorization_reference, workspace_id, runtime_id, core_id, now, now),
+                 originating_conversation_id, authorization_reference, workspace_id, runtime_id, core_id,
+                 core_snapshot, now, now),
             )
         return self.get_task(task_id)
 
@@ -243,7 +249,7 @@ class LocalStore:
             "error", "checkpoint_turn_id", "checkpoint_state", "approval_request_id", "approval_detail",
             "approval_kind", "approval_notified", "awaiting_user", "cancel_requested",
             "completion_sent", "task_conversation_id", "session_id", "turn_id", "cursor", "finished_at",
-            "runtime_id", "core_id",
+            "runtime_id", "core_id", "core_snapshot",
         }
         values = {key: value for key, value in fields.items() if key in allowed}
         if not values:
@@ -497,6 +503,15 @@ class MercuryTaskService:
         else:
             raise ValueError("The local task has no recorded core.")
         body = {**route, "question": question, "rollover": bool(rollover)}
+        stored = task.get("core_snapshot")
+        if stored:
+            try:
+                fields = json.loads(stored)
+            except ValueError:
+                raise ValueError("The local task's recorded core snapshot is unreadable; reselect the local core.")
+            if not isinstance(fields, dict):
+                raise ValueError("The local task's recorded core snapshot is unreadable; reselect the local core.")
+            body.update(fields)
         if conversation_id:
             body["conversationId"] = conversation_id
         if resume_from:
@@ -527,6 +542,7 @@ class MercuryTaskService:
             raise ValueError("The Mercury local workspace is unavailable.")
         card = self._local_core()
         scope_id = self._mind_id()
+        core_fields = turn_core_fields(card)
         auth = request.get("authorization_reference") or (
             f"discord message {getattr(source, 'message_id', '') or ''} by {source.user_id} in {source.chat_id}")
         task = self.store.create_task(
@@ -534,6 +550,7 @@ class MercuryTaskService:
             completion_criteria=criteria, originating_conversation_id=originating_conversation_id,
             authorization_reference=auth, workspace_id=self.config["local_workspace_id"],
             runtime_id=card.get("runtimeId") or card.get("cli") or "", core_id=card["id"],
+            core_snapshot=json.dumps(core_fields, ensure_ascii=False, sort_keys=True) if core_fields else None,
         )
         question = (
             "[Mercury local maintenance task]\n"

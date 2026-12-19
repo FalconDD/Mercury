@@ -16,6 +16,26 @@ from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
 PAIRING_APP_ID = 0x43525031
+# The immutable per-turn view of a card the personal host resolves against. A
+# worker card carries none: the worker host resolves its own registry, and the
+# execution contract exists only for the personal host.
+SNAPSHOT_FIELDS = ("id", "name", "endpoint", "model", "cli", "internet", "provider", "runtimeId")
+
+
+def turn_core_fields(core):
+    """The registry-execution fields a personal-scope turn body carries.
+
+    The host resolves ``coreRegistry``/``coreDigest`` once and freezes
+    ``coreSnapshot`` for the turn, so a rename or a later registry edit cannot
+    change a running turn's execution. Empty for a worker card or no card.
+    """
+    if not core or core.get("registry") in (None, "worker"):
+        return {}
+    return {
+        "coreRegistry": core.get("registry"),
+        "coreDigest": core.get("digest"),
+        "coreSnapshot": {field: core.get(field) for field in SNAPSHOT_FIELDS},
+    }
 
 
 class ControlRoomError(RuntimeError):
@@ -94,19 +114,30 @@ class ControlRoomClient:
     def presets(self):
         return self.request("GET", "/api/core-presets").get("presets", [])
 
+    def registry_status(self):
+        """The execution host's core-registry contract, or raise when it predates it.
+
+        ``GET /api/core-registry`` advertises the trusted registry ids this host
+        will resolve a turn's ``coreRegistry`` against. A host without the route
+        answers 404; callers must treat that as "cannot execute registry cores",
+        never as permission to fall back to a local card.
+        """
+        return self.request("GET", "/api/core-registry", timeout=5)
+
     def preset(self, preset_id: str):
         return self.request("GET", f"/api/core-presets/{preset_id}")
 
     def simple_chat(self, mind_id: str, preset_id: str, question: str, *,
                     conversation_id: str | None = None, files: list | None = None,
                     remember: bool = True, new_conversation: bool = False,
-                    conversation_uid: str | None = None):
+                    conversation_uid: str | None = None, core: dict | None = None):
         body = {
             "presetId": preset_id,
             "question": question,
             "remember": bool(remember),
             "requestId": str(uuid4()),
         }
+        body.update(turn_core_fields(core))
         if new_conversation:
             body["conversationId"] = None
         elif conversation_uid:
