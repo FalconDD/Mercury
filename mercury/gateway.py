@@ -135,7 +135,12 @@ async def _notify_turn_claim(runner, reply, text, thread_key, source, result):
             conversation_uid = str(result.get("conversationUid") or result.get("conversationId") or "")
             conversation_id = str(result.get("conversationId") or "")
         origin = origin_from_source(source)
-        bind_dispatch_origins(thread_key, origin, question=text, conversation_id=conversation_id)
+        bound = bind_dispatch_origins(thread_key, origin, question=text,
+                                      conversation_id=conversation_id)
+        # The acceptance receipt is posted off its own claim, independently of the completion-
+        # notification registration below: a refused or lost registration must never make an
+        # already-started dispatch look as if it was never accepted.
+        await notifier_for(runner).deliver_receipts(runner, bound)
         await notifier_for(runner).bind_requests(
             runner, question=text, thread_key=thread_key, origin=origin,
             conversation_uid=conversation_uid,
@@ -641,13 +646,15 @@ async def _chat_command(runner, event, source, command, args):
         review = _review_service(runner).status_text()
         return ("Chat mode — no active local task." + (("\n" + review) if review else "")
                 + "\n\n" + dispatch_status_text())
-    if command in ("steer", "cancel", "answer", "grant"):
+    if command in ("steer", "cancel", "answer", "grant", "approve", "deny"):
         if not _conversation_runtime_enabled():
             return {
                 "steer": "No active local task to steer.",
                 "cancel": "No active local task to cancel.",
                 "answer": "No conversation checkpoint is waiting for an answer.",
                 "grant": "The conversation runtime is disabled.",
+                "approve": "No active local task approval is pending.",
+                "deny": "No active local task approval is pending.",
             }[command]
         try:
             return await asyncio.to_thread(
@@ -658,10 +665,8 @@ async def _chat_command(runner, event, source, command, args):
             return f"Conversation {command} failed: {error}"
     if command == "ripcord":
         return "No active local task."
-    if command in ("approve", "deny"):
-        return "No active local task approval is pending."
     return ("That command isn't available in Mercury chat. Available: /status, /cancel, /steer, "
-            "/answer, /grant, /ripcord, /core, /cores, /skills, /skill.")
+            "/answer, /approve, /deny, /grant, /ripcord, /core, /cores, /skills, /skill.")
 
 
 def _chat_error_reply(error):

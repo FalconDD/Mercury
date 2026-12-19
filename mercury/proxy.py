@@ -464,6 +464,8 @@ class Dispatches(EventSubscriptions):
         except sqlite3.OperationalError as exc:
             if "duplicate column name" not in str(exc).lower():
                 raise
+            return False
+        return True
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=8)

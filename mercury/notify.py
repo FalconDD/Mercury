@@ -257,6 +257,35 @@ def decision_notice_text(payload, decision_id, question):
     ])
 
 
+def receipt_notice_text(payload):
+    """The host's acceptance receipt for one dispatch it admitted.
+
+    This states only what the host itself verified — the dispatch was admitted and is recorded,
+    with its worker identity and workspace — never that the worker has run or produced a result.
+    It is independent of any model prose and of the dispatch's later outcome, so a refused or
+    lost completion-notification registration can never make an already-started dispatch look as
+    if it was never accepted.
+    """
+    dispatch_id = payload.get("id") or payload.get("dispatch_id") or "unknown"
+    surface = payload.get("surface") or "unknown"
+    core_id = payload.get("core_id") or "-"
+    workspace = payload.get("workspace")
+    if isinstance(workspace, dict):
+        workspace_name = workspace.get("name") or workspace.get("id")
+    else:
+        workspace_name = payload.get("workspace_name") or payload.get("workspace_id")
+    status = str(payload.get("status") or "unknown")
+    return "\n".join([
+        f"Dispatch {dispatch_id} was accepted and started.",
+        f"Worker: surface {surface}, core {core_id}, workspace {workspace_name or 'unknown'}.",
+        f"Registry state: {status}.",
+        "(This is the host's acceptance receipt: the dispatch was admitted and is recorded. It is "
+        "not confirmation that the worker has run or finished, and no result is claimed here.)",
+        "(Posted by the Mercury host when this dispatch was accepted; no subscription or polling "
+        "is needed.)",
+    ])
+
+
 def unsupported_notice_text(sub):
     return ("Lifecycle-event notifications are unavailable for dispatch "
             f"{sub.get('dispatch_id')}: this Control Room host does not serve the lifecycle-events "
@@ -314,10 +343,14 @@ def bind_dispatch_origins(thread_key, origin, *, question="", conversation_id=""
     Recorded by the proxy process while the model ran the turn; the host alone holds the verified
     inbound origin, so it stamps it here. A bound dispatch can then be announced the moment it
     pauses on a decision — whether or not anything was subscribed — and only to this conversation.
-    Never model text, never another chat's origin.
+    Never model text, never another chat's origin. Returns the dispatch ids it bound, so the caller
+    can post each accepted dispatch's receipt without waiting for a sweep.
     """
+    bound = []
     for request in claim_origin_requests(question, conversation_id):
         proxy.DISPATCHES.bind_dispatch_origin(request["dispatch_id"], thread_key, origin)
+        bound.append(request["dispatch_id"])
+    return bound
 
 
 def notifier_for(runner):
@@ -386,6 +419,23 @@ class MercuryNotifier:
         if payload.get("status") in proxy.TERMINAL_STATES:
             await self._deliver(runner, watch, payload)
 
+    async def deliver_receipts(self, runner, dispatch_ids):
+        """Post the acceptance receipt for each dispatch a turn just bound, off the sweep.
+
+        Called synchronously at bind time so a dispatch a turn just started is receipted in that
+        same turn. Each receipt is claimed by its dispatch id, so a receipt already claimed or
+        announced by another pass is skipped, and a whole batch never waits for the sweep. A
+        single send failure is logged and left to the sweep rather than dropping the rest.
+        """
+        if not dispatch_ids:
+            return
+        for target in proxy.DISPATCHES.receipt_targets(dispatch_ids):
+            try:
+                await self._deliver_receipt(runner, target)
+            except Exception:
+                logger.exception("Mercury acceptance receipt failed for dispatch %s",
+                                 target.get("dispatch_id"))
+
     # -- delivery -----------------------------------------------------------------
     async def reconcile(self, runner):
         """One sweep: post the notice for every watched dispatch that has ended."""
@@ -412,6 +462,10 @@ class MercuryNotifier:
         # paths see the same pause, whichever claims it first is the one the user hears from, and
         # this one needs no subscription to have been made.
         await self._sweep_decisions(runner)
+        # Acceptance receipts are the same kind of sink-side rescue sweep: a dispatch bound while
+        # the turn ran but whose receipt could not be posted then is owed here, independently of
+        # whether any completion notification was ever registered.
+        await self._sweep_receipts(runner)
         await self._sweep_events(runner)
 
     async def _sweep_decisions(self, runner):
@@ -437,6 +491,52 @@ class MercuryNotifier:
             except Exception:
                 logger.exception("Mercury mandatory decision notice failed for dispatch %s",
                                  dispatch_id)
+
+    async def _sweep_receipts(self, runner):
+        """Post the acceptance receipt owed for every bound dispatch that has none yet.
+
+        A receipt is owed once per accepted dispatch, so this reads the same origin rows the
+        decision sweep does, independently of the dispatch's own status: acceptance already
+        happened whether or not the worker has finished and whether or not a completion
+        notification was ever registered. The dispatch-keyed claim makes the bind-time posting and
+        this rescue sweep send exactly one.
+        """
+        for target in proxy.DISPATCHES.receipt_targets():
+            try:
+                await self._deliver_receipt(runner, target)
+            except Exception:
+                logger.exception("Mercury acceptance receipt failed for dispatch %s",
+                                 target.get("dispatch_id"))
+
+    async def _deliver_receipt(self, runner, target):
+        """Post one acceptance receipt through its dispatch-id-keyed single claim.
+
+        The claim is keyed by the dispatch id alone (never prompt text, never the notify watch), so
+        a refused completion-notification registration cannot make an already-started dispatch look
+        unaccepted: the receipt is independent of the watch entirely. A genuine send failure is
+        recorded and re-raised so the caller's later sweep retries it.
+        """
+        dispatch_id = str(target.get("dispatch_id") or "")
+        attempts = proxy.DISPATCHES.claim_dispatch_receipt(
+            dispatch_id, stale_before=time.time() - CLAIM_GRACE_SECONDS)
+        if attempts is None:
+            return False
+        try:
+            await deliver_notice(runner, target, receipt_notice_text(target))
+        except Exception as error:
+            if attempts >= MAX_DELIVERY_ATTEMPTS:
+                proxy.DISPATCHES.retire_dispatch_receipt(dispatch_id, error)
+                logger.error("Mercury acceptance receipt for dispatch %s was not delivered after "
+                             "%d attempts: %r", dispatch_id, attempts, error)
+            else:
+                proxy.DISPATCHES.release_dispatch_receipt(dispatch_id, error)
+                logger.warning("Mercury acceptance receipt for dispatch %s deferred (attempt %d): "
+                               "%r", dispatch_id, attempts, error, exc_info=True)
+            raise
+        proxy.DISPATCHES.mark_dispatch_receipt_announced(dispatch_id)
+        logger.info("Mercury acceptance receipt for dispatch %s delivered to %s/%s", dispatch_id,
+                    target.get("platform"), target.get("chat_id"))
+        return True
 
     async def _sweep_events(self, runner):
         """Read each open subscription's own chain and post one notice per subscribed event.

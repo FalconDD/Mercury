@@ -40,13 +40,58 @@ PROFILE = "conversation"
 HOST_OWNER = "host"
 RECALL_LIMIT = 8
 CHAIN_LIMIT = 16
-PENDING_STATES = ("starting", "watching", "awaiting_decision")
+PENDING_STATES = ("starting", "watching", "awaiting_decision", "awaiting_approval")
 TERMINAL_STATES = ("done", "cancelled", "failed")
 _HEX_ID = re.compile(r"[a-f0-9]{32}")
+# Control Room's live native-turn approval contract, from the host's own event log: the page
+# ``status`` is ``approval`` exactly while the host holds an approval; an ``approval`` event adds a
+# request (``requestId``/``kind``/``detail``) and an ``approvalResolved`` event drops one. The
+# requestId is the host's own identity for the pause, so /approve and /deny address it verbatim.
+APPROVAL_STATUS = "approval"
+APPROVAL_EVENT = "approval"
+APPROVAL_RESOLVED_EVENT = "approvalResolved"
 
 
 def _now():
     return time.time()
+
+
+def _json_list(raw):
+    """A stored JSON list from a column (absent or unreadable reads as empty)."""
+    try:
+        items = json.loads(raw) if isinstance(raw, str) and raw else (raw or [])
+    except (TypeError, ValueError):
+        return []
+    return list(items) if isinstance(items, list) else []
+
+
+def _pending_approvals(raw):
+    """The pending native approval requests a stored row carries, each ``{requestId, kind,
+    detail}``. Malformed entries are dropped rather than invented; the requestId is required.
+    """
+    out = []
+    for item in _json_list(raw):
+        if not isinstance(item, dict):
+            continue
+        request_id = str(item.get("requestId") or "").strip()
+        if request_id:
+            out.append({"requestId": request_id,
+                        "kind": str(item.get("kind") or ""),
+                        "detail": str(item.get("detail") or "")})
+    return out
+
+
+def _event_cursor(page):
+    """The highest sequence a native event page advanced to: its own cursor or any event's.
+
+    The host serves the page cursor as the high-water mark, but an event carrying its own cursor
+    is honoured too, so the stored offset never re-reads an event the host already returned.
+    """
+    cursors = [value for value in (page.get("cursor"),) if isinstance(value, (int, float))]
+    for item in page.get("events") or []:
+        if isinstance(item, dict) and isinstance(item.get("cursor"), (int, float)):
+            cursors.append(item["cursor"])
+    return int(max(cursors)) if cursors else 0
 
 
 def load_config():
@@ -93,6 +138,10 @@ class ConversationStore:
                 grant_mode TEXT,
                 pending_decision TEXT,
                 decision_notified INTEGER NOT NULL DEFAULT 0,
+                event_session TEXT,
+                event_cursor INTEGER NOT NULL DEFAULT 0,
+                pending_approvals TEXT,
+                announced_approvals TEXT,
                 message_id TEXT,
                 state TEXT NOT NULL DEFAULT 'watching',
                 delivered INTEGER NOT NULL DEFAULT 0,
@@ -100,6 +149,17 @@ class ConversationStore:
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             )""")
+            # Additive on a row written before native approvals existed. ``event_session`` is the
+            # live session the stored ``event_cursor`` belongs to: a session change (a rollover, a
+            # next turn) invalidates the cursor, so it is reset rather than read against the wrong
+            # log. ``pending_approvals`` is the JSON set of requests the host is holding, and
+            # ``announced_approvals`` the ids already announced, so each is announced once. A
+            # database written before this change tolerates the duplicate ALTER of a fresh one.
+            for name, definition in (("event_session", "TEXT"),
+                                     ("event_cursor", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("pending_approvals", "TEXT"),
+                                     ("announced_approvals", "TEXT")):
+                self._add_column(db, name, definition)
             db.execute("""CREATE TABLE IF NOT EXISTS conversation_queue (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 thread_key TEXT NOT NULL,
@@ -115,6 +175,15 @@ class ConversationStore:
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
         return db
+
+    @staticmethod
+    def _add_column(db, name, definition):
+        """Add an additive column, tolerating a migration that already ran."""
+        try:
+            db.execute(f"ALTER TABLE conversation_turns ADD COLUMN {name} {definition}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
 
     def get(self, thread_key):
         with self._db() as db:
@@ -133,7 +202,9 @@ class ConversationStore:
                 "ON CONFLICT(thread_key) DO UPDATE SET conversation_id=excluded.conversation_id,"
                 "session_id=excluded.session_id, turn_id=excluded.turn_id, core_id=excluded.core_id,"
                 "question=excluded.question, recall_ids=excluded.recall_ids, answer='', "
-                "pending_decision=NULL, decision_notified=0, message_id=excluded.message_id, "
+                "pending_decision=NULL, decision_notified=0, event_session=NULL, event_cursor=0, "
+                "pending_approvals=NULL, announced_approvals=NULL, "
+                "message_id=excluded.message_id, "
                 "grant_workspace=excluded.grant_workspace, grant_mode=excluded.grant_mode, "
                 "state='watching', delivered=0, error=NULL, updated_at=excluded.updated_at",
                 (str(thread_key), conversation_id, session_id, turn_id, core_id, str(question or ""),
@@ -145,7 +216,8 @@ class ConversationStore:
         allowed = {
             "conversation_id", "session_id", "turn_id", "core_id", "question", "answer",
             "recall_ids", "grant_workspace", "grant_mode", "pending_decision",
-            "decision_notified", "message_id", "state", "delivered", "error",
+            "decision_notified", "event_session", "event_cursor", "pending_approvals",
+            "announced_approvals", "message_id", "state", "delivered", "error",
         }
         values = {key: value for key, value in fields.items() if key in allowed}
         if not values:
@@ -177,9 +249,11 @@ class ConversationStore:
     def pending_thread_keys(self):
         """Conversations whose answer is still owed (the restart recovery reads this)."""
         with self._db() as db:
+            placeholders = ",".join("?" for _ in PENDING_STATES)
             rows = db.execute(
-                "SELECT thread_key FROM conversation_turns WHERE delivered=0 AND state IN (?,?,?) "
-                "ORDER BY updated_at", (*PENDING_STATES,)).fetchall()
+                f"SELECT thread_key FROM conversation_turns WHERE delivered=0 "
+                f"AND state IN ({placeholders}) ORDER BY updated_at",
+                (*PENDING_STATES,)).fetchall()
         return [row["thread_key"] for row in rows]
 
     def busy(self, thread_key):
@@ -407,6 +481,10 @@ class ConversationService:
         row = self.store.get(thread_key)
         if command == "grant":
             return self._grant_command(args, row)
+        # Before the terminal-state guard: an approval's own refusal ("nothing is pending") is the
+        # honest answer, not the generic "not available" an unhandled command would get.
+        if command in ("approve", "deny"):
+            return self._approval_command(command, args, row, thread_key)
         if row is None or row.get("state") in TERMINAL_STATES or not row.get("conversation_id"):
             return {
                 "steer": "No active conversation turn to steer.",
@@ -469,6 +547,52 @@ class ConversationService:
         return (f"Conversation workspace {workspace} granted ({grant.get('mode') or mode})."
                 + (f" Expires {expiry}." if expiry else ""))
 
+    def _approval_command(self, command, args, row, thread_key):
+        """Answer one pending native approval on the live session that raised it.
+
+        The requestId is the host's own identity for the pause, so it is addressed verbatim: an
+        explicit first argument names it, a sole pending request needs no argument, and several
+        pending requests are refused with their ids named rather than guessed between. The host
+        refuses an id that is no longer pending; that stale id is dropped and the refusal is
+        honest, never a claim that something was answered.
+        """
+        decision = "approve" if command == "approve" else "decline"
+        pending = _pending_approvals((row or {}).get("pending_approvals"))
+        if row is None or row.get("state") in TERMINAL_STATES or not pending:
+            return "No conversation approval is pending."
+        ids = [item["requestId"] for item in pending]
+        request_id = str(args or "").strip().split(" ")[0] if str(args or "").strip() else ""
+        if request_id:
+            if request_id not in ids:
+                return (f"Approval request {request_id} is not pending. Pending: "
+                        + ", ".join(ids) + ".")
+        elif len(ids) == 1:
+            request_id = ids[0]
+        else:
+            return ("Several approvals are pending; name the one to answer: "
+                    + ", ".join(f"/{command} {item}" for item in ids) + ".")
+        session_id = str(row.get("event_session") or row.get("session_id") or "")
+        try:
+            self.client.native_decide(self._mind_id(), session_id, request_id, decision)
+        except ControlRoomError as error:
+            if error.status == 400:
+                self._drop_pending_approval(thread_key, request_id)
+                return (f"Approval request {request_id} is no longer pending on the host; "
+                        "nothing was answered.")
+            raise
+        self._drop_pending_approval(thread_key, request_id)
+        return f"Approval request {request_id} {'approved' if decision == 'approve' else 'denied'}."
+
+    def _drop_pending_approval(self, thread_key, request_id):
+        """Remove one answered request from the stored set and settle the turn's state."""
+        row = self.store.get(thread_key) or {}
+        pending = [item for item in _pending_approvals(row.get("pending_approvals"))
+                   if item["requestId"] != request_id]
+        self.store.update(
+            thread_key,
+            pending_approvals=json.dumps(pending, ensure_ascii=False) if pending else None,
+            state="awaiting_approval" if pending else "watching")
+
     # -- following the host-owned chain ------------------------------------------
     def _read_chain(self, mind_id, conversation_id, head):
         """The host's own continuation chain, deepest last, and whether it ended."""
@@ -514,10 +638,17 @@ class ConversationService:
         except Exception:
             logger.exception("Mercury conversation notification binding failed")
         try:
-            bind_dispatch_origins(thread_key, origin, question=question,
-                                  conversation_id=conversation_id)
+            bound = bind_dispatch_origins(thread_key, origin, question=question,
+                                          conversation_id=conversation_id)
         except Exception:
             logger.exception("Mercury conversation dispatch-origin binding failed")
+            bound = []
+        # The acceptance receipt goes off its own dispatch-keyed claim, independently of the
+        # completion-notification registration above: a refused registration never undoes it.
+        try:
+            await notifier_for(runner).deliver_receipts(runner, bound)
+        except Exception:
+            logger.exception("Mercury conversation acceptance receipt delivery failed")
 
     async def _send(self, runner, source, text, *, reply_to=None):
         if not text:
@@ -531,11 +662,16 @@ class ConversationService:
     async def poll_once(self, runner, source, thread_key):
         """Read the chain once, deliver its final answer, and report whether it settled."""
         row = self.store.get(thread_key)
-        if row is None or row.get("state") in TERMINAL_STATES or row.get("delivered"):
+        if row is None:
+            return True
+        # Bind before any short-circuit: a turn that is already terminal or delivered may still owe
+        # the notification and dispatch-origin rows it recorded (a request made and honoured within
+        # the same turn, or a first-turn race), and binding is idempotent.
+        await self._bind_turn_requests(runner, source, thread_key, row)
+        if row.get("state") in TERMINAL_STATES or row.get("delivered"):
             return True
         if not row.get("conversation_id") or not row.get("turn_id"):
             return False
-        await self._bind_turn_requests(runner, source, thread_key, row)
         mind_id = self._mind_id()
         try:
             head = await asyncio.to_thread(
@@ -547,18 +683,23 @@ class ConversationService:
         chain, complete = await asyncio.to_thread(
             self._read_chain, mind_id, row["conversation_id"], head)
         last = chain[-1]
+        if last.get("id") and last["id"] != row.get("turn_id"):
+            self.store.update(thread_key, session_id=last["id"], turn_id=last["id"])
+            row = self.store.get(thread_key) or row
         pending = last.get("pendingDecision")
         if isinstance(pending, dict):
             await self._announce_decision(runner, source, thread_key, row, pending)
             return False
-        if last.get("id") and last["id"] != row.get("turn_id"):
-            self.store.update(thread_key, session_id=last["id"], turn_id=last["id"])
+        # Native approvals are read on the live session before the terminal check: a page whose
+        # status is no longer an approval clears a stale pending set, and a fresh request is
+        # surfaced the moment the turn raises it.
+        await self._poll_approvals(runner, source, thread_key, row)
         if not complete or not last.get("terminal"):
             return False
         answer = str(last.get("answer") or "").strip()
         if not answer:
             answer = "I couldn't produce a reply this turn. Nothing was claimed as saved."
-        self.store.update(thread_key, state="done", answer=answer)
+        self.store.update(thread_key, state="done", answer=answer, pending_approvals=None)
         if not self.store.claim_delivery(thread_key):
             return True
         try:
@@ -571,6 +712,85 @@ class ConversationService:
             self.store.update(thread_key, delivered=0, state="watching")
             return False
         return True
+
+    async def _poll_approvals(self, runner, source, thread_key, row):
+        """Surface the native approvals a live turn is holding, and clear them when it stops.
+
+        Control Room's own event log is the only authority on a pending native approval, so it is
+        read on the live session before the turn is treated as settled: an ``approval`` event adds
+        a request and an ``approvalResolved`` event drops one, and the page's own ``status`` being
+        anything but ``approval`` means the host holds nothing, which clears a stale set. A session
+        that no longer holds the turn refuses the read; that is "no events", never evidence about
+        the turn, so the stored set is left as it was. The stored cursor belongs to one session, so
+        a session change (a rollover, the next turn) resets it rather than reading the new log from
+        the old offset. Each fresh request is announced once, keyed by its requestId.
+        """
+        session_id = str(row.get("session_id") or "")
+        if not session_id:
+            return row
+        cursor = int(row.get("event_cursor") or 0)
+        if str(row.get("event_session") or "") != session_id:
+            cursor = 0
+        try:
+            page = await asyncio.to_thread(
+                self.client.native_events, self._mind_id(), session_id, after=cursor)
+        except ControlRoomError:
+            return row
+        page = page if isinstance(page, dict) else {}
+        pending = {item["requestId"]: item
+                   for item in _pending_approvals(row.get("pending_approvals"))}
+        for item in page.get("events") or []:
+            if not isinstance(item, dict):
+                continue
+            request_id = str(item.get("requestId") or "").strip()
+            if not request_id:
+                continue
+            if item.get("type") == APPROVAL_RESOLVED_EVENT:
+                pending.pop(request_id, None)
+            elif item.get("type") == APPROVAL_EVENT:
+                pending[request_id] = {"requestId": request_id,
+                                       "kind": str(item.get("kind") or ""),
+                                       "detail": str(item.get("detail") or "")}
+        if page.get("status") != APPROVAL_STATUS:
+            pending = {}
+        announced = set(_json_list(row.get("announced_approvals")))
+        fresh = [item for request_id, item in pending.items() if request_id not in announced]
+        announced.update(item["requestId"] for item in fresh)
+        self.store.update(
+            thread_key, event_session=session_id,
+            event_cursor=max(cursor, _event_cursor(page)),
+            pending_approvals=(json.dumps(list(pending.values()), ensure_ascii=False)
+                               if pending else None),
+            announced_approvals=json.dumps(sorted(announced), ensure_ascii=False) if announced else None,
+            state="awaiting_approval" if pending else "watching")
+        # Marked announced before the send, exactly as the decision announcement is: a request is
+        # surfaced at most once, never a duplicate on a later poll.
+        for item in fresh:
+            await self._announce_approval(runner, source, thread_key, row, item)
+        return self.store.get(thread_key) or row
+
+    async def _announce_approval(self, runner, source, thread_key, row, approval):
+        """Surface one fresh native approval with the exact id /approve and /deny address.
+
+        The requestId is the host's own identity for the pause, so it is named verbatim; the
+        host's ``detail`` is quoted unedited, never paraphrased. When several requests are pending
+        the usage line names this one, because the bare command would be ambiguous.
+        """
+        request_id = approval["requestId"]
+        several = len(_pending_approvals((self.store.get(thread_key) or {}).get("pending_approvals"))) > 1
+        lines = ["The conversation turn is waiting for your approval.",
+                 f"Approval request: {request_id}"]
+        if approval.get("kind"):
+            lines.append(f"Kind: {approval['kind']}")
+        if approval.get("detail"):
+            lines.append("Detail (verbatim, as Control Room recorded it):")
+            lines.append(approval["detail"])
+        lines.append(f"Use /approve {request_id} or /deny {request_id}." if several
+                     else "Use /approve or /deny.")
+        try:
+            await self._send(runner, source, "\n".join(lines), reply_to=row.get("message_id"))
+        except Exception:
+            logger.exception("Mercury conversation approval announcement failed")
 
     async def _announce_decision(self, runner, source, thread_key, row, pending):
         if row.get("decision_notified"):

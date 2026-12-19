@@ -614,6 +614,15 @@ class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"lantern_worker_answer_decision dispatch_id={dispatch_id} "
                       f"decision_id={decision_id} answer=", text)
 
+    @staticmethod
+    def _notices(adapter):
+        """The decision announcements among the sends.
+
+        An accepted dispatch also owes its conversation one acceptance receipt, swept after the
+        decision notices; this class is about the notices, so the receipt is counted apart.
+        """
+        return [(chat_id, text) for chat_id, text in adapter.sent if "requested a decision" in text]
+
     async def test_a_paused_dispatch_is_announced_with_no_subscription_at_all(self):
         with tempfile.TemporaryDirectory() as tmp:
             registry = self._bind_registry(Path(tmp) / "dispatch.sqlite3")
@@ -624,14 +633,19 @@ class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
 
             await notifier.reconcile(_SubRunner(adapter))
 
-            self.assertEqual(len(adapter.sent), 1)
-            chat_id, text = adapter.sent[0]
+            notices = self._notices(adapter)
+            self.assertEqual(len(notices), 1)
+            chat_id, text = notices[0]
             self.assertEqual(chat_id, "chan-1")
             self.assert_actionable(text, dispatch_id, DECISION, MULTILINE_QUESTION)
+            # The dispatch was admitted, so the same sweep owes its one acceptance receipt too.
+            self.assertEqual(len(adapter.sent), 2)
 
-            # A second sweep re-reads the same live pause but the decision's claim is spent.
+            # A second sweep re-reads the same live pause but the decision's claim is spent, and
+            # the receipt is announced, so neither is posted twice.
             await notifier.reconcile(_SubRunner(adapter))
-            self.assertEqual(len(adapter.sent), 1)
+            self.assertEqual(self._notices(adapter), notices)
+            self.assertEqual(len(adapter.sent), 2)
 
     async def test_a_completion_only_subscription_still_gets_the_decision_notice(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -648,9 +662,10 @@ class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
 
             await notifier.reconcile(_SubRunner(adapter))
 
-            self.assertEqual(len(adapter.sent), 1)
-            self.assertEqual(adapter.sent[0][0], "chan-1")
-            self.assert_actionable(adapter.sent[0][1], dispatch_id, DECISION, MULTILINE_QUESTION)
+            notices = self._notices(adapter)
+            self.assertEqual(len(notices), 1)
+            self.assertEqual(notices[0][0], "chan-1")
+            self.assert_actionable(notices[0][1], dispatch_id, DECISION, MULTILINE_QUESTION)
 
     async def test_a_restarted_process_still_announces_once_and_never_twice(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -661,7 +676,7 @@ class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
             adapter = _SubAdapter()
             await notify.MercuryNotifier(interval=0.01, startup_delay=0).reconcile(
                 _SubRunner(adapter))
-            self.assertEqual(len(adapter.sent), 1)
+            self.assertEqual(len(self._notices(adapter)), 1)
 
             # A new host process opens the same durable state and sweeps the same live pause.
             restarted = self._bind_registry(path)
@@ -669,7 +684,7 @@ class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
             await notify.MercuryNotifier(interval=0.01, startup_delay=0).reconcile(
                 _SubRunner(adapter))
 
-            self.assertEqual(len(adapter.sent), 1)
+            self.assertEqual(len(self._notices(adapter)), 1)
 
     async def test_the_mandatory_and_subscribed_paths_share_one_notice(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -692,11 +707,12 @@ class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
             # One sweep runs the mandatory sweep first and then reads the same pause off the
             # subscription; the decision's own claim lets exactly one of them send.
             await notifier.reconcile(_SubRunner(adapter))
-            self.assertEqual(len(adapter.sent), 1)
-            self.assert_actionable(adapter.sent[0][1], dispatch_id, DECISION, MULTILINE_QUESTION)
+            notices = self._notices(adapter)
+            self.assertEqual(len(notices), 1)
+            self.assert_actionable(notices[0][1], dispatch_id, DECISION, MULTILINE_QUESTION)
 
             await notifier.reconcile(_SubRunner(adapter))
-            self.assertEqual(len(adapter.sent), 1)
+            self.assertEqual(self._notices(adapter), notices)
 
     async def test_each_pause_reaches_only_the_chat_that_dispatched_it(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -713,8 +729,9 @@ class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
             await notify.MercuryNotifier(interval=0.01, startup_delay=0).reconcile(
                 _SubRunner(adapter))
 
-            self.assertEqual(len(adapter.sent), 2)
-            by_chat = dict(adapter.sent)
+            notices = self._notices(adapter)
+            self.assertEqual(len(notices), 2)
+            by_chat = dict(notices)
             self.assertEqual(set(by_chat), {"chan-1", "chan-2"})
             self.assert_actionable(by_chat["chan-1"], first, DECISION, MULTILINE_QUESTION)
             self.assert_actionable(by_chat["chan-2"], second, OTHER_DECISION,
@@ -730,7 +747,10 @@ class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
                     dispatch_id = self._dispatch(registry)
                     self._pause(registry, dispatch_id, state=state)
                     await notifier.reconcile(_SubRunner(adapter))
-            self.assertEqual(adapter.sent, [])
+            # A resolved pause is never announced; each dispatch was still accepted, so its one
+            # acceptance receipt stands regardless of how the pause ended.
+            self.assertEqual(self._notices(adapter), [])
+            self.assertEqual(len(adapter.sent), 2)
 
 
 if __name__ == "__main__":

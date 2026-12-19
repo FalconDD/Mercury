@@ -435,6 +435,59 @@ class ExactlyOnceTests(_NotifierTestCase):
         self.assertIn("discord 500", row["last_error"])
 
 
+class AcceptanceReceiptTests(_NotifierTestCase):
+    """The host's acceptance receipt for an accepted dispatch, off the notify watch entirely.
+
+    A dispatch the host admitted owes the conversation that asked a receipt saying so. It is keyed
+    by the dispatch id alone, so a refused or lost completion-notification registration can never
+    make an already-started dispatch look as if it was never accepted.
+    """
+
+    def _accept(self, dispatch_id, *, question=QUESTION):
+        """The proxy recorded the origin while the model ran the turn; the host binds it."""
+        _insert(self.db_path, dispatch_id, status="running")
+        self.registry.record_dispatch_origin(dispatch_id, question)
+        return notify.bind_dispatch_origins(THREAD_KEY, ORIGIN, question=question)
+
+    @staticmethod
+    def _receipts(adapter):
+        return [text for _chat, text in adapter.sent if "was accepted and started" in text]
+
+    async def test_one_receipt_per_accepted_dispatch_however_often_it_is_posted(self):
+        bound = self._accept("a" * 32)
+
+        await self.notifier.deliver_receipts(self.runner, bound)
+        await self.notifier.deliver_receipts(self.runner, bound)
+
+        receipts = self._receipts(self.adapter)
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(self.adapter.sent[0][0], "chan-1")
+        self.assertIn("a" * 32, receipts[0])
+        # It states only what the host verified: acceptance, never that the worker ran.
+        self.assertIn("not confirmation that the worker has run", receipts[0])
+
+    async def test_a_refused_notify_registration_still_posts_the_acceptance_receipt(self):
+        # The dispatch was admitted and its origin bound, but no completion notification was ever
+        # registered: the receipt is owed regardless, and the sweep posts it.
+        self._accept("b" * 32)
+
+        await self.notifier.reconcile(self.runner)
+
+        self.assertEqual(len(self._receipts(self.adapter)), 1)
+        self.assertEqual(self.registry.pending_watches(), [])
+
+    async def test_a_failed_receipt_send_is_recovered_by_the_sweep_exactly_once(self):
+        bound = self._accept("c" * 32)
+        self.adapter.failures = 1
+
+        await self.notifier.deliver_receipts(self.runner, bound)
+        self.assertEqual(self._receipts(self.adapter), [])
+
+        await self.notifier.reconcile(self.runner)
+        await self.notifier.reconcile(self.runner)
+        self.assertEqual(len(self._receipts(self.adapter)), 1)
+
+
 class IndependenceTests(_NotifierTestCase):
     """N watches in different conversations neither block nor starve each other."""
 

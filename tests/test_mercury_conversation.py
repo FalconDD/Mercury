@@ -29,6 +29,8 @@ from mercury.proxy import Dispatches
 
 RECALL = "a" * 32
 DECISION = "d" * 32
+APPROVAL = "r" * 32
+APPROVAL_TWO = "s" * 32
 
 
 class FakeCores:
@@ -49,9 +51,28 @@ class FakeHost:
         self.grants = {}
         self.turns = {}
         self.turn_reads = []
+        self.events = []
+        self.event_status = "watching"
+        self.event_reads = []
+        self.decisions = []
+        self.decide_error = None
 
     def personal_ai(self):
         return self.mind
+
+    def native_events(self, mind_id, session_id, after=0, timeout=30):
+        """The live turn's event page: ``after`` is the exclusive cursor and ``status`` the host's
+        own page status (``approval`` exactly while it holds a native approval)."""
+        self.event_reads.append((session_id, int(after)))
+        events = [dict(item) for item in self.events if int(item.get("cursor") or 0) > int(after)]
+        cursor = max([int(after)] + [int(item.get("cursor") or 0) for item in self.events])
+        return {"events": events, "cursor": cursor, "status": self.event_status}
+
+    def native_decide(self, mind_id, session_id, request_id, decision, *, timeout=30):
+        if self.decide_error is not None:
+            raise self.decide_error
+        self.decisions.append((session_id, request_id, decision))
+        return {"status": "answered"}
 
     def worker_memory(self, mind_id, query="", *, limit=6):
         self.memory_calls.append((mind_id, query, limit))
@@ -320,6 +341,141 @@ class ChainDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(store.claim_delivery("thread"))
         self.assertFalse(store.claim_delivery("thread"))
+
+
+class NativeApprovalTests(unittest.IsolatedAsyncioTestCase):
+    """Native approvals: surfaced the moment the host raises one, answered by their exact id."""
+
+    def _raise(self, service, host, *, request_ids=(APPROVAL,), status="approval", events=None):
+        """A live turn whose host event log holds native approvals."""
+        host.events = list(events if events is not None else [
+            {"type": "approval", "cursor": index + 1, "requestId": request_id,
+             "kind": "shell", "detail": f"run {request_id}"}
+            for index, request_id in enumerate(request_ids)])
+        host.event_status = status
+        host.turns = {"t1": {"id": "t1", "terminal": False}}
+        service.start_turn("thread", "question", message_id="m-1")
+
+    async def test_a_native_approval_is_surfaced_once_with_its_exact_request_id(self):
+        service, host, _ = make_service(self)
+        self._raise(service, host)
+        adapter = Adapter()
+        runner = Runner(adapter)
+
+        self.assertFalse(await service.poll_once(runner, source(), "thread"))
+        self.assertFalse(await service.poll_once(runner, source(), "thread"))
+
+        self.assertEqual(len(adapter.sent), 1)
+        chat_id, text, reply_to = adapter.sent[0]
+        self.assertEqual(chat_id, "chan-1")
+        self.assertEqual(reply_to, "m-1")
+        self.assertIn(f"Approval request: {APPROVAL}", text)
+        self.assertIn("shell", text)
+        self.assertIn(f"run {APPROVAL}", text)  # the host's own detail, quoted verbatim
+        self.assertIn("Use /approve or /deny.", text)
+        row = service.store.get("thread")
+        self.assertEqual(row["state"], "awaiting_approval")
+        self.assertEqual([item["requestId"] for item in json.loads(row["pending_approvals"])],
+                         [APPROVAL])
+
+    async def test_approve_targets_the_pending_request_on_the_live_session(self):
+        service, host, _ = make_service(self)
+        self._raise(service, host)
+        await service.poll_once(Runner(Adapter()), source(), "thread")
+
+        result = service.command("approve", "", "thread")
+
+        self.assertEqual(result, f"Approval request {APPROVAL} approved.")
+        self.assertEqual(host.decisions, [("t1", APPROVAL, "approve")])
+        row = service.store.get("thread")
+        self.assertEqual(row["state"], "watching")
+        self.assertIsNone(row["pending_approvals"])
+
+    async def test_deny_maps_to_a_decline_decision(self):
+        service, host, _ = make_service(self)
+        self._raise(service, host)
+        await service.poll_once(Runner(Adapter()), source(), "thread")
+
+        result = service.command("deny", "", "thread")
+
+        self.assertEqual(result, f"Approval request {APPROVAL} denied.")
+        self.assertEqual(host.decisions, [("t1", APPROVAL, "decline")])
+
+    async def test_an_approval_with_nothing_pending_is_refused_without_a_host_call(self):
+        service, host, _ = make_service(self)
+        service.start_turn("thread", "question")
+
+        self.assertEqual(service.command("approve", "", "thread"),
+                         "No conversation approval is pending.")
+        self.assertEqual(service.command("deny", "", "thread"),
+                         "No conversation approval is pending.")
+        self.assertEqual(host.decisions, [])
+
+    async def test_several_pending_approvals_require_an_explicit_id(self):
+        service, host, _ = make_service(self)
+        self._raise(service, host, request_ids=(APPROVAL, APPROVAL_TWO))
+        adapter = Adapter()
+        await service.poll_once(Runner(adapter), source(), "thread")
+
+        # Each announcement names the id, because the bare command would be ambiguous.
+        self.assertEqual(len(adapter.sent), 2)
+        for _chat, text, _reply in adapter.sent:
+            self.assertIn("Use /approve ", text)
+        refusal = service.command("approve", "", "thread")
+
+        self.assertIn(APPROVAL, refusal)
+        self.assertIn(APPROVAL_TWO, refusal)
+        self.assertEqual(host.decisions, [])
+        self.assertEqual(service.command("approve", APPROVAL_TWO, "thread"),
+                         f"Approval request {APPROVAL_TWO} approved.")
+        self.assertEqual(host.decisions, [("t1", APPROVAL_TWO, "approve")])
+
+    async def test_a_stale_request_id_is_dropped_with_an_honest_refusal(self):
+        service, host, _ = make_service(self)
+        self._raise(service, host)
+        await service.poll_once(Runner(Adapter()), source(), "thread")
+        host.decide_error = ControlRoomError(400, "that request is no longer pending")
+
+        result = service.command("approve", "", "thread")
+
+        self.assertIn("no longer pending", result)
+        self.assertNotIn("approved", result)
+        self.assertIsNone(service.store.get("thread")["pending_approvals"])
+
+    async def test_a_resolved_event_drops_the_request_without_re_announcing_it(self):
+        service, host, _ = make_service(self)
+        self._raise(service, host)
+        adapter = Adapter()
+        await service.poll_once(Runner(adapter), source(), "thread")
+        host.events.append({"type": "approvalResolved", "cursor": 2, "requestId": APPROVAL})
+        host.event_status = "watching"
+
+        await service.poll_once(Runner(adapter), source(), "thread")
+
+        self.assertEqual(len(adapter.sent), 1)  # nothing announced a second time
+        row = service.store.get("thread")
+        self.assertIsNone(row["pending_approvals"])
+        self.assertEqual(row["state"], "watching")
+
+    async def test_the_event_cursor_resets_when_the_live_session_changes(self):
+        service, host, _ = make_service(self)
+        self._raise(service, host, events=[{"type": "approval", "cursor": 7,
+                                            "requestId": APPROVAL}])
+        await service.poll_once(Runner(Adapter()), source(), "thread")
+        self.assertEqual(host.event_reads, [("t1", 0)])
+        self.assertEqual(service.store.get("thread")["event_cursor"], 7)
+
+        # The host rolls the conversation onto a new session for the next turn.
+        service.command("answer", f"{DECISION} yes please", "thread")
+        self.assertEqual(service.store.get("thread")["session_id"], "t2")
+        host.turns["t2"] = {"id": "t2", "terminal": False}
+        host.events = []
+        host.event_status = "watching"
+
+        await service.poll_once(Runner(Adapter()), source(), "thread")
+
+        # The new log is read from its start, never from the previous session's offset.
+        self.assertEqual(host.event_reads[-1], ("t2", 0))
 
 
 class CommandRoutingTests(unittest.TestCase):
@@ -607,6 +763,29 @@ class IdentityBoundTurnTests(unittest.IsolatedAsyncioTestCase):
                           self.registry.identity_origin_requests("conv-other")], ["d-other"])
         self.assertEqual(self.registry.pending_watches(), [])
         self.assertEqual(self.registry.pending_decision_targets(), [])
+
+    async def test_binding_and_the_acceptance_receipt_fire_on_an_already_settled_row(self):
+        # A turn that ended (or was already delivered) still owes the rows it recorded: the bind
+        # is idempotent, so it happens before any short-circuit, and the acceptance receipt goes
+        # off its own dispatch-keyed claim rather than the completion-notification watch.
+        self._dispatch("d-settled")
+        self.registry.record_notify_request("d-settled", "a question the model saw",
+                                            admission=self.admission)
+        self.registry.record_dispatch_origin("d-settled", "a question the model saw",
+                                             admission=self.admission)
+        service = self._service()
+        service.start_turn("thread", "the operator's own words")
+        service.store.update("thread", state="done", delivered=1)
+        adapter = Adapter()
+
+        await service.poll_once(self._runner(adapter), source(), "thread")
+
+        self.assertEqual(self.registry.identity_notify_requests(IDENTITY_CONVERSATION), [])
+        self.assertEqual(self.registry.identity_origin_requests(IDENTITY_CONVERSATION), [])
+        self.assertEqual([w["dispatch_id"] for w in self.registry.pending_watches()], ["d-settled"])
+        receipts = [text for _chat, text, _reply in adapter.sent if "was accepted and started" in text]
+        self.assertEqual(len(receipts), 1)
+        self.assertIn("d-settled", receipts[0])
 
 
 if __name__ == "__main__":

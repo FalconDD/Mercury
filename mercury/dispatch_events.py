@@ -131,6 +131,19 @@ class EventSubscriptions:
             dispatch_id TEXT NOT NULL, decision_id TEXT NOT NULL, claimed REAL, announced REAL,
             closed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
             last_error TEXT, PRIMARY KEY(dispatch_id, decision_id))""")
+        # The one acceptance receipt a bound dispatch owes the conversation that asked. It lives
+        # on the origin row because that is where both halves already meet: the dispatch id alone
+        # keys the claim (never the prompt text), and the row's bound origin is the destination.
+        # Additive on a row written before receipts existed; such a row is retired below rather
+        # than back-filled, because its acceptance happened before anything could record it.
+        receipt_added = self._add_column(db, "receipt_claimed", "REAL", table="dispatch_origins")
+        for name, definition in (("receipt_announced", "REAL"),
+                                 ("receipt_closed", "INTEGER NOT NULL DEFAULT 0"),
+                                 ("receipt_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                                 ("receipt_last_error", "TEXT")):
+            self._add_column(db, name, definition, table="dispatch_origins")
+        if receipt_added:
+            db.execute("UPDATE dispatch_origins SET receipt_closed=1")
         # A subscription rides the completion-notification request row: ``kinds`` is the JSON
         # list this turn asked for on one dispatch, NULL for the completion-only default. Additive
         # on a row written before subscriptions existed.
@@ -357,3 +370,80 @@ class EventSubscriptions:
             db.execute("UPDATE decision_announcements SET closed=1, claimed=NULL, last_error=? "
                        "WHERE dispatch_id=? AND decision_id=? AND announced IS NULL",
                        (str(error)[:2000], str(dispatch_id), str(decision_id)))
+
+    # -- acceptance receipts: one host-generated notice per accepted dispatch ----------------
+    # A dispatch the host actually admitted owes the conversation that asked a receipt saying so,
+    # independently of any model prose and of whether the dispatch has finished or whether a
+    # completion notification was ever registered. It rides the same origin row the decision
+    # notices do: the dispatch id alone keys the claim (never prompt text), and the row's bound
+    # origin is the destination. Read regardless of the dispatch's own status, because acceptance
+    # already happened even when the worker has since ended.
+    def receipt_targets(self, dispatch_ids=None):
+        """Bound dispatches owing an acceptance receipt, with the facts the notice states.
+
+        A receipt is owed once per dispatch: its claim (``receipt_claimed``) and outcome
+        (``receipt_announced``/``receipt_closed``) live on the origin row, so a re-sweep, a restart
+        or a second binding never posts it twice. The join supplies the worker identity and
+        workspace the receipt names and the dispatch status so the text can state the verified
+        registry state; a pre-existing origin row was retired when the columns were added, so an
+        acceptance from before receipts existed is never announced.
+        """
+        if dispatch_ids is not None:
+            dispatch_ids = [str(dispatch_id) for dispatch_id in dispatch_ids]
+            if not dispatch_ids:
+                return []
+        where = "o.consumed=1 AND o.receipt_announced IS NULL AND o.receipt_closed=0"
+        params = []
+        if dispatch_ids is not None:
+            where += " AND o.dispatch_id IN (" + ",".join("?" for _ in dispatch_ids) + ")"
+            params = dispatch_ids
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT o.dispatch_id, o.origin_question, o.thread_key, o.platform, o.chat_id, "
+                "o.thread_id, o.scope_id, o.user_id, o.profile, d.surface, d.core_id, "
+                "d.workspace_id, d.workspace_name, d.status FROM dispatch_origins o "
+                "JOIN dispatches d ON d.id=o.dispatch_id WHERE " + where +
+                " ORDER BY o.created_at, o.dispatch_id", params).fetchall()
+        return [dict(row) for row in rows]
+
+    def claim_dispatch_receipt(self, dispatch_id, *, stale_before):
+        """Atomically claim one dispatch's single receipt; its attempt count, or None.
+
+        Keyed by the dispatch id alone — the dispatch's own identity, never its prompt text — so
+        the bind-time posting and the notifier's rescue sweep racing for the same accepted
+        dispatch send exactly one receipt between them. A claim older than *stale_before* belonged
+        to a process that died mid-send and is re-claimable. An announced or retired receipt is
+        never returned.
+        """
+        now = time.time()
+        with self.lock, self._connect() as db:
+            cursor = db.execute(
+                "UPDATE dispatch_origins SET receipt_claimed=?, receipt_attempts=receipt_attempts+1 "
+                "WHERE dispatch_id=? AND receipt_announced IS NULL AND receipt_closed=0 "
+                "AND (receipt_claimed IS NULL OR receipt_claimed<?)",
+                (now, str(dispatch_id), float(stale_before)))
+            if cursor.rowcount != 1:
+                return None
+            row = db.execute("SELECT receipt_attempts FROM dispatch_origins WHERE dispatch_id=?",
+                             (str(dispatch_id),)).fetchone()
+        return int(row["receipt_attempts"]) if row else None
+
+    def mark_dispatch_receipt_announced(self, dispatch_id):
+        with self.lock, self._connect() as db:
+            db.execute("UPDATE dispatch_origins SET receipt_announced=?, receipt_claimed=NULL, "
+                       "receipt_last_error=NULL WHERE dispatch_id=? AND receipt_announced IS NULL",
+                       (time.time(), str(dispatch_id)))
+
+    def release_dispatch_receipt(self, dispatch_id, error):
+        """A failed send stays owed for a later sweep: recoverable, never silently lost."""
+        with self.lock, self._connect() as db:
+            db.execute("UPDATE dispatch_origins SET receipt_claimed=NULL, receipt_last_error=? "
+                       "WHERE dispatch_id=? AND receipt_announced IS NULL AND receipt_closed=0",
+                       (str(error)[:2000], str(dispatch_id)))
+
+    def retire_dispatch_receipt(self, dispatch_id, error):
+        """Retire a receipt whose retries are spent, with the error kept."""
+        with self.lock, self._connect() as db:
+            db.execute("UPDATE dispatch_origins SET receipt_closed=1, receipt_claimed=NULL, "
+                       "receipt_last_error=? WHERE dispatch_id=? AND receipt_announced IS NULL",
+                       (str(error)[:2000], str(dispatch_id)))

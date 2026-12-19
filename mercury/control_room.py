@@ -153,6 +153,28 @@ class ControlRoomClient:
             path += "?" + urlencode(params)
         return self.request("GET", path, timeout=timeout)
 
+    def native_events(self, mind_id: str, session_id: str, after: int = 0, timeout: int = 30):
+        """One page of a live native turn's own event log (GET only; the host owns recording).
+
+        ``after`` is the exclusive cursor. Only a turn whose session is still live answers this;
+        a session that no longer holds the turn refuses the read, and the caller must treat that
+        as "no events" — never as evidence about the turn itself.
+        """
+        return self.request(
+            "GET", f"/api/mycelia/{mind_id}/native/{session_id}/events?after={int(after)}",
+            timeout=timeout)
+
+    def native_decide(self, mind_id: str, session_id: str, request_id: str, decision: str, *,
+                      timeout: int = 30):
+        """Answer one pending native approval request on the live turn that raised it.
+
+        ``decision`` is ``approve`` or ``decline``; the host refuses a request that is no longer
+        pending rather than answering it twice.
+        """
+        return self.request(
+            "POST", f"/api/mycelia/{mind_id}/native/{session_id}/decide",
+            {"requestId": str(request_id), "decision": str(decision)}, timeout=timeout)
+
     def memory_access_check(self, preset_id: str):
         return self.request("POST", "/api/memory-access/check", {"presetId": preset_id})
 
