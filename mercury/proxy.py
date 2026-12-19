@@ -2180,6 +2180,37 @@ def _chat_turn(payload, scope):
     raise RuntimeError("Mercury tool loop exceeded its limit.")
 
 
+def _sse_body(response):
+    """A resolved completion replayed as OpenAI ``chat.completion.chunk`` SSE frames.
+
+    Mercury buffers the whole turn upstream, because its internal tool loop must stay invisible
+    to the client, so a streamed request is answered from the finished answer rather than live.
+    A card runtime that asks for ``stream: true`` waits for the event stream and reads nothing
+    useful out of a JSON body: Oh My Pi reached its retry cap, discarded the turn and left the
+    answer empty.
+    """
+    envelope = {"id": response.get("id"), "created": response.get("created"),
+                "model": response.get("model"), "object": "chat.completion.chunk"}
+    choice = response["choices"][0]
+    message = choice.get("message") or {}
+    frames = [{**envelope, "choices": [{"index": 0, "finish_reason": None,
+                                        "delta": {"role": "assistant",
+                                                  "content": message.get("content")}}]}]
+    for index, call in enumerate(message.get("tool_calls") or []):
+        function = call.get("function") or {}
+        frames.append({**envelope, "choices": [{"index": 0, "finish_reason": None, "delta": {
+            "tool_calls": [{"index": index, "id": call.get("id"), "type": "function",
+                            "function": {"name": function.get("name"),
+                                         "arguments": function.get("arguments")}}]}}]})
+    final = {**envelope, "choices": [{"index": 0, "delta": {},
+                                      "finish_reason": choice.get("finish_reason") or "stop"}]}
+    if response.get("usage") is not None:
+        final["usage"] = response["usage"]
+    frames.append(final)
+    return "".join(f"data: {json.dumps(frame, ensure_ascii=False)}\n\n" for frame in frames) \
+        + "data: [DONE]\n\n"
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -2191,6 +2222,14 @@ class Handler(BaseHTTPRequestHandler):
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _event_stream(self, response):
+        raw = _sse_body(response).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -2228,7 +2267,10 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError("Invalid request.")
             response = run_chat(payload, admission)
-            self._json(200, response)
+            if payload.get("stream") is True:
+                self._event_stream(response)
+            else:
+                self._json(200, response)
         except Exception as error:
             self._json(502, {"error": {"message": f"Mercury proxy: {error}", "type": "mercury_proxy_error"}})
 

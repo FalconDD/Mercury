@@ -97,6 +97,21 @@ class ProxyServer:
             with error:
                 return error.code, json.loads(error.read().decode("utf-8"))
 
+    def post_raw(self, path, payload, headers=None):
+        """POST without parsing the answer, so a body that is not JSON can be read whole."""
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.server_port}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", **(headers or {})}, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return (response.status, response.headers.get("Content-Type"),
+                        response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            with error:
+                return (error.code, error.headers.get("Content-Type"),
+                        error.read().decode("utf-8"))
+
     def close(self):
         self.server.shutdown()
         self.server.server_close()
@@ -616,6 +631,37 @@ class HandlerRouteTest(unittest.TestCase):
             "model": MODEL, "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(status, 200)
         self.assertEqual(body["choices"][0]["message"]["content"], "aliased")
+
+    def test_a_streamed_request_is_answered_as_an_event_stream(self):
+        """The card runtime (Oh My Pi) streams every chat request and reads nothing else.
+
+        The 2026-12-19 empty turn: Mercury answered a ``stream: true`` request with a plain JSON
+        completion, the runtime saw no event stream, retried to its cap and discarded the turn —
+        no assistant text, so Control Room fell back to its canned reply.
+        """
+        self.provider.script = [_final("streamed answer")]
+        status, content_type, body = self.proxy_server.post_raw("/v1/chat/completions", {
+            "model": MODEL, "messages": [{"role": "user", "content": "stream me"}],
+            "stream": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(content_type.startswith("text/event-stream"))
+        self.assertTrue(body.endswith("data: [DONE]\n\n"))
+        frames = [json.loads(line[len("data: "):]) for line in body.splitlines()
+                  if line.startswith("data: ") and line != "data: [DONE]"]
+        self.assertEqual(frames[0]["object"], "chat.completion.chunk")
+        self.assertEqual(frames[0]["choices"][0]["delta"],
+                         {"role": "assistant", "content": "streamed answer"})
+        self.assertEqual(frames[-1]["choices"][0]["finish_reason"], "stop")
+        # Mercury still buffers the upstream turn: its internal tool loop stays hidden.
+        self.assertFalse(self.provider.calls[-1]["stream"])
+
+    def test_a_non_streamed_request_still_gets_json(self):
+        self.provider.script = [_final("plain")]
+        status, content_type, body = self.proxy_server.post_raw("/v1/chat/completions", {
+            "model": MODEL, "messages": [{"role": "user", "content": "no stream please"}]})
+        self.assertEqual(status, 200)
+        self.assertTrue(content_type.startswith("application/json"))
+        self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "plain")
 
     def test_unknown_routes_are_not_found(self):
         self.assertEqual(self.proxy_server.get("/nope")[0], 404)
