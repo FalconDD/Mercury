@@ -3,7 +3,7 @@
 Status at 2026-12-19: **core selection unified on the MAIN Control Room
 registry; conversation and local turns bind the resolved registry definition
 per turn. No production cutover.** The personal host does not yet implement the
-execution contract below, so a live Vestia turn fails clearly until it does.
+execution contract below, so a live Vesta turn fails clearly until it does.
 
 ## Source of truth
 
@@ -49,6 +49,9 @@ Hermes native session/prompt machinery):
 - `/core worker <name-or-id>` selects the core used by future worker
   dispatches.
 - `/core set <scope> <name-or-id>` is accepted as the same explicit selector.
+- `/settings` (alias `/options`) replies with the Mercury dashboard link
+  `http://127.0.0.1:8877`, where the same selections are edited through the
+  operator settings API below.
 
 If no selection exists, or the selected card was archived/removed, chat and
 tool operations return a clear reselect error. Nothing is auto-selected and
@@ -56,6 +59,44 @@ there is no automatic routing. The proxy also exposes a read-only `cores_list`
 tool so Mercury can answer questions about available cards without switching
 them. `lantern_worker_start` accepts an optional explicit `core` argument; an
 omitted argument uses the selected worker core.
+
+## Operator settings API
+
+The personal Control Room's dashboard page reads and edits the same selections
+over Mercury's existing proxy (`mercury/settings.py`), through a closed,
+operator-only API. It is not a general-purpose proxy: only the two routes below
+exist, and no model or runtime credential authorises them.
+
+- **Auth is the operator's Control Room browser session, never a model
+  credential.** The request must present the personal host's
+  `control_room_session_<port>` cookie together with a `Host` header for the
+  same loopback host (`127.0.0.1:<port>`, or `127.0.0.1` for port 80). Mercury
+  opens `<personal_root>/browser-pairing.sqlite3` read-only (URI `mode=ro`),
+  checks `PRAGMA application_id == 0x43525031`, reads `key`/`port` from
+  `pairing` id 1, and compares the presented cookie in constant time to
+  `hmac.digest(key, b"browser-session:<host>:", "sha256").hex()`. A wrong,
+  missing or foreign cookie, or a malformed `Host`, is `401`; a pairing store
+  that is absent or unreadable is `503`. The endpoint bearer that authorises a
+  model turn (`MERCURY_ENDPOINT_BEARER`) never satisfies this and is never read
+  here.
+- `GET /settings/cores` → the core directory summary restricted to the
+  `conversation` and `local` scopes (the worker scope is omitted), keeping
+  `registry_id`, `registry_available`, `registry_error`, `personal_available`
+  and `personal_error`. A registry or personal host that is unreachable answers
+  `503`.
+- `POST /settings/select` body `{"scope": "conversation"|"local", "coreId":
+  "<32-lowercase-hex>"}` → `{"scope": ..., "selected": {...}}`. The id is the
+  registry's own id (a display name is rejected); the selection is persisted by
+  the same `CoreDirectory.select`/`CoreSelectionStore` path as `/core`, so it
+  lands in the `core_selections` table. A bad scope is `400`, and an unknown or
+  ineligible id surfaces `CoreDirectory`'s own status (`400`).
+
+The dashboard maps its two roles onto these scopes: **Chat core** =
+`conversation`, **Agentic core** = `local`. Control Room forwards the browser's
+`Cookie` header to the proxy (`GET /api/mercury-settings/cores`,
+`POST /api/mercury-settings/select`; proxy base URL from
+`CONTROL_ROOM_MERCURY_PROXY`, default `http://127.0.0.1:8878`) and never writes
+Mercury's SQLite file itself.
 
 ## Execution contract (personal host)
 
@@ -168,8 +209,16 @@ carries `coreRegistry`/`coreDigest`/`coreSnapshot` and persists
 `core_snapshot`, and a local task replays its recorded snapshot while a
 task without one sends no registry fields.
 
+`tests/test_mercury_settings.py` covers the operator settings API: a valid
+browser-session cookie authorises while a wrong or missing cookie, the endpoint
+bearer and a malformed `Host` are refused (`401`); `GET /settings/cores` returns
+only the conversation and local scopes and answers `503` when the registry is
+unreachable; `POST /settings/select` persists through the real
+`CoreSelectionStore` and rejects an unknown/ineligible id or a bad scope
+(`400`); and `/settings`/`/options` reply with the dashboard link.
+
 The earlier isolated-environment walkthrough (personal card selection,
 per-card conversation continuity, worker dispatch) predates the unification and
 does not exercise the host contract; the personal host must implement
 `GET /api/core-registry` and resolve `coreRegistry`/`coreDigest`/`coreSnapshot`
-before a live Vestia turn succeeds.
+before a live Vesta turn succeeds.

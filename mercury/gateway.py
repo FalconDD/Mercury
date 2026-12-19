@@ -26,6 +26,10 @@ from .skills import SkillError, SkillLibrary
 logger = logging.getLogger(__name__)
 HOME = Path.home()
 DEFAULT_CONFIG = HOME / ".local/share/mercury/config.json"
+# The personal Control Room's own dashboard, where core selections are edited.
+# /settings (and its /options alias) replies with exactly this link.
+MERCURY_DASHBOARD_URL = "http://127.0.0.1:8877"
+MERCURY_DASHBOARD_REPLY = f"Mercury dashboard: {MERCURY_DASHBOARD_URL}"
 
 
 def _config():
@@ -608,6 +612,8 @@ async def _local_task_command(
         return "Explicit skill invocation is available in chat mode; finish or /cancel the active local task first."
     if command == "status":
         return await service.status_text(runner, source, thread_key) + "\n\n" + dispatch_status_text()
+    if command in ("settings", "options"):
+        return MERCURY_DASHBOARD_REPLY
     if command == "steer":
         if not args:
             return "Usage: /steer <message>"
@@ -646,6 +652,8 @@ async def _chat_command(runner, event, source, command, args):
         review = _review_service(runner).status_text()
         return ("Chat mode — no active local task." + (("\n" + review) if review else "")
                 + "\n\n" + dispatch_status_text())
+    if command in ("settings", "options"):
+        return MERCURY_DASHBOARD_REPLY
     if command in ("steer", "cancel", "answer", "grant", "approve", "deny"):
         if not _conversation_runtime_enabled():
             return {

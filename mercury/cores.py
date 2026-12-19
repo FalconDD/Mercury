@@ -1,7 +1,7 @@
 """Control Room core-card directory and explicit Mercury core selections.
 
 The main Control Room (`127.0.0.1:8765`) is the single source of truth for the
-core definitions Vestia may select for conversation and local agentic turns. The
+core definitions Vesta may select for conversation and local agentic turns. The
 personal Control Room (`127.0.0.1:8877`) still executes those turns and owns the
 personal Mycelium; its own core DB is not the selection registry and no card is
 copied into it. Worker delegation keeps its own independent selection against

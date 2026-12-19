@@ -34,6 +34,7 @@ from .dispatch_view import (MAX_RESULT_PAGE, TERMINAL_STATES, _dispatch_brief,
 from .dispatch_events import EventSubscriptions, identity_columns, validate_lifecycle_kinds
 from .tool_surface import MERCURY_PROMPT, TOOLS, _HOST_CONTEXT_TOOLS
 from .history import format_jst, parse_timestamp
+from .settings import SettingsError, cores_payload, operator_session, select_core
 from .skills import SkillError, SkillLibrary
 
 HOME = Path.home()
@@ -765,6 +766,18 @@ WORKER = ControlRoomClient(WORKER_ROOT, port=WORKER_PORT)
 PERSONAL = ControlRoomClient(PERSONAL_ROOT, port=PERSONAL_PORT)
 CORE_DIRECTORY = CoreDirectory(personal=PERSONAL, worker=WORKER, store=CoreSelectionStore(STATE_DB))
 SURFACES = Surfaces(WORKER)
+
+# The dashboard settings routes build their directory lazily and cache it: a
+# proxy that only ever serves model turns never pays for a directory (and its
+# store) it does not use, while a settings request builds it once.
+SETTINGS_DIRECTORY = None
+
+
+def settings_directory():
+    global SETTINGS_DIRECTORY
+    if SETTINGS_DIRECTORY is None:
+        SETTINGS_DIRECTORY = CoreDirectory()
+    return SETTINGS_DIRECTORY
 
 
 def _skill_library():
@@ -2267,6 +2280,25 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _settings_authorized(self):
+        """Verify the operator's Control Room browser session before any work.
+
+        A refusal is answered in the proxy's own error shape and drops the
+        connection, exactly like the identity rejection path.
+        """
+        try:
+            operator_session(self.headers)
+        except SettingsError as error:
+            self._json(error.status, {"error": {"message": error.message,
+                                                "type": "mercury_proxy_error"}})
+            self.close_connection = True
+            return False
+        return True
+
+    def _settings_error(self, error):
+        self._json(error.status, {"error": {"message": error.message,
+                                            "type": "mercury_proxy_error"}})
+
     def do_GET(self):
         if self.path.rstrip("/") in ("/v1/models", "/models"):
             try:
@@ -2274,12 +2306,51 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, ValueError) as error:
                 self._json(502, {"error": {"message": f"Mercury proxy: {error}",
                                            "type": "mercury_proxy_error"}})
+        elif self.path.rstrip("/") == "/settings/cores":
+            if not self._settings_authorized():
+                return
+            try:
+                payload = cores_payload(settings_directory())
+            except ControlRoomError as error:
+                self._json(503, {"error": {"message": f"Mercury settings: {error}",
+                                           "type": "mercury_proxy_error"}})
+                return
+            if not payload.get("registry_available") or not payload.get("personal_available"):
+                message = (payload.get("registry_error") or payload.get("personal_error")
+                           or "the core registry or personal host is unreachable")
+                self._json(503, {"error": {"message": f"Mercury settings: {message}",
+                                           "type": "mercury_proxy_error"}})
+                return
+            self._json(200, payload)
         elif self.path.rstrip("/") in ("", "/health"):
             self._json(200, {"status": "ok"})
         else:
             self._json(404, {"error": "Not found."})
 
     def do_POST(self):
+        if self.path.rstrip("/") == "/settings/select":
+            # The operator session is checked before a byte of the body is read.
+            if not self._settings_authorized():
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > MAX_BODY:
+                    raise ValueError("Invalid request size.")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("Invalid request.")
+                scope, core_id = body.get("scope"), body.get("coreId")
+            except (OSError, ValueError) as error:
+                self._json(400, {"error": {"message": f"Mercury settings: {error}",
+                                           "type": "mercury_proxy_error"}})
+                return
+            try:
+                result = select_core(settings_directory(), scope, core_id)
+            except SettingsError as error:
+                self._settings_error(error)
+                return
+            self._json(200, result)
+            return
         if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
             self._json(404, {"error": "Not found."})
             return

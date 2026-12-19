@@ -51,4 +51,6 @@ def mercury_command_specs(required):
          "/yolo {action}", None),
         ("approve", "Approve the pending Mercury local-task request.", (), "/approve", None),
         ("deny", "Deny the pending Mercury local-task request.", (), "/deny", None),
+        ("settings", "Open the Mercury dashboard settings link.", (), "/settings", None),
+        ("options", "Alias for /settings: the Mercury dashboard link.", (), "/options", None),
     )
