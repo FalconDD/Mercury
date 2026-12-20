@@ -7,11 +7,12 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/home/aomukai/mercury
 Environment="HERMES_HOME=/home/aomukai/.local/share/mercury/hermes-home"
+Environment="HERMES_RUNTIME_DIR=/home/aomukai/.local/share/mercury/hermes-home/tools"
 Environment="MERCURY_CHAT_ENABLED=1"
 Environment="PYTHONPATH=/home/aomukai/mercury"
-Environment="PATH=/home/aomukai/.hermes/hermes-agent/node_modules/.bin:/home/aomukai/.hermes/tools/node-26.12.1-linux-x64/bin:/home/aomukai/.hermes/tools/npm-12.2.2-linux-x64/bin:/home/aomukai/.local/bin:/home/aomukai/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="PATH=/home/aomukai/.local/share/mercury/hermes-home/tools/node-26.12.1-linux-x64/bin:/home/aomukai/.local/share/mercury/hermes-home/tools/npm-12.2.2-linux-x64/bin:/home/aomukai/.local/share/mercury/hermes-home/tools/pnpm-12.15.0-linux-x64:/home/aomukai/.local/share/mercury/hermes-home/tools/python-3.14.9+20261021-linux-x64/bin:/home/aomukai/.local/bin:/home/aomukai/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 EnvironmentFile=/home/aomukai/.local/share/mercury/hermes-home/.env
-ExecStart=/home/aomukai/.hermes/hermes-agent/venv/bin/python -B /home/aomukai/mercury/hermes gateway run
+ExecStart="/home/aomukai/.local/share/mercury/hermes-home/tools/python-3.14.9+20261021-linux-x64/bin/python3" "-I" "-c" "import os, sys, runpy; os.environ.pop('PYTHONHOME', None); os.environ.pop('PYTHONPATH', None); os.environ.pop('VIRTUAL_ENV', None); sys.path.insert(0, '/home/aomukai/mercury'); sys._hermes_pin_default_home = True; import hermes_bootstrap; os.environ.get('HERMES_HOME') or os.environ.__setitem__('HERMES_HOME', str(__import__('hermes_constants').get_default_hermes_root())); runpy.run_module('hermes_cli.main', run_name='__main__', alter_sys=True)" "gateway" "run"
 Restart=always
 RestartSec=5
 KillSignal=SIGTERM
