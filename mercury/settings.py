@@ -9,8 +9,13 @@ small, closed API on Mercury's existing proxy bridges the two:
   cookie must be the HMAC the personal host derives from its private pairing key
   for the same loopback ``Host``; the endpoint bearer that authorises a model
   turn is deliberately not enough (and is never read here).
-- Only two routes exist (``GET /settings/cores`` and ``POST /settings/select``);
-  this is not a general-purpose proxy.
+- Only three routes exist (``GET /settings/cores``, ``POST /settings/select`` and
+  the read-only ``GET /settings/storage``); this is not a general-purpose proxy.
+
+The storage route is a projection, never an edit: ``storage_payload`` reads
+Control Room's own ``GET /api/storage/summary`` (contract v1), so the dashboard
+shows what Control Room reports. Storage management, roots and destinations are
+not configured here, and Control Room remains the single storage writer.
 
 Persistence stays in Mercury's existing ``core_selections`` table via the same
 ``CoreDirectory``/``CoreSelectionStore`` used everywhere else; nothing new is
@@ -27,6 +32,7 @@ from pathlib import Path
 
 from .control_room import PAIRING_APP_ID
 from .cores import ControlRoomError, CoreDirectory, _card_view, load_core_config
+from .storage import storage_status
 
 # The two scopes the dashboard exposes. The worker scope is deliberately absent:
 # a worker selection is a different role and its credentials never reach here.
@@ -118,6 +124,16 @@ def cores_payload(directory: CoreDirectory) -> dict:
         "scopes": {scope: summary["scopes"][scope] for scope in SETTINGS_SCOPES
                    if scope in summary.get("scopes", {})},
     }
+
+
+def storage_payload() -> dict:
+    """The dashboard's read-only storage projection (Control Room's summary contract v1).
+
+    Mirrors :func:`cores_payload`: the dashboard serves exactly this, and Control
+    Room remains the only writer. A host that cannot be read answers
+    ``{"state": "unavailable", "reason": ...}`` rather than a healthy default.
+    """
+    return storage_status()
 
 
 def select_core(directory: CoreDirectory, scope, core_id) -> dict:

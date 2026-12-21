@@ -149,6 +149,45 @@ class CoreDirectoryTests(unittest.TestCase):
         self.assertEqual(error.exception.status, 409)
         self.assertIn("digest mismatch", str(error.exception))
 
+    def test_selection_recorded_under_another_registry_is_refused(self):
+        snapshot = card_snapshot(dict(self.registry.cards[0]), "other")
+        self.store.select("conversation", snapshot, "personal", "other", snapshot)
+        with self.assertRaisesRegex(ControlRoomError, "belongs to registry 'other'"):
+            self.directory.resolve_selected("conversation")
+        self.assertFalse(self.directory.summary()["scopes"]["conversation"]["selected"]["valid"])
+
+    def test_effort_is_sealed_but_runtime_default_preserves_legacy_digest(self):
+        row = self.registry.cards[0]
+        old = self.directory.select("conversation", row["id"])
+        row["effort"] = None
+        self.assertEqual(self.directory.resolve_selected("conversation")["digest"], old["digest"])
+        row["effort"] = "high"
+        with self.assertRaisesRegex(ControlRoomError, "digest mismatch"):
+            self.directory.resolve_selected("conversation")
+        self.assertFalse(self.directory.summary()["scopes"]["conversation"]["selected"]["valid"])
+        self.directory.select("conversation", row["id"])
+        self.assertIn("sealed effort=high", format_cores(self.directory.summary()))
+        row["effortRefusal"] = "Provider cannot enforce high effort"
+        with self.assertRaisesRegex(ControlRoomError, "cannot enforce high effort"):
+            self.directory.resolve_selected("conversation")
+        self.assertIn("cannot enforce high effort", format_cores(self.directory.summary()))
+
+    def test_archived_card_id_cannot_select_a_similarly_named_replacement(self):
+        old = "a" * 32
+        self.registry.cards[0].update(id=old, archived=True)
+        self.registry.cards[1]["name"] = old
+        with self.assertRaisesRegex(ControlRoomError, "Unknown conversation core"):
+            self.directory.select("conversation", old)
+        self.assertIsNone(self.store.get("conversation"))
+
+    def test_separate_registry_is_not_silently_read_from_worker(self):
+        config = {"worker_root": "worker", "registry_root": "registry", "registry_port": 9001}
+        with patch("mercury.cores.ControlRoomClient", return_value=self.registry) as client:
+            directory = CoreDirectory(config, personal=self.personal, worker=self.worker, store=self.store)
+            selected = directory.select("conversation", "p-conv-a")
+        client.assert_called_once_with("registry", port=9001, timeout=15)
+        self.assertEqual(selected["model"], "m-a")
+
     def test_a_rename_keeps_the_stable_id_selection(self):
         self.directory.select("conversation", "p-conv-a")
         self.registry.cards[0]["name"] = "Mercury · A renamed"
@@ -207,8 +246,17 @@ class ConversationTurnBindingTests(unittest.TestCase):
         expected = card_snapshot(card("p-conv-a", "Mercury · A", model="m-a"), "main")
         self.assertEqual(body["coreDigest"], expected["digest"])
         self.assertEqual(body["coreSnapshot"], {k: expected[k] for k in (
-            "id", "name", "endpoint", "model", "cli", "internet", "provider", "runtimeId")})
+            "id", "name", "endpoint", "model", "cli", "internet", "provider", "runtimeId", "effort")})
         self.assertEqual(json.loads(row["core_snapshot"]), body["coreSnapshot"])
+
+    def test_explicit_effort_survives_turn_record_and_mind_stays_personal(self):
+        self.registry.cards[0]["effort"] = "high"
+        self.directory.select("conversation", "p-conv-a")
+        row = self.service.start_turn("discord|chat|t|u", "hello")
+        _, path, body = self.client.starts[-1]
+        self.assertEqual(path, "/api/mycelia/mind-1/native/start")
+        self.assertEqual(body["coreSnapshot"]["effort"], "high")
+        self.assertEqual(json.loads(row["core_snapshot"])["effort"], "high")
 
 
 class LocalTaskBindingTests(unittest.TestCase):

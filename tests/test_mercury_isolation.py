@@ -65,7 +65,12 @@ class MercuryIsolationTests(unittest.TestCase):
         text = unit.read_text(encoding="utf-8")
         self.assertIn("MERCURY_CHAT_ENABLED=1", text)
         self.assertIn("HERMES_HOME=/home/aomukai/.local/share/mercury/hermes-home", text)
-        self.assertIn("/home/aomukai/mercury/hermes gateway run", text)
+        # The unit runs the gateway from the Mercury checkout on its own runtime home's
+        # Python; be1220f5588 replaced the old `<checkout>/hermes` launcher, so the unit no
+        # longer names that script and instead puts the checkout on sys.path and runs the
+        # gateway entry module (deploy/mercury-gateway.service).
+        self.assertIn("sys.path.insert(0, '/home/aomukai/mercury')", text)
+        self.assertIn('"gateway" "run"', text)
 
 
 if __name__ == "__main__":

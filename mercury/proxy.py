@@ -34,7 +34,8 @@ from .dispatch_view import (MAX_RESULT_PAGE, TERMINAL_STATES, _dispatch_brief,
 from .dispatch_events import EventSubscriptions, identity_columns, validate_lifecycle_kinds
 from .tool_surface import MERCURY_PROMPT, TOOLS, _HOST_CONTEXT_TOOLS
 from .history import format_jst, parse_timestamp
-from .settings import SettingsError, cores_payload, operator_session, select_core
+from .settings import (SettingsError, cores_payload, operator_session, select_core,
+                       storage_payload)
 from .skills import SkillError, SkillLibrary
 
 HOME = Path.home()
@@ -2322,6 +2323,12 @@ class Handler(BaseHTTPRequestHandler):
                                            "type": "mercury_proxy_error"}})
                 return
             self._json(200, payload)
+        elif self.path.rstrip("/") == "/settings/storage":
+            if not self._settings_authorized():
+                return
+            # Read-only: the projection carries its own state, so an unreachable
+            # Control Room answers with the reason rather than a proxy error.
+            self._json(200, storage_payload())
         elif self.path.rstrip("/") in ("", "/health"):
             self._json(200, {"status": "ok"})
         else:

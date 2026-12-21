@@ -30,6 +30,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import terminal_outcome
 from .control_room import ControlRoomClient, ControlRoomError, turn_core_fields
 from .cores import CoreDirectory
 from .notify import (bind_dispatch_origins, claim_notify_requests, notifier_for,
@@ -876,7 +877,13 @@ class ConversationService:
             return False
         answer = str(last.get("answer") or "").strip()
         if not answer:
-            answer = "I couldn't produce a reply this turn. Nothing was claimed as saved."
+            # The terminal record itself says why there is nothing to deliver (a failed
+            # inference, a cancelled or interrupted turn, a delegated task that owes the
+            # answer, a failed memory write); one generic sentence hid those causes.
+            outcome = terminal_outcome.for_turn(last)
+            logger.warning("Mercury conversation turn %s ended without an answer: %s",
+                           row.get("turn_id"), outcome.diagnostic())
+            answer = outcome.text
         self.store.update(thread_key, state="done", answer=answer, pending_approvals=None)
         if not self.store.claim_delivery(thread_key):
             return True

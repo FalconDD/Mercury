@@ -15,6 +15,7 @@ import logging
 import os
 from pathlib import Path
 
+from . import terminal_outcome
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, format_cores
 from .history import ArchiveError
@@ -721,17 +722,7 @@ def _chat_error_reply(error):
     host answered but could not record, and a genuinely unavailable Mycelium are different
     conditions and must not collapse into one generic error. (A busy conversation never reaches
     here: the gateway queues the follow-up instead, and says so.)"""
-    status = getattr(error, "status", 0)
-    if status == 400:
-        return f"I can't run this chat turn: {error}"
-    if status in (408, 504):
-        return ("The personal Mycelium did not answer this turn in time (a provider or host timeout). "
-                f"Nothing was claimed as saved. ({error})")
-    if status == 502:
-        return ("The personal Mycelium answered, but did not return this turn's conversation, so the "
-                f"exchange could not be recorded. Nothing was saved. ({error})")
-    return ("My personal Mycelium is unavailable right now, so I can't answer with memory-backed "
-            f"conversation. Nothing was saved. ({error})")
+    return terminal_outcome.for_error(error).text
 
 
 async def handle_mercury_event(runner, event, source):
@@ -749,7 +740,11 @@ async def handle_mercury_event(runner, event, source):
         if result.get("memoryWarning") and reply:
             reply += "\n\n*(Note: this exchange could not be saved to memory.)*"
         if not reply.strip():
-            reply = "I couldn't produce a reply this turn. Nothing was claimed as saved."
+            # The body names the ending the host itself recorded (a failed inference, a failed
+            # memory write, a plain empty answer); the generic sentence hid real failures.
+            outcome = terminal_outcome.for_chat(result)
+            logger.warning("Mercury chat turn ended without an answer: %s", outcome.diagnostic())
+            reply = outcome.text
         # The host withholds an image a text-only model cannot read and reports it here, so
         # the operator learns the attachment was dropped rather than never mentioned.
         notice = str(result.get("attachmentNotice") or "").strip()

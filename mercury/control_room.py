@@ -19,7 +19,34 @@ PAIRING_APP_ID = 0x43525031
 # The immutable per-turn view of a card the personal host resolves against. A
 # worker card carries none: the worker host resolves its own registry, and the
 # execution contract exists only for the personal host.
-SNAPSHOT_FIELDS = ("id", "name", "endpoint", "model", "cli", "internet", "provider", "runtimeId")
+SNAPSHOT_FIELDS = ("id", "name", "endpoint", "model", "cli", "internet", "provider", "runtimeId",
+                   "effort")
+
+# The host's build handshake admits an unstamped write only for a non-browser external
+# client that presents this marker and no ``Sec-Fetch-*`` header. A browser cannot suppress
+# those headers, so a stale tab must reload instead; this client presents the marker on
+# every write and never sends a ``Sec-Fetch-*`` header.
+CLIENT_HEADER = "X-Control-Room-Client"
+CLIENT_MARKER = "control-room-external-client"
+WRITE_METHODS = frozenset({"POST", "PUT", "DELETE"})
+
+# The capabilities this consumer requires, read as dotted paths into the ``/api/version``
+# payload. ``capabilityVersion`` names the shape of the whole capability object and must
+# match exactly; the feature capabilities are versions a newer host may raise. A missing,
+# unknown or older value is a refusal — never a substituted default.
+REQUIRED_CAPABILITY_VERSION = 1
+REQUIRED_CAPABILITIES = (
+    ("storage.summary", 1),
+    ("effort.policy", 1),
+    ("activation.version", 1),
+)
+
+# Stable error classification: what a caller branches on instead of parsing a message.
+KIND_INCOMPATIBLE = "incompatible"  # the host's build/capabilities cannot serve this client
+KIND_DRAINING = "draining"          # the host is finishing work for an update
+KIND_UNAVAILABLE = "unavailable"    # the host did not answer at all
+KIND_TIMEOUT = "timeout"            # the host (or the provider behind it) answered too late
+KIND_REFUSED = "refused"            # the host answered and refused this request
 
 
 def turn_core_fields(core):
@@ -39,9 +66,81 @@ def turn_core_fields(core):
 
 
 class ControlRoomError(RuntimeError):
-    def __init__(self, status: int, message: str):
+    """A Control Room call failed.
+
+    ``status`` keeps its original meaning (the HTTP status, or the synthetic 503/504 the
+    transport path uses). ``kind`` is the stable classification a caller branches on, so it
+    never has to read a message to tell an incompatible build from a drain, an outage, a
+    timeout or a plain refusal.
+    """
+
+    def __init__(self, status: int, message: str, *, kind: str | None = None):
         super().__init__(message)
         self.status = status
+        self.kind = kind or _default_kind(status)
+
+
+def _default_kind(status: int) -> str:
+    """The classification of an error built directly from a status.
+
+    A 409 is only the incompatible-build case when its body carries the handshake's own
+    fields, so a bare 409 (a core digest mismatch, say) stays a plain refusal.
+    """
+    if status == 503:
+        return KIND_UNAVAILABLE
+    if status == 504:
+        return KIND_TIMEOUT
+    return KIND_REFUSED
+
+
+def _capability(payload, dotted: str):
+    """The value at a dotted path in the version payload, or None when absent."""
+    node = payload
+    for part in dotted.split("."):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(part)
+    return node
+
+
+def _capability_shortfall(payload):
+    """The first required capability ``payload`` does not advertise, or None.
+
+    Returns ``(dotted path, minimum, advertised)`` where ``advertised`` is None for a
+    missing or non-numeric field.
+    """
+    version = _capability(payload, "capabilityVersion")
+    if isinstance(version, bool) or version != REQUIRED_CAPABILITY_VERSION:
+        return "capabilityVersion", REQUIRED_CAPABILITY_VERSION, version
+    for dotted, minimum in REQUIRED_CAPABILITIES:
+        value = _capability(payload, dotted)
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            return dotted, minimum, value
+    return None
+
+
+def _classify(status: int, result) -> tuple[str, str]:
+    """The ``(kind, actionable message)`` for a non-2xx response.
+
+    The host's own error text is passed through for a plain refusal (it is the operator's
+    actionable explanation), but no credential or raw internal ever reaches a message.
+    """
+    payload = result if isinstance(result, dict) else {}
+    server = payload.get("error") if isinstance(payload.get("error"), str) else None
+    if status == 409 and "clientBuild" in payload:
+        return KIND_INCOMPATIBLE, (
+            f"Control Room build {payload.get('build') or 'unknown'} refused this write as "
+            f"incompatible with this client (which stamped {payload.get('clientBuild') or 'no build'}). "
+            "Reload Control Room, or restart it if its build changed, then retry.")
+    if status == 503 and payload.get("draining") is True:
+        return KIND_DRAINING, server or (
+            "Control Room is draining for an update and is not accepting writes; retry shortly.")
+    if status == 503:
+        return KIND_UNAVAILABLE, server or (
+            "Control Room is unavailable; confirm it is running, then retry.")
+    if status == 504:
+        return KIND_TIMEOUT, server or "Control Room did not answer in time; retry when it is free."
+    return KIND_REFUSED, server or f"Control Room refused the request (HTTP {status})."
 
 
 def _pairing(data_root: Path):
@@ -75,13 +174,20 @@ class ControlRoomClient:
 
     def request(self, method: str, path: str, body: dict | None = None, *, timeout: int | None = None):
         host, port, cookie_name, session = self._connection()
-        conn = HTTPConnection("127.0.0.1", port, timeout=self.timeout if timeout is None else timeout)
+        wait = self.timeout if timeout is None else timeout
+        conn = HTTPConnection("127.0.0.1", port, timeout=wait)
         try:
             headers = {
                 "Host": host,
                 "Cookie": f"{cookie_name}={session}",
                 "Accept": "application/json",
             }
+            # A write is admitted by the host's build handshake only when it carries the
+            # external-client marker (this client cannot learn the running build, and a browser
+            # cannot suppress the ``Sec-Fetch-*`` headers the handshake also checks). Reads need
+            # no marker and are sent exactly as before.
+            if method.upper() in WRITE_METHODS:
+                headers[CLIENT_HEADER] = CLIENT_MARKER
             payload = None
             if body is not None:
                 headers["Content-Type"] = "application/json"
@@ -95,19 +201,52 @@ class ControlRoomClient:
             except (ValueError, UnicodeError):
                 result = {"error": "The Control Room returned an unreadable response."}
             if status not in (200, 201):
-                message = result.get("error") if isinstance(result, dict) else None
-                raise ControlRoomError(status, str(message or f"Control Room HTTP {status}"))
+                kind, message = _classify(status, result)
+                raise ControlRoomError(status, message, kind=kind)
             return result
-        except TimeoutError as error:
+        except TimeoutError:
             # Distinct from an unreachable host: the host (or the provider behind it) did not answer
             # in time. Callers must be able to tell a timeout from a genuine outage.
-            raise ControlRoomError(504, f"Control Room timed out: {error}") from None
-        except (OSError, HTTPException) as error:
-            raise ControlRoomError(503, f"Control Room is unavailable: {error}") from None
+            raise ControlRoomError(
+                504, f"Control Room did not answer within {wait}s; retry when the host is free.",
+                kind=KIND_TIMEOUT) from None
+        except (OSError, HTTPException):
+            raise ControlRoomError(
+                503, "Control Room is unavailable; confirm the loopback host is running, then retry.",
+                kind=KIND_UNAVAILABLE) from None
         finally:
             conn.close()
 
     # -- Established public routes ------------------------------------------------
+    def version(self):
+        """The host's advertised build and capabilities (``GET /api/version``).
+
+        The host names the build it is running and the wire capabilities a consumer may rely
+        on. A missing, unknown or older capability is refused here — naming the capability and
+        the advertised build — so a caller can never fall back to a default the host never
+        promised.
+        """
+        payload = self.request("GET", "/api/version")
+        advertised = payload if isinstance(payload, dict) else {}
+        shortfall = _capability_shortfall(advertised.get("capabilities"))
+        if shortfall is None:
+            return payload
+        capability, minimum, value = shortfall
+        requirement = (f"capabilityVersion {minimum}" if capability == "capabilityVersion"
+                       else f"{capability} >= {minimum}")
+        shown = "not advertised" if value is None else f"advertised {value!r}"
+        raise ControlRoomError(
+            409,
+            f"Control Room build {advertised.get('build') or 'unknown'} "
+            f"(version {advertised.get('version') or 'unknown'}) cannot serve this client: it does not "
+            f"advertise {requirement} ({shown}). Update Control Room; Mercury will not substitute a "
+            "default capability.",
+            kind=KIND_INCOMPATIBLE)
+
+    def activation(self):
+        """The host's activation state (``GET /api/activation``): whether it is draining."""
+        return self.request("GET", "/api/activation")
+
     def personal_ai(self):
         return self.request("GET", "/api/personal-ai").get("mind")
 

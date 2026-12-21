@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -49,7 +50,8 @@ def load_core_config(config=None):
     else:
         data = {}
         try:
-            data = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+            path = Path(os.environ.get("MERCURY_CONFIG", DEFAULT_CONFIG))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
     worker_root = os.environ.get("MERCURY_WORKER_ROOT") or data.get("worker_root") \
@@ -75,6 +77,10 @@ def card_snapshot(card, registry):
     """The immutable per-turn view of one card, with a stable execution digest."""
     definition = {field: card.get(field) for field in SNAPSHOT_FIELDS}
     canonical = {field: definition.get(field) for field in DIGEST_FIELDS}
+    # core-registry/v1 keeps its five-field digest for Runtime default only; a sealed
+    # ``effort`` adds the sixth field, exactly as the host's ``execution_digest`` does.
+    if definition.get("effort") is not None:
+        canonical["effort"] = definition["effort"]
     digest = hashlib.sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -155,6 +161,7 @@ def _card_view(card):
         "model": card.get("model"), "provider": card.get("provider"),
         "endpoint": card.get("endpoint"), "cli": card.get("cli"),
         "runtimeId": card.get("runtimeId"), "internet": bool(card.get("internet")),
+        "effort": card.get("effort"),
         "registry": card.get("registry"), "digest": card.get("digest"),
     }
 
@@ -172,6 +179,8 @@ def card_line(card):
         details.append(str(card["provider"]))
     if card.get("cli"):
         details.append("cli=" + str(card["cli"]))
+    if card.get("effort") is not None:
+        details.append("sealed effort=" + str(card["effort"]))
     return f"{card.get('name')} [{_tiny(card.get('id'))}]" + (" · " + " · ".join(details) if details else "")
 
 
@@ -186,7 +195,14 @@ class CoreDirectory:
         self.worker = worker or ControlRoomClient(
             self.config["worker_root"], port=self.config["worker_port"], timeout=timeout,
         )
-        self.registry = registry or self.worker
+        self.registry = registry
+        if self.registry is None:
+            if (self.config["registry_root"], self.config["registry_port"]) == (
+                    self.config["worker_root"], self.config["worker_port"]):
+                self.registry = self.worker
+            else:
+                self.registry = ControlRoomClient(
+                    self.config["registry_root"], port=self.config["registry_port"], timeout=timeout)
         self.registry_id = self.config["registry_id"]
         self.store = store or CoreSelectionStore(self.config["state_db"])
         self._execution = None
@@ -259,6 +275,10 @@ class CoreDirectory:
         restriction (e.g. a ChatGPT-plan card) reads as itself instead of a bare
         "unavailable".
         """
+        if card.get("archived"):
+            return False, "card is archived"
+        if card.get("effortRefusal"):
+            return False, str(card["effortRefusal"])
         if scope == "conversation":
             provider = card.get("provider")
             if provider != "openai-compatible":
@@ -302,8 +322,13 @@ class CoreDirectory:
             raise ControlRoomError(400, "Enter a core card name or id.")
         cards = self.cards(scope) if cards is None else cards
         folded = key.casefold()
-        exact = [c for c in cards if folded in (str(c.get("id", "")).casefold(), str(c.get("name", "")).casefold())]
-        found = exact or [c for c in cards if folded in str(c.get("name", "")).casefold()]
+        # A dashboard id must never resolve to a similarly named replacement.
+        exact = [c for c in cards if str(c.get("id", "")).casefold() == folded]
+        if not exact and not re.fullmatch(r"[a-f0-9]{32}", folded):
+            exact = [c for c in cards if folded == str(c.get("name", "")).casefold()]
+            found = exact or [c for c in cards if folded in str(c.get("name", "")).casefold()]
+        else:
+            found = exact
         if len(found) == 1:
             return found[0]
         if not found:
@@ -344,12 +369,18 @@ class CoreDirectory:
                 400, f"The selected {scope} core '{record.get('core_name')}' belongs to registry "
                      f"'{record.get('registry')}', not the configured registry '{registry}'. "
                      f"Choose another with /core {scope} <name>.")
-        cards = self.cards(scope)
-        match = next((c for c in cards if str(c.get("id")) == record["core_id"]), None)
-        if match is None:
+        match = next((c for c in self._source(scope).presets()
+                      if str(c.get("id")) == record["core_id"]), None)
+        if match is None or match.get("archived"):
             raise ControlRoomError(
                 400, f"The selected {scope} core '{record.get('core_name')}' is no longer available in "
                      f"registry '{registry}'. Choose another with /core {scope} <name>.")
+        runtimes = self.personal_runtimes() if scope == "local" else None
+        eligible, reason = self._eligibility(scope, match, runtimes)
+        if not eligible:
+            raise ControlRoomError(409, f"The selected {scope} core '{match.get('name')}' "
+                                        f"cannot run: {reason}. Choose another with /core {scope} <name>.")
+        match = card_snapshot(match, registry)
         if record.get("digest") and record["digest"] != match["digest"]:
             raise ControlRoomError(
                 409, f"The selected {scope} core '{match.get('name')}' changed after it was selected "
@@ -410,10 +441,11 @@ class CoreDirectory:
             valid = False
             if record:
                 chosen = next((c for c in eligible if c.get("id") == record.get("core_id")), None)
-                if chosen is None and record.get("core_name"):
+                valid = (chosen is not None and record.get("registry") in (None, labels[scope])
+                         and record.get("digest") in (None, chosen["digest"]))
+                if not valid:
                     chosen = {"id": record.get("core_id"), "name": record.get("core_name"),
                               "registry": record.get("registry"), "digest": record.get("digest")}
-                valid = any(c.get("id") == record.get("core_id") for c in eligible) if source_available else True
             out["scopes"][scope] = {
                 "available": source_available,
                 "execution_available": (scope == "worker") or out["personal_available"],
@@ -445,7 +477,7 @@ def format_cores(summary, max_chars=1900):
         else:
             lines.append(f"{SCOPE_LABELS[scope]}: none selected")
         for card in info.get("cards", []):
-            prefix = "* " if selected and card.get("id") == selected.get("id") else "  - "
+            prefix = "* " if selected and selected["valid"] and card.get("id") == selected.get("id") else "  - "
             lines.append(prefix + card_line(card))
         for card in info.get("excluded", []):
             lines.append(f"  - {card.get('name')} — not offered here: {card.get('reason')}")
@@ -458,7 +490,7 @@ def format_cores(summary, max_chars=1900):
         f"{selected.get('name')}" + ("" if selected.get("valid") else " (not currently available — reselect)")
         if selected else "none selected"))
     for card in winfo.get("cards", []):
-        prefix = "* " if selected and card.get("id") == selected.get("id") else "  - "
+        prefix = "* " if selected and selected["valid"] and card.get("id") == selected.get("id") else "  - "
         lines.append(prefix + card_line(card))
     if not winfo.get("cards"):
         lines.append("  (worker cards unavailable or none configured)")
