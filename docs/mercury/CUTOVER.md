@@ -1,8 +1,9 @@
 # Mercury cutover preparation
 
-**Status:** prepared, verified in isolation, **not cut over**. Old Hermes
-gateway remains active and unchanged; Mercury gateway unit is installed
-**disabled/inactive**. Report as of 2026-12-17 (JST).
+**Status (2026-12-24):** the Vesta host cutover in §12 is **executed**; the
+`mercury-mycelium.service` unit runs the accepted stable host. Sections 1–11 are
+the preparation record and keep their own dates (the report header below dates
+from 2026-12-17 JST, before the A1/A2 deployment).
 
 ## 1. Procedural learning
 
@@ -238,11 +239,13 @@ is not a deployment prerequisite). 788 units: 784 pending, 4 reviewed.
 
 ## 12. Vesta personal host bind and release/storage contract compatibility (A3/A4)
 
-**Status:** contracts and deployment artifacts implemented and verified in
-isolation; **no cutover performed**. `mercury-mycelium.service` still runs the
-development `personal/host.py` in `/home/aomukai/Control-Room`. The accepted host
-is `/home/aomukai/Control-Room-stable` (HEAD `e9ed537`, the memory-notice patch),
-which serves every flag the live unit passes.
+**Status (2026-12-24 02:58 JST):** **cutover executed.** `mercury-mycelium.service`
+now runs `/home/aomukai/Control-Room-stable/personal/host.py` (HEAD `e9ed537`, the
+memory-notice patch) with Vesta's identity, data root, `--mycelium-root`, registry
+file, pairing and port 8877 unchanged; the gateway carries
+`MERCURY_CONTROL_ROOM_ROOT=/home/aomukai/Control-Room-stable`. Backups, the rendered
+unit, the six live checks and the one labelled verification capture are recorded in
+[STATUS.md](../../STATUS.md).
 
 ### Accepted host
 
@@ -343,7 +346,7 @@ is recorded in
 inventory, accepted store and route, data migration, route-key/D1 compatibility,
 tests). [MERCURY-AUDIT.md](../../MERCURY-AUDIT.md) §9 is re-scoped to match.
 
-### Cutover procedure (not executed)
+### Cutover procedure (executed 2026-12-24 JST)
 
 Preserve Vesta's identity, data root, `--mycelium-root`, `--core-registries` file,
 pairing and port (8877) exactly; only the installation root changes.
@@ -368,11 +371,15 @@ pairing and port (8877) exactly; only the installation root changes.
 7. Rollback: restore the previous unit file and restart. The data root, catalog,
    mycelium root, registry file and pairing are untouched by the swap.
 
+Executed steps 1–5 and the recall half of step 6 on 2026-12-24 JST. The ACP launch
+in step 6 was not run (it starts a native turn) and remains with the operator
+acceptance. Step 7 was not needed; the previous unit files are in the backup
+directory named in [STATUS.md](../../STATUS.md).
+
 ## Remaining limitations
 
-- Production cutover has not been performed; Mercury gateway has not been
-  started against the real Discord token; real Discord workflow testing is
-  the step you explicitly reserved to do together.
+- The Vesta host cutover is performed (2026-12-24, §12). The Discord workflow
+  against the real token remains the step explicitly reserved to do together.
 - Final archive delta must be taken at cutover; the earlier delta was a
   rehearsal and was removed. Final delta size will grow as Hermes stays live.
 - `mercury-gateway.service` uses the preserved Hermes venv Python/packages

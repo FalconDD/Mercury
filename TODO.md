@@ -10,21 +10,24 @@ Upstream removed its root `TODO.md` in `74fe1e22542` ("all items tracked as issu
 That convention governs upstream Hermes issues; this file is Mercury's own deployment and
 audit-driven work list and is independent of Control Room's TODO.
 
-## P0 — before any Vesta cutover
+## P0 — open defects after the Vesta cutover
 
-- [ ] **A3 · Reproducible Vesta host.** `mercury-mycelium.service` runs the development
-      `personal/host.py` (divergent tree) and real launch/memory-inspection failures
-      followed from that. Point Vesta at the accepted stable host only after comparing
-      catalog/schema compatibility and the A4 contracts.
+- [ ] **A3 · Reproducible Vesta host.** `mercury-mycelium.service` **ran** the
+      development `personal/host.py` (divergent tree) and real
+      launch/memory-inspection failures followed from that. It now runs the accepted
+      stable host, after comparing catalog/schema compatibility and the A4 contracts.
       *Accept:* one identifiable deployed revision; loaded paths, version evidence and
       storage mapping recorded; synthetic ACP launch and recall inspection succeed on the
       accepted host. Preserve Vesta's identity, data root, registry, pairing and
       authoritative root. Never downgrade the live catalog or repoint the worker workspace
       at the stable source tree.
-      *Artifacts done, cutover pending:* the bind is configurable
-      (`MERCURY_CONTROL_ROOM_ROOT` / config `control_room_root`, `host_installation`,
-      `/cores` line); `deploy/mercury-mycelium.service.in` is the parameterised unit;
-      the cutover procedure is `docs/mercury/CUTOVER.md` §12. Not deployed.
+      *Cutover deployed 2026-12-24 JST:* the unit now runs
+      `/home/aomukai/Control-Room-stable/personal/host.py`; the gateway carries
+      `MERCURY_CONTROL_ROOM_ROOT`; backups, the rendered unit and the six live
+      checks (hosts, `/cores` installation, Vesta identity, recall plus a labelled
+      capture `93497b1f…`, consent code absent, Ninereeds untouched) are in
+      [STATUS.md](STATUS.md). *Still open:* the synthetic ACP launch (it starts a
+      native turn) and operator acceptance.
 - [ ] **A4 · Release/storage contract compatibility.** HEAD's `storage.py` requires
       `MERCURY_STORAGE_ROOT`/`MERCURY_STORAGE_PORT` and `/api/version`, which stable's host
       does not serve; `cores.py:card_snapshot` adds a sixth (effort) digest field stable
@@ -48,6 +51,9 @@ audit-driven work list and is independent of Control Room's TODO.
       store and route names kept and the existing rows left in place (an `allow` row now
       reads as "do not remind me"; a `deny` row behaves like no row):
       `docs/mercury/CONTROL-ROOM-MEMORY-NOTICE.md`; see `docs/mercury/CUTOVER.md` §12.
+      The Vesta host is repointed as of 2026-12-24, but `/api/storage/summary` is
+      still refused by host policy, so the storage projection remains open under
+      **A4 settings projection** below.
 - [ ] **S1 · Proxy trust boundary.** Signed claims are checked, but legacy no-claim
       requests enter an unscoped path on a loopback listener. Confirm the intended caller
       inventory and require authenticated authority for privileged operations while
@@ -167,6 +173,12 @@ audit-driven work list and is independent of Control Room's TODO.
       `processed=1` row with a non-terminal status (done; the live `id=1` synthetic row was
       reconciled to `processed=1, status='done'`, and the 83 rows kept `max(id)=83` with
       nothing replayed).
+- [x] **Task 2 (A3/A4) deployed** 2026-12-24 JST — unit rendered for
+      `/home/aomukai/Control-Room-stable`, gateway bound via
+      `MERCURY_CONTROL_ROOM_ROOT`, backups at
+      `/home/aomukai/.local/share/mercury/backups/pre-task2-deploy-20261224-025818`,
+      six live checks passed. Not pushed; operator acceptance pending. Evidence:
+      [STATUS.md](STATUS.md).
 - [ ] Restart twice and confirm a queued input executes exactly once across both boots.
 - [ ] After authorization: one controlled live check of Discord delivery with a synthetic
       send — transport down leaves the reply owed, transport back delivers the STORED reply;

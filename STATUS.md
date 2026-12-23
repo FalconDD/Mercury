@@ -136,12 +136,13 @@ the identity-plus-memory route and still start; acp-profile mtimes date `80fcf81
 Recorded as an outstanding issue for the stateless chat task (D1) in [TODO.md](TODO.md).
 No fix, no rebind and no conversation reset applied.
 
-## Task 2 (A3/A4) — contracts and artifacts done, cutover not performed
+## Task 2 (A3/A4) — deployed to Vesta 2026-12-24 JST
 
 Target: bind Vesta to the accepted Control Room host `/home/aomukai/Control-Room-stable`
 (HEAD `e9ed537`) and make Mercury contract-compatible with its release/storage
-surface. **No checkout outside `/home/aomukai/mercury`, no service stop/restart, no
-Mycelium write, no production cutover.**
+surface. **Cutover executed 2026-12-24 02:58 JST in the authorized window; no Control
+Room code changed. The only Mycelium write was one labelled verification capture
+through the host's own API.**
 
 | Change | File |
 |---|---|
@@ -156,6 +157,22 @@ The accepted host answers no `/api/version` and no `/api/activation`, returns a
 five-field execution digest, and (with `--core-registries`) refuses
 `/api/storage/summary` with HTTP 500 by host policy. No downgrade hazard was found in
 the live catalog, but compatibility stays a deployment-time gate.
+
+### Deployment (2026-12-24 JST)
+
+Publication first: Control-Room-stable `e9ed537` (code-only; its `STATUS.md`/`TODO.md`
+commits were already on both branches) was fast-forwarded to Control Room's `origin/stable`
+and `origin/main`. `git ls-remote` reports both at
+`e9ed537d546563271b64b7f11357741f910dfc96`. No force, no other branch, and the
+development checkout was neither fetched nor modified.
+
+| Step | Result |
+|---|---|
+| Backups | `/home/aomukai/.local/share/mercury/backups/pre-task2-deploy-20261224-025818` — `mercury-mycelium.service`, `mercury-gateway.service`, `config.json` |
+| Unit | rendered from `deploy/mercury-mycelium.service.in` with live values (no placeholder left); diff against the running unit is exactly `WorkingDirectory` and the `host.py` path, now `/home/aomukai/Control-Room-stable`; sha256 `61d64f52…e915775`, mode 0664, no drop-in |
+| Bind | `MERCURY_CONTROL_ROOM_ROOT=/home/aomukai/Control-Room-stable` added to `mercury-gateway.service`, not `config.json` (`scripts/setup_stage_b.py` rewrites that file wholesale and would drop the key); `mercury/cores.py` reads the env var before the config key |
+| Restart | `systemctl --user daemon-reload`, then restart `mercury-mycelium.service` and `mercury-gateway.service`; both `active`/`running`, `Result=success`, `NRestarts=0`; `mercury-tool-proxy.service` and `control-room.service` deliberately not restarted |
+| Live process | `mercury-mycelium` PID 1371816 (02:58:35 JST), cwd and exec both `/home/aomukai/Control-Room-stable`; `mercury-gateway` PID 1371901 (02:58:45 JST), `/proc/<pid>/environ` carries the bind |
 
 ### Shared data-transfer consent — superseded (2026-12-24): a notice, not a gate
 
@@ -200,9 +217,11 @@ thread) still need a one-time rebind or reset, the operator's call.
 ### Task 2 round (2026-12-24): consent calls removed, core-pool selection fixed
 
 Changed modules: `mercury/control_room.py` and `scripts/setup_stage_b.py`. Deployment
-configuration was **prepared but not applied** (operator call, Q1b): the live
-`mercury-mycelium.service` still runs `/home/aomukai/Control-Room/personal/host.py` and
-`~/.local/share/mercury/config.json` is untouched (it carries no `control_room_root`).
+configuration was prepared in that round and **applied 2026-12-24 02:58 JST** (see
+above): the live unit now runs `/home/aomukai/Control-Room-stable/personal/host.py` and
+the gateway carries `MERCURY_CONTROL_ROOM_ROOT`;
+`~/.local/share/mercury/config.json` is untouched and still carries no
+`control_room_root`.
 
 | Change | File |
 |---|---|
@@ -223,11 +242,19 @@ default `Qwen・Local` is byte-identical to the live registry card `cd5577…` n
 | This round: `tests.test_mercury_control_room`, `test_mercury_cores`, `test_mercury_storage`, `test_mercury_conversation`, `test_mercury_commands`, `test_mercury_stage_b` | 138 tests OK (88.3 s) |
 | This round: `py_compile` of `mercury/control_room.py` and `scripts/setup_stage_b.py` | OK |
 | This round: script default vs live registry card | `Qwen・Local` byte-equal to registry preset `cd5577…` name |
+| Deployment: hosts | `http://127.0.0.1:8877/` HTTP 200 (Vesta PID 1371816) and the gateway dashboard HTTP 200 on PID 1371901's own ephemeral port |
+| Deployment: `/cores` with the gateway environment | `control_room_root=/home/aomukai/Control-Room-stable`, `host_installation={root, host, present: true}`, the installation line printed, and registry card `Qwen・Local` (`cd5577…`) selected for conversation and local |
+| Deployment: Vesta identity and store | manifest id `59733dfb…`, identity `463351a7…` "Vesta", `kind control-room.mycelium`, `origin.kind=migrated`, `store.integrityScope=main-file-at-manifest-publication`; the store sha256 at inspection was `2121a6b1…d2b2` against the manifest integrity `80344351…` because captures postdate the manifest (manifest 17:10:04 JST, store mtime 17:11:31 JST, and this round's marker added later) — expected drift, not corruption |
+| Deployment: recall and capture | `GET /api/mycelia/59733dfb…/memories` 200 with 16 recent entries (including the 2026-12-23 cutover markers); `POST …/memories` 201 stored `93497b1f…` "Vesta Task 2 deployment verification marker task2-20261224…"; `GET …/memories?q=task2-20261224` returned that entry (round-trip) |
+| Deployment: memory processing | `GET …/memory-settings` 200: enabled, revision 4, writer/reviewer presets resolve but name an archived card (pre-existing; A4/A8), counts queued 0 / review 0 / blocked 32 / failed 53 / stored 943 / discarded 52 |
+| Deployment: consent code removed | no `memory_access_check`, `_allow_memory` or `memory-access` in `mercury/` or `scripts/`; `git show --stat c40cb937b22` = `control_room.py` −3, `setup_stage_b.py` −44 |
+| Deployment: Ninereeds untouched | `/mnt/data/mycelium/ninereeds/ninereeds` manifest id `2369150e…`, identity "Ninereeds"; `control-room.service` still MainPID 1363626 from 02:38:20 with `--mycelium-root /mnt/data/mycelium/ninereeds`; `http://127.0.0.1:8765/` 200 |
 
 ## Limits
 
-A1/A2 do not repair A3–A8, S1–S5 or D1–D2. A3's cutover and the live-host parts of A4
-remain open (the contracts are implemented, the host is not repointed); see
-[TODO.md](TODO.md). The audit report
+A1/A2 do not repair A3–A8, S1–S5 or D1–D2. A3's cutover is deployed but not yet
+accepted: the ACP-launch leg of its acceptance and the operator acceptance remain
+outstanding. A4's live-host parts remain partly open — the host is repointed, but
+`/api/storage/summary` is still refused by host policy; see [TODO.md](TODO.md). The audit report
 (`MERCURY-AUDIT.md`) is not tracked in this repository; its A1/A2 repairs are
 recorded in [docs/mercury/STAGE-C.md](docs/mercury/STAGE-C.md).
