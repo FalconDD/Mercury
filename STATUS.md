@@ -54,73 +54,49 @@ test-environment venv `gen-6f7e2d494b41440d965542876605376d` with
 `env -i PATH=/usr/bin:/bin HOME=/home/aomukai TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0
 PYTHONUTF8=1 PYTHONPATH=/home/aomukai/mercury`.
 
-## Live deployment state (read-only inspection, 2026-12-24)
+## Deployment record (authorized restart, 2026-12-24)
 
-Read-only. No service was started, stopped or restarted; no live database was written.
+A1/A2 were deployed to the live gateway in an authorized restart window.
+Deployed tree revision `c6e7559a75a` (`main` HEAD; code byte-identical to
+`2480dcac06f` / `581b229afcb` — docs-only changes in between).
 
-| Item | Observed |
+| Item | Result |
 |---|---|
-| Unit | `mercury-gateway.service` — `WorkingDirectory=/home/aomukai/mercury`, `PYTHONPATH=/home/aomukai/mercury`, `HERMES_HOME=/home/aomukai/.local/share/mercury/hermes-home`, `MERCURY_CHAT_ENABLED=1`, drop-in `90-conversation-runtime.conf` sets `MERCURY_CONVERSATION_RUNTIME=1`, `Restart=always` |
-| Process | active, PID 65873, started 2026-12-20 22:50:47 JST — the pre-repair code is what is loaded in memory |
-| State database | `/home/aomukai/.local/share/mercury/mercury.sqlite3` (9.4 MB) with a live 4.1 MB WAL and 32 KB shm, `journal_mode=wal` |
-| Instrumented client | start piped through `hermes_cli.main gateway run` with an isolated Python 3.14.9 runtime |
+| Unit | `mercury-gateway.service` (`Restart=always`, `MERCURY_CHAT_ENABLED=1`, drop-in `90-conversation-runtime.conf` sets `MERCURY_CONVERSATION_RUNTIME=1`) |
+| Pre-restart backup | `/home/aomukai/.local/share/mercury/backups/pre-a1a2-deploy-20261224-012132` — `trio/` copy of `mercury.sqlite3` (sha256 `9cfa7291…9610`), `-wal`, `-shm`, plus `mercury-consolidated.sqlite3` (sqlite online backup, `PRAGMA integrity_check=ok`, WAL mode) |
+| Restart | graceful `systemctl --user stop` (SIGTERM; the gateway exits status 1 on SIGTERM as on all prior restarts), gateway stopped, then started 2026-12-24 01:21:34 JST |
+| Process | active, PID 1338592, `NRestarts=0`, `Result=success` |
+| Dashboard | `http://127.0.0.1:42259/api/health` HTTP 200 (new ephemeral port of PID 1338592) |
+| Vesta host | `http://127.0.0.1:8877/` HTTP 200, PID 1240662 unchanged |
+| Journal since restart | no traceback, error or exception lines; two startup warnings that the stored Codex OAuth refresh token is terminally invalid (credential state, unrelated to A1/A2) |
 
-`local_task_queue` (83 rows, read from an immutable main-file read and again from a
-read-only WAL-inclusive copy — the WAL was stable across the copy):
+Migration result (read from the live WAL-inclusive database after startup):
 
-- 82 rows `processed=1, status='done'`.
-- **1 mismatch row: `id=1`, `thread_key='discord|000-stagec-queue||000-andi'`,**
-  `processed=1, status='queued'`, text "Unrelated queued question: what is 2+2?
-  Reply briefly." — a synthetic Stage C fixture thread (the `000-` prefix threads in
-  `discord_conversations`), not user work. No other thread is affected.
-- No `processed=0` row, so no queued input is currently owed.
+- `local_task_queue` gained `reply`, `final_status`, `delivery_attempts`,
+  `delivery_claim_at`, `delivery_next_at`. Still 83 rows (`max(id)=83`), no
+  `processed=0` row, nothing replayed; the reconciling update set the synthetic
+  `id=1` row to `processed=1, status='done', started_at=NULL, error=NULL`.
+- `conversation_turns` gained `delivery_status`, `delivery_attempts`,
+  `delivery_claim_at`, `delivery_next_at`, `delivery_error`. Its single row is
+  `state='done', delivered=1, delivery_status='pending', delivery_attempts=0`;
+  `delivered=1` keeps it out of the owed-answer recovery query, so the restart sent
+  no Discord message.
+- `local_tasks` gained `completion_attempts`. Still 11 rows, all `state='CHAT'`
+  (3 cancelled, 7 completed, 1 failed); none in `FINALIZING_LOCAL_TASK`.
 
-`conversation_turns`: 1 row, `delivered=1` — no answer is owed.
-`conversation_queue`: 2 rows, both `done`. `local_tasks`: 11 rows, all `state='CHAT'` —
-no task sits in `FINALIZING_LOCAL_TASK`, so no completion notice is outstanding.
+Post-restart checks still open:
 
-The repair's migration columns (`delivery_*`, `reply`, `final_status`,
-`completion_attempts`) are absent from the live database, as expected: they are added
-by the application's own initialisation on the next start.
-
-## Deployment readiness
-
-**A1/A2 are ready to deploy at the next authorized gateway restart.** Nothing is
-activated by committing; the unit loads the working tree, so the repair takes effect at
-the first start after the tree carries it.
-
-Precautions:
-
-1. **Back up the live database first.** Copy `mercury.sqlite3` together with its
-   `-wal` and `-shm` before the restart. The upgrade alters the live database in place
-   (additive `ALTER TABLE ... ADD COLUMN` plus one conservative `UPDATE`).
-2. **The upgrade's only data change is one synthetic row.** At first start,
-   `LocalStore.__init__` sets `id=1` to `status='done'`. No user row, message or answer
-   is touched, and no input is replayed.
-3. **One coordinated restart, not a parallel cutover.** The gateway is the database's
-   single WAL writer; do not start a second gateway against the same
-   `HERMES_HOME`/state database to compare behavior.
-4. **Do not restart as part of a documentation or commit change.** Restart only in an
-   authorized window; no restart was performed for this record.
-5. **A1/A2 do not repair A3–A8, S1–S5 or D1–D2.** Vesta's host divergence (A3) and the
-   release/storage contract gap (A4) are untouched by this change and remain the
-   precondition for a Vesta cutover; see [TODO.md](TODO.md).
-6. Deploy the queue migration and the delivery change together (they share
-   `LocalStore` initialisation), and keep `MERCURY_AUDIT.md` and
-   `docs/mercury/` records with the tree they describe.
-
-Post-restart checks (future, in an authorized window — recorded, not performed):
-
-1. `local_task_queue` has no row with `processed=1` and a non-terminal status.
+1. ~~`local_task_queue` has no row with `processed=1` and a non-terminal status.~~ Done
+   above.
 2. Restart twice and confirm a queued input executes exactly once across both boots.
 3. A synthetic Discord send with the transport down leaves the reply owed, then
    delivers the stored reply when the transport returns, without re-running the turn.
+4. Operator Discord smoke test against the deployed gateway.
 
-## Provenance and limits
+## Limits
 
-Live observations used immutable main-file reads and a read-only copy of the
-main/WAL/shm trio; the original database and its sidecars were never opened for write.
-WAL-mode counts describe the checkpointed state at the time of the copy and the WAL's
-contents as copied. The audit report (`MERCURY-AUDIT.md`) is not tracked in this
-repository; its A1/A2 repairs are recorded in
-[docs/mercury/STAGE-C.md](docs/mercury/STAGE-C.md).
+A1/A2 do not repair A3–A8, S1–S5 or D1–D2. Vesta's host divergence (A3) and the
+release/storage contract gap (A4) are untouched by this change and remain the
+precondition for a Vesta cutover; see [TODO.md](TODO.md). The audit report
+(`MERCURY-AUDIT.md`) is not tracked in this repository; its A1/A2 repairs are
+recorded in [docs/mercury/STAGE-C.md](docs/mercury/STAGE-C.md).
