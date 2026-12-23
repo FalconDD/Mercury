@@ -434,6 +434,47 @@ running `mercury-gateway.service` still imports the pre-Task-4 tree; the module 
 and the focused suite is green against this checkout. Deploy in an authorized window
 (restart, then confirm `/api/status` and one ordinary Discord turn).
 
+## Agentic commission reaches the host — joint request record, 2026-12-24 JST
+
+Defect: an operator's explicit commission to enter agentic mode — *without naming a
+tool* — did not transition. On the 2026-12-24 failing operator turn the model called
+`cores_list`, read the core list as if the listing were the switch, and answered from
+memory; no `local_task_requests` row was written, so the host had nothing to transition
+on. The switch is a recorded request, not an inference.
+
+### Change (Mercury)
+
+| Change | File |
+|---|---|
+| The model-facing surface names the mapping: `MERCURY_PROMPT` and the `request_local_task` tool description now say it "is how you enter your own agentic mode" for an unambiguous commission (switch to agentic mode, run commands or inspect the Mercury gateway/host/services, or a local maintenance task) whether or not the tool is named; `cores_list` "only lists Control Room cards and switches nothing"; and "an explicit, unambiguous commission is authorization, and discussion alone is not" | `mercury/tool_surface.py` |
+| `LocalStore.record_request` forms one joint origin+intent record: `origin_question` (host-supplied, the operator's own trailing text) and `objective` (the model's stated intent) are required; a scope or completion criterion the model omitted defaults to the operator's own commissioned text — nothing invented, nothing lost | `mercury/local_tasks.py` |
+| `cores_list()` returns a `note` on the core summary stating that listing is not the switch and to call `request_local_task` when the operator has commissioned agentic work | `mercury/proxy.py` |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `tests/test_mercury_proxy.py` | 22 passed (from 20) |
+| `tests/test_mercury_stage_c.py` | 23 passed |
+| `tests/test_mercury_stateless_chat.py` | 9 passed, 3 subtests passed |
+| `tests/gateway/test_mercury_busy_queue.py` | 8 passed |
+| `tests/test_mercury_continuation.py` | 19 passed |
+| `tests/test_mercury_skills.py` | 8 passed |
+| `tests/test_mercury_decisions.py` | 34 passed, 2 subtests passed |
+| `tests/test_mercury_dispatches.py`, `test_mercury_cores.py`, `test_mercury_control_room.py`, `test_mercury_proxy_identity.py` | 137 passed, 26 subtests passed |
+| `tests/test_mercury_notifications.py`, `test_mercury_lifecycle.py`, `test_mercury_review.py`, `test_mercury_commands.py`, `test_mercury_steering.py`, `test_mercury_terminal_outcome.py`, `test_mercury_storage.py` | 138 passed, 4 subtests passed |
+| Pin check (old logic) | with the pre-fix `record_request` monkeypatched in, `proxy._run_internal_tool("request_local_task", {objective, _origin_question})` returns `{"error": "ValueError: Local task request needs objective, agreed scope, completion criteria and the originating question."}` — the new end-to-end test fails on the old code, so it pins the fix |
+
+New regressions in `tests/test_mercury_proxy.py::LocalTaskCommissionTest`: the failing
+operator turn replayed through the proxy stack records a pending request whose
+`origin_question`, `objective` and the omitted `agreed_scope`/`completion_criteria` are
+the operator's own commission; and the model-facing surface (prompt, tool description,
+`cores_list` note) teaches the mapping while keeping the guards.
+
+Not deployed: the objective forbade restarting services, so the running gateway is
+unchanged until an authorized restart. Live Discord agentic acceptance needs the
+operator. Not pushed.
+
 ## Limits
 
 A1/A2 do not repair A3–A8, S1–S5 or D1–D2. A3's cutover is deployed and

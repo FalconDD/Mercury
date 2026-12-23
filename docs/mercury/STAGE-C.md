@@ -62,9 +62,15 @@ compaction cannot touch Mercury chat or local tasks.
 ## Explicit mode transitions
 
 1. In ordinary chat, the model can call `request_local_task` only for an
-   explicitly commissioned local maintenance task. The proxy records the
-   request with objective, agreed scope, completion criteria and originating
-   chat question; it does not execute or switch mode itself.
+   explicit, unambiguous agentic commission — to enter its own agentic mode,
+   run commands or inspect the Mercury host/services itself, or do a local
+   maintenance task — and the commission need not name the tool. The proxy
+   records one joint `local_task_requests` row: `origin_question` is the
+   operator's own originating chat text (host-supplied), `objective` is the
+   model's stated intent, and any scope or completion criterion the model
+   leaves out defaults to that same operator text (nothing invented, nothing
+   lost). Listing cores is not the switch. The proxy executes and switches
+   nothing itself.
 2. After the Control Room chat turn completes, the host validates the request
    (non-empty fields, no active task, configured local workspace/runtime),
    consumes it, records the task, starts the native runtime with

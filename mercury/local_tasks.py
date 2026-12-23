@@ -209,14 +209,27 @@ class LocalStore:
 
     def record_request(self, origin_question, objective, agreed_scope, completion_criteria,
                        authorization_reference=""):
-        fields = [str(value or "").strip() for value in (origin_question, objective, agreed_scope, completion_criteria)]
-        if not all(fields):
-            raise ValueError("Local task request needs objective, agreed scope, completion criteria and the originating question.")
+        """Record one commissioned local task from the model's declared intent and the host's origin.
+
+        The record is joint: the model states what it understood the commission to be
+        (``objective``) and the host supplies the originating commission (``origin_question``,
+        injected from the operator's own trailing chat message). A scope or completion criterion
+        the model left out is the operator's own commissioned text — so an explicit commission is
+        never lost to an omitted field, and nothing is invented. Only the origin and the objective
+        are required: the origin proves a real commission, the objective that the model recognised
+        it as one.
+        """
+        origin = str(origin_question or "").strip()
+        intent = str(objective or "").strip()
+        if not origin or not intent:
+            raise ValueError("Local task request needs the originating question and an objective.")
+        scope = str(agreed_scope or "").strip() or origin
+        criteria = str(completion_criteria or "").strip() or origin
         with self.lock, self._db() as db:
             cur = db.execute(
                 "INSERT INTO local_task_requests(origin_question,objective,agreed_scope,completion_criteria,"
                 "authorization_reference,created_at) VALUES(?,?,?,?,?,?)",
-                (*fields, str(authorization_reference or "")[:2000], _now()),
+                (origin, intent, scope, criteria, str(authorization_reference or "")[:2000], _now()),
             )
         return cur.lastrowid
 

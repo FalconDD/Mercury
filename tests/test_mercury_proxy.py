@@ -3,6 +3,7 @@
 Run with scripts/run_tests.sh tests/test_mercury_proxy.py.
 """
 import json
+import os
 import sqlite3
 import tempfile
 import threading
@@ -16,6 +17,7 @@ from urllib.parse import urlsplit
 
 from mercury import proxy
 from mercury.control_room import PAIRING_APP_ID
+from mercury.local_tasks import LocalStore
 
 CATALOG = {"object": "list", "data": [
     {"id": "deepseek/deepseek-v4.1-flash-1214", "name": "DeepSeek V4.1 Flash",
@@ -768,6 +770,77 @@ class ProviderRetryTest(_ProxyStackTestCase):
         self.assertEqual(payload["messages"], [{"role": "user", "content": "start the audit"}])
         # The retry resumed the advanced turn: its request carried the start's tool result.
         self.assertIn("tool", [m["role"] for m in self.provider.calls[-1]["messages"]])
+
+
+class LocalTaskCommissionTest(_ProxyStackTestCase):
+    """An operator's explicit agentic commission must reach the host as a recorded request.
+
+    The 2026-12-24 operator turn asked Vesta to "switch to your own agentic mode and check the
+    Mercury gateway's ... PID, service status and deployed Git revision" without naming a tool; the
+    model called ``cores_list``, read the core list as if it were the switch and answered from
+    memory — no ``request_local_task`` row was ever written, so the host had nothing to transition
+    on. Two things keep that from recurring: the model-facing surface names the mapping (prompt and
+    tool description), and the host forms the record jointly so a recognised commission is never
+    lost to an omitted scope or completion criterion.
+    """
+
+    OPERATOR = ("Vesta, please switch to your own agentic mode and check the Mercury gateway's "
+                "running PID, service status and deployed Git revision. Do this yourself, without "
+                "dispatching a Control-Room worker. Don't change anything, and return to "
+                "conversational mode when you're finished.")
+
+    def test_a_commission_reaches_the_host_as_a_joint_origin_intent_record(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        state_db = Path(tmp.name) / "mercury.sqlite3"
+        # request_local_task records into the host state database the environment names; point it
+        # at a throwaway so this test never touches the live store.
+        self.provider.script = [
+            _tool_calls(_call("request_local_task",
+                              {"objective": "Check the Mercury gateway's running PID, service "
+                                            "status and deployed Git revision."}, "r-1")),
+            _final("Switching to local agentic mode."),
+        ]
+        with patch.dict(os.environ, {"MERCURY_STATE_DB": str(state_db)}):
+            status, body = self.proxy_server.post("/v1/chat/completions", {
+                "model": MODEL,
+                "messages": [{"role": "system", "content": "sys"},
+                             {"role": "user", "content": "earlier turn"},
+                             {"role": "assistant", "content": "ok"},
+                             {"role": "user", "content": self.OPERATOR}]})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body["choices"][0]["message"]["content"], "Switching to local agentic mode.")
+        # The model saw a recorded request, not an error: the objective alone is enough.
+        result = json.loads(self.provider.calls[1]["messages"][-1]["content"])
+        self.assertTrue(result.get("recorded"), result)
+        # The host claimed the operator's exact trailing message as the origin, and the request is
+        # pending for the gateway to validate and start after this turn.
+        store = LocalStore(state_db)
+        pending = store.pending_request(self.OPERATOR)
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["origin_question"], self.OPERATOR)
+        self.assertEqual(pending["objective"],
+                         "Check the Mercury gateway's running PID, service status and deployed "
+                         "Git revision.")
+        # The scope and completion criteria the model omitted are the operator's own commissioned
+        # text: nothing invented, nothing lost.
+        self.assertEqual(pending["agreed_scope"], self.OPERATOR)
+        self.assertEqual(pending["completion_criteria"], self.OPERATOR)
+
+    def test_the_surface_teaches_that_an_agentic_commission_maps_to_the_tool(self):
+        prompt = proxy.MERCURY_PROMPT
+        self.assertIn("request_local_task is how you enter your own agentic mode", prompt)
+        self.assertIn("cores_list only lists Control Room cards and switches nothing", prompt)
+        # The guards the mapping must not weaken.
+        self.assertIn("never invent a model/provider list or switch cores automatically", prompt)
+        self.assertIn("discussion alone is not", prompt)
+        description = next(t for t in proxy.TOOLS
+                           if t["function"]["name"] == "request_local_task")["function"]["description"]
+        self.assertIn("agentic mode", description)
+        self.assertIn("fills any scope or completion criteria you leave out", description)
+        # Listing cores is not the switch, and the result says so.
+        self.assertIn("call request_local_task", proxy.cores_list().get("note", ""))
 
 
 if __name__ == "__main__":

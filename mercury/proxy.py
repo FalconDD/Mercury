@@ -838,9 +838,14 @@ def _worker_question(message):
 
 def cores_list():
     try:
-        return CORE_DIRECTORY.summary()
+        summary = CORE_DIRECTORY.summary()
     except (ControlRoomError, OSError, ValueError) as error:
         return {"error": str(error)}
+    # Listing is not escalation: say so in the result itself, because a model that reaches for the
+    # core list while the operator wants agentic work has mistaken the listing for the switch.
+    summary["note"] = ("Listing cores switches nothing. To enter your own agentic mode for a task "
+                       "Andi has commissioned, call request_local_task.")
+    return summary
 
 
 def _resolve_worker_card(core=None):
