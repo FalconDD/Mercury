@@ -1,6 +1,6 @@
-"""Host-recorded turn provenance for Mercury's Discord footer.
+"""Host-recorded turn provenance for Mercury's diagnostics journal.
 
-The footer must name the core card and model the Control Room host actually
+The record must name the core card and model the Control Room host actually
 recorded for the completed turn (``personal/conversations.py`` writes
 ``turn_provenance`` when it captures a card-chat exchange), never the model's
 self-report and never merely the locally selected card: those can disagree, and
@@ -8,9 +8,15 @@ the record is the only evidence of what really ran. The host exposes no HTTP
 route for a card-chat turn's provenance, so this reads the host's own store
 read-only — the same read-only access ``control_room._pairing`` already uses for
 the private pairing database, and no new server endpoint.
+
+The record is Mercury's own, kept for operations: it is written to the logger
+and to the diagnostics journal beside Mercury's state database, and it never
+reaches the operator's reply (which carries only what the model produced).
+Journal entries are pruned once older than ``DIAGNOSTIC_RETENTION_DAYS``.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import logging
 import re
@@ -19,6 +25,9 @@ from contextlib import closing
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+#: How long the diagnostics journal keeps a recorded turn before pruning it.
+DIAGNOSTIC_RETENTION_DAYS = 7
 
 _MIND_ID = re.compile(r"[0-9a-f]{32}")
 # The host's own label for a card-chat exchange; Mercury only ever writes those.
@@ -80,15 +89,16 @@ def _discrepancies(selected_card, recorded):
 
 
 def footer(selected_card, recorded):
-    """The provenance footer for one completed turn.
+    """The provenance detail line for one recorded turn.
 
     Names the host-recorded core card and model, states any routing discrepancy
     between them and the selected card, and says so explicitly when the host
     recorded nothing. It never falls back to the selected card, which would
-    misattribute the model that actually produced the reply.
+    misattribute the model that actually produced the reply. This renders the
+    diagnostics record only; it is never appended to the operator's reply.
     """
     if not recorded:
-        return ("\n\nMercury provenance unavailable: the Control Room host recorded no completed card-chat "
+        return ("Mercury provenance unavailable: the Control Room host recorded no completed card-chat "
                 "turn for this reply, so the core and model behind it cannot be attributed.")
     parts = [
         f"core \"{recorded.get('core') or 'unknown'}\" [{_short(recorded.get('presetId'))}]",
@@ -96,9 +106,64 @@ def footer(selected_card, recorded):
         f"provider {recorded.get('modelProvider') or recorded.get('provider') or 'unknown'}",
         f"runtime {recorded.get('runtime') or 'unknown'}",
     ]
-    text = "\n\nMercury host-recorded provenance: " + " · ".join(parts)
+    text = "Mercury host-recorded provenance: " + " · ".join(parts)
     problems = _discrepancies(selected_card, recorded)
     if problems:
         text += ("\nMercury routing discrepancy: " + "; ".join(problems)
                  + ". The host-recorded core and model are authoritative for this reply.")
     return text
+
+
+def diagnostics_journal(state_db):
+    """The provenance diagnostics journal beside Mercury's state database."""
+    return Path(state_db).expanduser().parent / "diagnostics" / "provenance.jsonl"
+
+
+def _aged_out(line, now):
+    """True when ``line`` has left the retention window (or is not one of our entries)."""
+    try:
+        logged = datetime.datetime.fromisoformat(json.loads(line)["loggedAt"])
+    except (ValueError, KeyError, TypeError):
+        return True  # a truncated or foreign line is not a record whose age we can trust
+    if logged.tzinfo is None:
+        logged = logged.replace(tzinfo=datetime.UTC)
+    return logged < now - datetime.timedelta(days=DIAGNOSTIC_RETENTION_DAYS)
+
+
+def record(state_db, *, reply, recorded, selected_card, mind=None):
+    """Preserve this turn's host-recorded provenance for diagnostics.
+
+    The operator's reply never carries it: the record goes only to the logger and
+    to the journal beside Mercury's state database, where entries older than
+    ``DIAGNOSTIC_RETENTION_DAYS`` are pruned on each write. Returns the journal
+    entry, or ``None`` when the journal could not be written — an unavailable
+    journal must never fail the turn that produced the reply.
+    """
+    entry = {
+        "loggedAt": datetime.datetime.now(datetime.UTC).isoformat(),
+        "mind": str(mind or ""),
+        "answerChars": len(str(reply or "")),
+        "recorded": recorded if isinstance(recorded, dict) else None,
+        "detail": footer(selected_card, recorded),
+    }
+    logger.info("Mercury turn provenance: %s", entry["detail"].replace("\n", " "))
+    line = json.dumps(entry, ensure_ascii=False)
+    path = diagnostics_journal(state_db)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Entries are appended in time order, so only the head can have aged out; an aged head
+        # makes this the write that rewrites the journal without it.
+        now = datetime.datetime.fromisoformat(entry["loggedAt"])
+        existing = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+        if existing and _aged_out(existing[0], now):
+            kept = [item for item in existing if not _aged_out(item, now)]
+            staging = path.parent / (path.name + ".tmp")
+            staging.write_text("\n".join(kept + [line]) + "\n", encoding="utf-8")
+            staging.replace(path)
+        else:
+            with path.open("a", encoding="utf-8") as journal:
+                journal.write(line + "\n")
+    except (OSError, ValueError) as error:
+        logger.warning("Mercury provenance journal write failed: %s", error)
+        return None
+    return entry

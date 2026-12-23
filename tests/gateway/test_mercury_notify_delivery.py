@@ -98,6 +98,7 @@ def _mercury_runner(tmp):
         "HERMES_HOME": tmp,
         "MERCURY_CHAT_ENABLED": "1",
         "MERCURY_PERSONAL_ROOT": os.path.join(tmp, "personal-root"),
+        "MERCURY_STATE_DB": os.path.join(tmp, "mercury.sqlite3"),
         "MERCURY_PRESET_ID": "test-preset",
     }
     with patch.dict(os.environ, env), \

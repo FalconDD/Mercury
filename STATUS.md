@@ -15,8 +15,9 @@ Recorded 2026-12-24 JST.
 |---|---|
 | Branch | `main` |
 | Repair commit | `2480dcac06f` — queue replay and delivery acknowledgement (see below) |
-| Task 3 commit | this commit — ordinary chat is stateless and the native-continuation engine is deleted (D1/A8; see below). Committed, **not deployed** |
-| Acceptance | Task 1 (A1/A2) accepted and deployed 2026-12-24 JST — operator Discord test, `local_task_queue id=84`, one send; the pre-existing conversation error that reply surfaced is tracked in [TODO.md](TODO.md) (D1). Task 2 (A3/A4) accepted by the operator 2026-12-24 JST; deployment evidence below |
+| Task 3 commit | `2231ea92ae5` — ordinary chat is stateless and the native-continuation engine is deleted (D1/A8; see below). Deployed 2026-12-24 JST; operator-accepted by an ordinary Discord turn |
+| Presentation correction | this commit — the host-recorded provenance record stays internal (the logger and a 7-day diagnostics journal beside the state database); it is no longer appended to the reply (see below) |
+| Acceptance | Task 1 (A1/A2) accepted and deployed 2026-12-24 JST — operator Discord test, `local_task_queue id=84`, one send; the pre-existing conversation error that reply surfaced is tracked in [TODO.md](TODO.md) (D1). Task 2 (A3/A4) accepted by the operator 2026-12-24 JST. Task 3 (D1/A8) deployed and operator-accepted 2026-12-24 JST — the ordinary turn answered normally and the stale-conversation refusal no longer fires; deployment, acceptance and correction evidence below |
 | Tracking record | this commit — `STATUS.md` and [TODO.md](TODO.md) |
 | Remote | not pushed; local `origin/main` is 20 commits behind `main` at this tracking commit |
 | Runtime tree | `/home/aomukai/mercury` — the gateway unit's `WorkingDirectory` and `PYTHONPATH` point at exactly this checkout |
@@ -247,7 +248,8 @@ default `Qwen・Local` is byte-identical to the live registry card `cd5577…` n
 | Deployment: `/cores` with the gateway environment | `control_room_root=/home/aomukai/Control-Room-stable`, `host_installation={root, host, present: true}`, the installation line printed, and registry card `Qwen・Local` (`cd5577…`) selected for conversation and local |
 | Deployment: Vesta identity and store | manifest id `59733dfb…`, identity `463351a7…` "Vesta", `kind control-room.mycelium`, `origin.kind=migrated`, `store.integrityScope=main-file-at-manifest-publication`; the store sha256 at inspection was `2121a6b1…d2b2` against the manifest integrity `80344351…` because captures postdate the manifest (manifest 17:10:04 JST, store mtime 17:11:31 JST, and this round's marker added later) — expected drift, not corruption |
 | Deployment: recall and capture | `GET /api/mycelia/59733dfb…/memories` 200 with 16 recent entries (including the 2026-12-23 cutover markers); `POST …/memories` 201 stored `93497b1f…` "Vesta Task 2 deployment verification marker task2-20261224…"; `GET …/memories?q=task2-20261224` returned that entry (round-trip) |
-| Deployment: memory processing | `GET …/memory-settings` 200: enabled, revision 4, writer/reviewer presets resolve but name an archived card (pre-existing; A4/A8), counts queued 0 / review 0 / blocked 32 / failed 53 / stored 943 / discarded 52 |
+| Deployment: memory processing | `GET …/memory-settings` 200: enabled, revision 5, writer and reviewer presets both resolve to the active card `bfd9a5b7…`, counts queued 0 / review 0 / blocked 0 / failed 53 / stored 959 / discarded 52 (before the repair below: revision 4, both presets naming an archived card, blocked 32) |
+| Deployment: memory-processing repair (Vesta, 2026-12-24) | the stale writer/reviewer core binding was re-pointed to the active card `bfd9a5b7bbd245409913893bc1168baf`; the `GET …/memory-settings` preview returned the binding key and a `PUT` moved revision 4→5 with both roles approved. The 32 blocked `processing_jobs` were re-queued in a single `BEGIN IMMEDIATE` (blocked 32 → 0, queued 32) and drained: ready/stored 943→959, `memory_derivations` 7101→7205, sealed outbox 10555→10659, `/mnt/data/mycelium/vesta/vesta/store.sqlite3` memories 10555→10662 (7205 of them `memory-processing/<chat>/<turn>/derived/N` sources). The 53 pre-existing failed jobs that `POST /memory-settings/retry` also re-queued were restored from the backup `/home/aomukai/.local/share/mercury/backups/pre-vesta-binding-fix-20261223-183700` and verified |
 | Deployment: consent code removed | no `memory_access_check`, `_allow_memory` or `memory-access` in `mercury/` or `scripts/`; `git show --stat c40cb937b22` = `control_room.py` −3, `setup_stage_b.py` −44 |
 | Deployment: Ninereeds untouched | `/mnt/data/mycelium/ninereeds/ninereeds` manifest id `2369150e…`, identity "Ninereeds"; `control-room.service` still MainPID 1363626 from 02:38:20 with `--mycelium-root /mnt/data/mycelium/ninereeds`; `http://127.0.0.1:8765/` 200 |
 
@@ -320,15 +322,18 @@ Note: one earlier attempt at run B reported a single error — a `shutil.rmtree`
 "Directory not empty" race in a Hermes scratch dir during teardown, unrelated to the
 change; the same 15 modules re-ran clean (run B above).
 
-### Deployment procedure (authorized window; not yet performed)
+### Deployment (2026-12-24 JST)
 
-Task 3 is committed only. To deploy it in an authorized window:
+Deployed in the authorized window:
 
-1. Back up `mercury.sqlite3` with its `-wal`/`-shm` under
-   `~/.local/share/mercury/backups/`.
-2. Restart `mercury-gateway.service` so the new tree is imported.
-3. Confirm the dashboard health endpoint and that an ordinary Discord message is
-   answered (a fresh context per turn; the reply footer still attributes the card).
+| Step | Result |
+|---|---|
+| Backup | `/home/aomukai/.local/share/mercury/backups/pre-task3-deploy-20261224-033033` — `mercury.sqlite3` with its `-wal`/`-shm` |
+| Restart | `mercury-gateway.service` restarted 2026-12-24 03:30:42 JST so the new tree is imported (the unit's `WorkingDirectory` and `PYTHONPATH` are `/home/aomukai/mercury`) |
+| Engine gone from the deployed tree | `/home/aomukai/mercury/mercury/conversation.py` absent; `import mercury.conversation` raises `ModuleNotFoundError` |
+| Proxy | `http://127.0.0.1:8878/health` ok |
+| Deployed-tree tests | `tests/test_mercury_stateless_chat.py` 9 passed via `scripts/run_tests.sh` (~11.8 s) |
+| Acceptance turn | operator ordinary Discord turn 2026-12-24 03:50:11 JST in thread `discord|1467485080782897328||101349242613805056`: a normal 31-character answer (`Hey! What is on your mind today?`), not the stale-conversation refusal. `local_task_queue id=86` (`"hey"`, `processed=1`, `status='done'`); the host store `chat-59733dfb…sqlite3` recorded turn `90cdb2fd…` (core `card-chat`, `turn_provenance` core `Qwen/Local`, model `qwen4-35b-a3b-…`) and the gateway delivered it (198 characters — the provenance footer since removed, see the presentation correction below) |
 
 Two points the operator needs:
 
@@ -342,6 +347,44 @@ Two points the operator needs:
   (`discord|1467485080782897328||101349242613805056`) starts working again on its own.
   An explicit rebind remains the operator's call if a *native* (agentic) turn is wanted
   on that thread.
+
+## Presentation correction — the host-recorded provenance record stays internal, 2026-12-24 JST
+
+Target: the operator's reply is exactly what the model produced. The host-recorded
+turn provenance — which core card and model actually ran — is Mercury's own
+operational record: it goes to the logger and to a diagnostics journal beside
+Mercury's state database, retained `DIAGNOSTIC_RETENTION_DAYS = 7`, and is never
+appended to the reply.
+
+| Change | File |
+|---|---|
+| `record(state_db, *, reply, recorded, selected_card, mind)` replaces the reply-side footer: it logs one line, appends one JSON entry (`loggedAt`/`mind`/`answerChars`/`recorded`/`detail`) to `<state_db dir>/diagnostics/provenance.jsonl`, prunes entries older than 7 days on each write (entries are appended in time order; a rewrite happens only when the head line has aged out), and warns-and-returns `None` if the journal cannot be written, so it never fails the turn | `mercury/provenance.py` |
+| `MercuryChat.provenance_footer(reply)` → `MercuryChat.record_provenance(reply)`; `handle_mercury_event` records `host_answer` instead of appending the footer to `reply`, so the delivered message is the model content plus Mercury's own notes only | `mercury/gateway.py` |
+
+`footer()` is kept for the internal record only (the journal entry's `detail`) and no
+longer prefixes the reply. The artifact's size is measured by the acceptance turn
+above: 198 characters delivered for a 31-character host answer, so ~167 characters of
+provenance footer reached the operator.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `tests/test_mercury_provenance.py` | 16 passed — the journal record, an unattributable reply still recorded, the 7-day prune keeping fresher entries, a failed write not failing the turn |
+| Focused suite — `test_mercury_provenance`, `test_mercury_terminal_outcome`, `tests/gateway/test_mercury_discord_entry`, `tests/gateway/test_mercury_notify_delivery`, `tests/gateway/test_mercury_busy_queue`, `tests/gateway/test_mercury_shutdown_durability`, `test_mercury_review`, `test_mercury_commands`, `test_mercury_stateless_chat`, `test_mercury_cores` | 101 passed, 0 failed |
+| Gateway reply contract | `tests/gateway/test_mercury_discord_entry.py` asserts the reply equals the host answer, keeps the memory note, carries no provenance text, and that the journal was written |
+| No real-home pollution before deployment | `/home/aomukai/.local/share/mercury/diagnostics` did not exist before this work |
+| `ruff check --config ruff.toml` over the six changed files | clean apart from one pre-existing `unnecessary-return-none` at `tests/gateway/test_mercury_notify_delivery.py:51`, present at HEAD (commit `6c5da59da53`) and not introduced here; the repository's whole-repo lint lane is likewise red at HEAD independently (21 pre-existing errors under `tests/`) |
+
+Deployment: `mercury-gateway.service` restarted 2026-12-24 03:56:06 JST into
+`/home/aomukai/mercury` (the unit's `WorkingDirectory`/`PYTHONPATH`), so the running
+process imports the corrected tree (the only later edit to those files is a lint-only
+`datetime.UTC` alias with identical semantics, so the running behaviour is the
+committed one); `/api/status` answers 200 with `gateway_running`
+true, `gateway_state` running, discord connected and `gateway_exit_reason` null. A
+live post-deploy turn — a reply with no "Mercury host-recorded provenance" text and one
+new `diagnostics/provenance.jsonl` entry — is the operator's next ordinary Discord
+message.
 
 ## Limits
 

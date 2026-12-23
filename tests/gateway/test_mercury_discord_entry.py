@@ -3,6 +3,7 @@ import asyncio
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ class MercuryDiscordEntryTest(unittest.IsolatedAsyncioTestCase):
                 "HERMES_HOME": tmp,
                 "MERCURY_CHAT_ENABLED": "1",
                 "MERCURY_PERSONAL_ROOT": os.path.join(tmp, "unused-personal-root"),
+                "MERCURY_STATE_DB": os.path.join(tmp, "mercury.sqlite3"),
                 "MERCURY_PRESET_ID": "test-preset",
             }
             with patch.dict(os.environ, env):
@@ -72,12 +74,13 @@ class MercuryDiscordEntryTest(unittest.IsolatedAsyncioTestCase):
                             await asyncio.sleep(0.05)
 
                 self.assertTrue(sent, "Discord adapter did not deliver the Mercury reply")
-                # The reply is the Mercury answer plus the host-recorded provenance
-                # footer appended by the gateway (see mercury/provenance.py).
-                self.assertTrue(sent[0][1].startswith("mercury-entry-ok"),
-                                f"Unexpected Mercury reply: {sent[0][1]!r}")
-                self.assertIn("Mercury provenance", sent[0][1])
+                # The operator receives the model's answer alone; the host-recorded provenance
+                # goes to Mercury's diagnostics journal instead (see mercury/provenance.py).
+                self.assertEqual(sent[0][1].rstrip(), "mercury-entry-ok", f"Unexpected reply: {sent[0][1]!r}")
                 self.assertEqual(sent[0][2], "mercury-entry-message")
+                journal = Path(tmp) / "diagnostics" / "provenance.jsonl"
+                self.assertTrue(journal.is_file(), "the turn's host provenance was not recorded")
+                self.assertTrue(journal.read_text(encoding="utf-8").strip())
                 self.assertTrue(any(isinstance(call, tuple) and call[0] == "mercury_chat" for call in calls))
                 self.assertFalse(any(call in {"preagent_setup", "compression_hold"} for call in calls))
 

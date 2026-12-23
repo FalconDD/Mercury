@@ -146,8 +146,8 @@ class GatewayEmptyReplyTests(unittest.IsolatedAsyncioTestCase):
             def send(self, thread_key, text, files=None, new_conversation=False):
                 return dict(body)
 
-            def provenance_footer(self, reply):
-                return ""
+            def record_provenance(self, reply):
+                pass
 
         with patch("mercury.gateway.MercuryChat", Chat):
             return await handle_mercury_event(_Runner(), self._event(), self._source())

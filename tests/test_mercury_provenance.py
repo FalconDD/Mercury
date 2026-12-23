@@ -1,3 +1,4 @@
+import datetime
 import json
 import sqlite3
 import tempfile
@@ -6,8 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from mercury.gateway import handle_mercury_event
-from mercury.provenance import footer, read_turn_provenance
+from mercury.gateway import MercuryChat, handle_mercury_event
+from mercury.provenance import (DIAGNOSTIC_RETENTION_DAYS, diagnostics_journal, footer,
+                                read_turn_provenance)
 
 MIND = "59733dfb61c64179a76447754278e401"
 OTHER_MIND = "0123456789abcdef0123456789abcdef"
@@ -32,6 +34,26 @@ def _snapshot(**overrides):
     return json.dumps(snap)
 
 
+def _write_store(root, rows, *, mind=MIND):
+    """The host's own store: card-chat turns in ``turns`` and their snapshot in ``turn_provenance``."""
+    path = Path(root) / f"chat-{mind}.sqlite3"
+    db = sqlite3.connect(path)
+    db.execute(_TURNS_DDL)
+    db.execute(_PROVENANCE_DDL)
+    for row in rows:
+        db.execute(
+            "INSERT INTO turns(id, chat, created, question, answer, error, core, state, capture) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (row["id"], "c1", "2026-01-01T00:00:00+00:00", "q", row.get("answer"), None,
+             row.get("core", "card-chat"), "done", 1))
+        if row.get("snapshot") is not None:
+            db.execute("INSERT INTO turn_provenance(turn, snapshot) VALUES(?,?)",
+                       (row["id"], row["snapshot"]))
+    db.commit()
+    db.close()
+    return path
+
+
 class ProvenanceReadTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -39,22 +61,7 @@ class ProvenanceReadTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
 
     def _write(self, rows, *, mind=MIND):
-        path = self.root / f"chat-{mind}.sqlite3"
-        db = sqlite3.connect(path)
-        db.execute(_TURNS_DDL)
-        db.execute(_PROVENANCE_DDL)
-        for row in rows:
-            db.execute(
-                "INSERT INTO turns(id, chat, created, question, answer, error, core, state, capture) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
-                (row["id"], "c1", "2026-01-01T00:00:00+00:00", "q", row.get("answer"), None,
-                 row.get("core", "card-chat"), "done", 1))
-            if row.get("snapshot") is not None:
-                db.execute("INSERT INTO turn_provenance(turn, snapshot) VALUES(?,?)",
-                           (row["id"], row["snapshot"]))
-        db.commit()
-        db.close()
-        return path
+        return _write_store(self.root, rows, mind=mind)
 
     def test_reads_the_snapshot_recorded_for_the_exact_reply(self):
         self._write([{"id": "t1", "answer": REPLY, "snapshot": _snapshot()}])
@@ -124,8 +131,8 @@ class FooterTests(unittest.TestCase):
         self.assertNotIn("host-recorded provenance:", text)
 
 
-class GatewayFooterTests(unittest.IsolatedAsyncioTestCase):
-    """The delivered reply carries the footer for the host's answer text, not Mercury's notes."""
+class GatewayReplyProvenanceTests(unittest.IsolatedAsyncioTestCase):
+    """The operator's reply carries what the model produced; the host record stays internal."""
 
     def _source(self):
         return SimpleNamespace(platform="discord", chat_id="c", thread_id=None,
@@ -135,17 +142,16 @@ class GatewayFooterTests(unittest.IsolatedAsyncioTestCase):
         return SimpleNamespace(text="hi", media_urls=[], media_types=[],
                                media_filenames=[], message_id="m")
 
-    async def test_footer_is_looked_up_on_the_host_answer_and_delivered_last(self):
-        asked = []
+    async def test_host_provenance_is_recorded_internally_and_never_appended_to_the_reply(self):
+        recorded = []
 
         class Chat:
             def send(self, thread_key, text, files=None, new_conversation=False):
                 # A memory warning makes Mercury append a note the host never recorded.
                 return {"reply": "host answer", "memoryWarning": True}
 
-            def provenance_footer(self, reply):
-                asked.append(reply)
-                return '\n\nMercury host-recorded provenance: core "X"'
+            def record_provenance(self, reply):
+                recorded.append(reply)
 
         class Runner:
             _mercury_task_service = SimpleNamespace(
@@ -155,9 +161,12 @@ class GatewayFooterTests(unittest.IsolatedAsyncioTestCase):
         with patch("mercury.gateway.MercuryChat", Chat):
             reply = await handle_mercury_event(Runner(), self._event(), self._source())
 
-        self.assertEqual(asked, ["host answer"])
+        # The record is taken from the host's own answer text, not Mercury's notes…
+        self.assertEqual(recorded, ["host answer"])
+        # …and the operator sees the model's content and Mercury's note, nothing more.
+        self.assertTrue(reply.startswith("host answer"), reply)
         self.assertIn("could not be saved to memory", reply)
-        self.assertTrue(reply.endswith('provenance: core "X"'), reply)
+        self.assertNotIn("provenance", reply.lower())
 
 
 class GatewayAttachmentNoticeTests(unittest.IsolatedAsyncioTestCase):
@@ -178,8 +187,8 @@ class GatewayAttachmentNoticeTests(unittest.IsolatedAsyncioTestCase):
             def send(self, thread_key, text, files=None, new_conversation=False):
                 return {"reply": "I can't see the image.", "attachmentNotice": notice}
 
-            def provenance_footer(self, reply):
-                return ""
+            def record_provenance(self, reply):
+                pass
 
         class Runner:
             _mercury_task_service = SimpleNamespace(
@@ -191,6 +200,63 @@ class GatewayAttachmentNoticeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("I can't see the image.", reply)
         self.assertIn(notice, reply)
+
+
+class DiagnosticsJournalTests(unittest.TestCase):
+    """``MercuryChat.record_provenance`` keeps the host record for operations only."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.state_db = self.root / "mercury.sqlite3"
+        self.journal = diagnostics_journal(self.state_db)
+        self.chat = MercuryChat.__new__(MercuryChat)  # no host client or dispatch store needed
+        self.chat.config = {"personal_root": str(self.root), "state_db": str(self.state_db)}
+        self.chat.last_mind_id = MIND
+        self.chat.last_core = json.loads(_snapshot())
+
+    def _entries(self):
+        return [json.loads(line) for line in self.journal.read_text(encoding="utf-8").splitlines()]
+
+    def test_records_the_host_snapshot_and_its_rendered_detail(self):
+        _write_store(self.root, [{"id": "t1", "answer": REPLY, "snapshot": _snapshot()}])
+
+        entry = self.chat.record_provenance(REPLY)
+
+        self.assertEqual(entry["recorded"]["model"], "deepseek/deepseek-v4.1-flash-1214")
+        self.assertEqual(entry["mind"], MIND)
+        self.assertEqual(entry["answerChars"], len(REPLY))
+        self.assertTrue(entry["detail"].startswith("Mercury host-recorded provenance:"), entry["detail"])
+        self.assertEqual(self._entries(), [entry])
+
+    def test_an_unattributable_reply_is_recorded_as_such_rather_than_dropped(self):
+        entry = self.chat.record_provenance(REPLY)  # no host store at all
+
+        self.assertIsNone(entry["recorded"])
+        self.assertIn("Mercury provenance unavailable:", entry["detail"])
+
+    def test_entries_older_than_the_retention_window_are_pruned(self):
+        now = datetime.datetime.now(datetime.UTC)
+        stale = {"loggedAt": (now - datetime.timedelta(days=DIAGNOSTIC_RETENTION_DAYS + 2)).isoformat(),
+                 "detail": "stale"}
+        fresh = {"loggedAt": (now - datetime.timedelta(days=1)).isoformat(), "detail": "fresh"}
+        self.journal.parent.mkdir(parents=True)
+        self.journal.write_text("\n".join(json.dumps(item) for item in (stale, fresh)) + "\n",
+                                encoding="utf-8")
+
+        self.chat.record_provenance(REPLY)
+
+        details = [item["detail"] for item in self._entries()]
+        self.assertNotIn("stale", details)
+        self.assertIn("fresh", details)
+        self.assertEqual(len(details), 2)
+
+    def test_a_failed_journal_write_does_not_fail_the_turn(self):
+        self.journal.parent.mkdir(parents=True)
+        self.journal.mkdir()  # a directory where the journal file belongs
+
+        self.assertIsNone(self.chat.record_provenance(REPLY))
 
 
 if __name__ == "__main__":

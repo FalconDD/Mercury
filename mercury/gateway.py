@@ -360,7 +360,7 @@ class MercuryChat:
         self.config = config or _config()
         self.client = ControlRoomClient(self.config["personal_root"], port=self.config["personal_port"])
         self.cores = cores or CoreDirectory(config=self.config, personal=self.client)
-        # Recorded on the last send() so the footer can attribute THIS turn's reply.
+        # Recorded on the last send() so the diagnostics journal can attribute THIS turn's reply.
         self.last_core = None
         self.last_mind_id = None
 
@@ -422,12 +422,17 @@ class MercuryChat:
             DISPATCHES.set_thread_uid(thread_key, returned)
         return result
 
-    def provenance_footer(self, reply):
-        """Host-recorded provenance for ``reply`` (the answer this turn actually produced)."""
-        # Local like Mercury's other host-store modules: only the footer path needs it.
-        from .provenance import footer as host_provenance_footer, read_turn_provenance
-        return host_provenance_footer(self.last_core, read_turn_provenance(
-            self.config["personal_root"], self.last_mind_id, reply))
+    def record_provenance(self, reply):
+        """Preserve the host-recorded provenance for ``reply`` (this turn's answer).
+
+        Diagnostics only: the operator's reply stays exactly what the model produced.
+        """
+        # Local like Mercury's other host-store modules: only this path needs it.
+        from .provenance import read_turn_provenance, record
+        return record(
+            self.config["state_db"], reply=reply, selected_card=self.last_core,
+            mind=self.last_mind_id,
+            recorded=read_turn_provenance(self.config["personal_root"], self.last_mind_id, reply))
 
 
 def _continue_busy_queue(runner, event, source):
@@ -628,8 +633,8 @@ async def handle_mercury_event(runner, event, source):
         files = _attachment_entries(event)
         result = await asyncio.to_thread(chat.send, thread_key, text, files)
         reply = str(result.get("reply") or "")
-        # The host records this exact answer text, and the footer's lookup matches on it, so
-        # keep it before Mercury's own notes are appended to what the user receives.
+        # The host records this exact answer text, and the provenance lookup matches on it,
+        # so keep it before Mercury's own notes are appended to what the user receives.
         host_answer = reply
         if result.get("memoryWarning") and reply:
             reply += "\n\n*(Note: this exchange could not be saved to memory.)*"
@@ -671,5 +676,5 @@ async def handle_mercury_event(runner, event, source):
     except Exception:
         logger.exception("Mercury local-task request handling failed after chat turn")
     reply = await _notify_turn_claim(runner, reply, text, thread_key, source, result)
-    reply += chat.provenance_footer(host_answer)
+    chat.record_provenance(host_answer)
     return reply

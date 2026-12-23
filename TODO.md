@@ -126,7 +126,9 @@ audit-driven work list and is independent of Control Room's TODO.
       the new route and still start, and the memory element in the route key predates all of
       them (`git log -S memoryDestination` → only `c3dfa97`, 2026-12-06): stored state, not a
       code regression. A fresh execution context per chat input (this task, now done) means
-      the stale conversation is never resumed, so the thread starts working again; an
+      the stale conversation is never resumed, so the thread starts working again (confirmed
+      on the operator's ordinary turn 2026-12-24 03:50 JST: a normal 31-character answer, no
+      refusal); an
       explicit rebind or reset of the affected thread remains the operator's decision if a
       native (agentic) turn is wanted on it. Full evidence and cause are in
       [STATUS.md](STATUS.md).
@@ -196,11 +198,20 @@ audit-driven work list and is independent of Control Room's TODO.
       `/home/aomukai/.local/share/mercury/backups/pre-task2-deploy-20261224-025818`,
       six live checks passed. Not pushed. Operator-accepted 2026-12-24 JST. Evidence:
       [STATUS.md](STATUS.md).
-- [ ] **Task 3 (D1/A8) committed, not deployed** 2026-12-24 JST — ordinary chat is stateless
-      and the native-continuation engine is deleted. The `90-conversation-runtime.conf` line
-      is now inert and the old D1 thread needs no reset. Deploy in an authorized window
-      (backup, gateway restart, health check, one ordinary Discord turn). Not pushed.
-      Evidence and procedure: [STATUS.md](STATUS.md).
+- [x] **Task 3 (D1/A8) deployed and operator-accepted** 2026-12-24 JST — ordinary chat is
+      stateless and the native-continuation engine is deleted. The `90-conversation-runtime.conf`
+      line is inert and the old D1 thread needed no reset. Backups at
+      `/home/aomukai/.local/share/mercury/backups/pre-task3-deploy-20261224-033033`; gateway
+      restarted 03:30:42 JST into `/home/aomukai/mercury`; `mercury/conversation.py` absent
+      (`import mercury.conversation` raises `ModuleNotFoundError`); proxy health ok;
+      `tests/test_mercury_stateless_chat.py` 9 passed in the deployed tree; the operator's
+      ordinary Discord turn answered normally with no stale-conversation refusal. Not pushed.
+      Evidence: [STATUS.md](STATUS.md).
+- [x] **Presentation correction deployed** 2026-12-24 JST — the host-recorded provenance
+      suffix no longer reaches the operator's reply; it is kept internally (the logger and a
+      7-day `diagnostics/provenance.jsonl` journal beside the state database). Gateway
+      restarted 03:56:06 JST; the focused suite passed 101 tests. Not pushed. Evidence:
+      [STATUS.md](STATUS.md).
 - [ ] Restart twice and confirm a queued input executes exactly once across both boots.
 - [ ] After authorization: one controlled live check of Discord delivery with a synthetic
       send — transport down leaves the reply owed, transport back delivers the STORED reply;
