@@ -229,13 +229,22 @@ audit-driven work list and is independent of Control Room's TODO.
       operator's ordinary Discord turn delivered a 52-character reply for a 52-character
       host answer (pre-correction: 198 for 31), with no provenance footer, and wrote one
       journal entry. Not pushed. Evidence: [STATUS.md](STATUS.md).
-- [ ] **Task 4 (A5/A6/A7, D2 routing) — not deployed.** The repo is committed and its
-      focused suite is green against this checkout, but the objective forbade restarting
-      production services, so `mercury-gateway.service` still imports the pre-Task-4 tree.
-      Deploy in an authorized window: back up `mercury.sqlite3` with its `-wal`/`-shm`,
-      restart, confirm `/api/status` is 200 with `gateway_running` true, and exercise one
-      ordinary Discord turn plus one restart-with-a-queued-input. Evidence:
-      [STATUS.md](STATUS.md).
+- [x] **Task 4 (A5/A6/A7, D2 routing) deployed** 2026-12-24 JST — the authorized window ran
+      the wider 28-file Mercury regression first: 486 passed, 3 failed, all three the same
+      fixture drift (`_mind` now passes `MIND_LOOKUP_TIMEOUT` to
+      `ControlRoomClient.personal_ai`, which the fakes mirroring that client did not accept).
+      The fakes were taught the parameter, the four affected files re-ran green (100 passed),
+      and that fix is committed as `9f2622f897` on top of `604b952575`. `mercury.sqlite3` with
+      its `-wal`/`-shm` was backed up beforehand (`backups/pre-task4-deploy-20261224T043130+0900`).
+      `mercury-tool-proxy` and `mercury-gateway` restarted 04:35:09–04:35:10 JST into the
+      committed tree (`code_sha` 9f2622f897 recorded in `gateway_state.json`);
+      `mercury-mycelium` (the Vesta host, which runs the Control Room checkout) was left
+      untouched. Both restarted listeners answer, Discord is connected, the gateway reports
+      `gateway_running` true with `gateway_state` running and `gateway_busy` false, the
+      `config.json` identity and mind ids are unchanged, and the state database is
+      `quick_check` ok. Ordinary chat, agentic dispatch/completion/cancellation and a
+      restart with a queued input still need the operator; D2's acceptance sweep stays open.
+      Not pushed. Evidence: [STATUS.md](STATUS.md).
 - [ ] Restart twice and confirm a queued input executes exactly once across both boots.
 - [ ] After authorization: one controlled live check of Discord delivery with a synthetic
       send — transport down leaves the reply owed, transport back delivers the STORED reply;
