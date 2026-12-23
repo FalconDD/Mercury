@@ -164,7 +164,7 @@ class StatelessRoutingTests(unittest.IsolatedAsyncioTestCase):
                  patch.dict(os.environ, {"MERCURY_CONVERSATION_RUNTIME": value}), \
                  patch.object(gateway, "handle_mercury_event",
                               AsyncMock(return_value="REPLY")) as event:
-                reply = await gateway._mercury_inbound_turn(
+                reply = await gateway.dispatch_mercury_input(
                     self._runner(), self._event(), self._source(), {"id": None})
                 self.assertEqual(reply, "REPLY")
                 event.assert_awaited_once()
@@ -181,7 +181,7 @@ class StatelessRoutingTests(unittest.IsolatedAsyncioTestCase):
                                 pending_request=lambda text: None,
                                 enqueue=lambda *args: queued.append(args))
 
-        reply = await gateway._mercury_inbound_turn(
+        reply = await gateway.dispatch_mercury_input(
             self._runner(store), self._event(), self._source(), {"id": None})
 
         self.assertIn("Queued for conversation", reply)

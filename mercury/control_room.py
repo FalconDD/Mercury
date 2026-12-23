@@ -283,8 +283,14 @@ class ControlRoomClient:
         """The host's activation state (``GET /api/activation``): whether it is draining."""
         return self.request("GET", "/api/activation")
 
-    def personal_ai(self):
-        return self.request("GET", "/api/personal-ai").get("mind")
+    def personal_ai(self, timeout: int | None = None):
+        """The personal mind, or None when the host has none.
+
+        ``timeout`` is the caller's own bound; the default leaves the client's turn-length timeout
+        in place, so a chat turn that resolves the mind keeps the behaviour it had. A caller that
+        polls (a watcher) passes a short bound of its own so nothing blocks on a stalled host.
+        """
+        return self.request("GET", "/api/personal-ai", timeout=timeout).get("mind")
 
     def presets(self):
         return self.request("GET", "/api/core-presets").get("presets", [])

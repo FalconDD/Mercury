@@ -70,33 +70,46 @@ audit-driven work list and is independent of Control Room's TODO.
 
 ## P1 — settlement, outages, recovery
 
-- [ ] **A5 · Cancellation and stale watchers.** The defect lived in the deleted
-      `mercury/conversation.py` (Task 3): `/cancel` was acknowledged before the host
-      confirmed terminal state, and its `poll_once` updated by thread alone, so an old poll
-      could settle a newer turn. That engine and its
-      `tests/test_mercury_conversation.py:test_cancel_ends_the_recorded_turn` are gone. The
-      surviving local-task path keeps cancellation pending until the host confirms it
-      (`MercuryTaskService.cancel` sets `cancel_requested=1` and finalises through the
-      watcher), so re-verify A5 against `mercury/local_tasks.py` and close it if it holds.
-      *Accept:* deterministic interleaving of cancel, successor start, a delayed settlement
-      and new input on the local-task path.
-- [ ] **A6 · Host-outage handling.** `ControlRoomClient` still carries a synchronous 420 s
-      timeout (`mercury/control_room.py`), the local-task watcher still retries on a
-      one-second `asyncio.sleep` (`mercury/local_tasks.py`), and a local task can return to
-      chat while host work continues. (The "missing turns and incomplete chains" clause was
-      the deleted `mercury/conversation.py`; Task 3.) Move host I/O off the loop with
-      bounded timeouts, distinguish unavailable/missing/terminal states, back off, and
-      reconcile before finalizing.
-      *Accept:* slow host, temporary refusal, persistent missing turn and eventual recovery
-      with a responsive second channel.
-- [ ] **A7 · Restart recovery routing.** `gateway.py:_replay_queued_input` retries only
-      unresolved local queue adapters (the `conversation.py:recover` it used to call is gone
-      with the engine, Task 3), `local_tasks.py:recover_queued/_run_queued` invokes
-      `MercuryChat.send` directly, and `_drain_queue_when_idle` skips a thread whose local
-      task is active. Route unstarted inputs through the dispatcher with their existing
-      claim IDs and resume accepted turns by identity only.
-      *Accept:* late adapter connection, mixed queues and a restart during an owed reply,
-      asserting ordering and one execution.
+- [x] **A5 · Cancellation and stale watchers — done (Task 4).** The deleted
+      `mercury/conversation.py` engine (Task 3) acknowledged `/cancel` before the host
+      confirmed terminal state and polled by thread alone. The local-task path now keeps
+      cancellation pending until the host confirms it and binds every watcher read to the
+      turn's identity: `_watch` records `(session_id, turn_id)` per pass and re-reads the
+      row before applying, so a superseded turn (rollover, steer, resume) settles nothing.
+      `/cancel` with no live session ends the task at once, a checkpointed turn clears its
+      checkpoint then asks the host, and a live session stays ACTIVE with `cancel_requested=1`
+      until the watcher sees terminal state. *Accept:* covered by
+      `tests/test_mercury_stage_c.py` (`test_a_watcher_of_a_superseded_turn_settles_nothing`,
+      `test_cancel_with_a_live_session_waits_for_the_host`,
+      `test_cancel_of_a_checkpointed_turn_clears_it_and_asks_the_host`,
+      `test_cancel_without_a_session_ends_the_task_at_once`); see [STATUS.md](STATUS.md).
+- [x] **A6 · Host-outage handling — done (Task 4).** Host I/O is off the loop with bounded
+      timeouts: `_mind_scope` resolves the mind via `asyncio.to_thread` (cached
+      `MIND_CACHE_SECONDS`), the watcher's events read carries `WATCH_POLL_TIMEOUT`, and
+      `start_requested_task` is `async`, its core lookup, continuation learn and start
+      request all through `to_thread`. `_host_is_away` separates an away host
+      (unreachable/timeout/draining/5xx) from a refusal; the watcher backs off exponentially
+      (capped at `WATCH_BACKOFF_MAX_SECONDS`), keeps the task ACTIVE, notices once after
+      `WATCH_NOTICE_AFTER` misses and reports recovery. A host that answers but has no turn
+      row is reconciled against `_recorded_turn_status` and settled only after
+      `RECONCILE_MISSES_BEFORE_FAILURE` consecutive missing rows. *Accept:* covered by
+      `test_a_host_outage_keeps_the_task_running_and_is_reported_once`,
+      `test_a_404_with_a_live_turn_row_never_fails_the_task`,
+      `test_a_404_with_no_turn_row_fails_only_after_the_reconcile_bound`,
+      `test_host_is_away_is_silence_not_a_refusal`; see [STATUS.md](STATUS.md).
+- [x] **A7 · Restart recovery routing — done (Task 4).** `_replay_queued_input` now iterates
+      the union of queued thread keys and `list_active` keys: a thread with an active task is
+      resumed by identity (`MercuryTaskService.recover`), otherwise the queue is drained
+      through the one dispatcher. `_run_queued` no longer calls `MercuryChat.send` directly —
+      a `QueuedInput` rebuilds the durable row (text, parsed `files_json`, durable identity)
+      and dispatches through `dispatch_mercury_input`, so a queued message is routed by the
+      same live rules and records no second in-flight row. `recover_queued` stops when a
+      local task owns the thread, leaving the rows behind it for its own end-of-task drain.
+      *Accept:* covered by `test_the_boot_replay_resumes_an_accepted_task_by_identity`,
+      `test_an_accepted_task_owns_its_queue_and_drains_it_when_it_ends`,
+      `test_a_missing_transport_holds_every_owed_row`,
+      `test_a_row_a_dead_process_started_is_reported_once_and_never_rerun`, and the preserved
+      `tests/gateway/test_mercury_busy_queue.py`; see [STATUS.md](STATUS.md).
 
 ## P1 — mode contract and integration
 
@@ -132,15 +145,17 @@ audit-driven work list and is independent of Control Room's TODO.
       explicit rebind or reset of the affected thread remains the operator's decision if a
       native (agentic) turn is wanted on it. Full evidence and cause are in
       [STATUS.md](STATUS.md).
-- [ ] **D2 · One lifecycle owner.** The local-task handoff in
-      `gateway.py:handle_mercury_event` and `_chat_command`/`_local_task_command` disagree
-      about the active session and command coverage (`/skill` routed to the older handler;
-      the conversation watcher and the native conversation it owned are gone with the
-      engine, Task 3). Route status, steering, decisions, Ripcord, cancellation, skill
-      invocation and recovery to the owning session.
-      *Accept:* chat → accepted agent task → rollover → checkpoint → steer or cancel →
-      chat, plus delegation completion and a refusal that stays in chat, asserting core and
-      identity at each step.
+- [ ] **D2 · One lifecycle owner — routing half done (Task 4); acceptance sweep open.** The
+      single dispatcher is in place: `gateway.py:dispatch_mercury_input` decides the mode for
+      every input — live (`handle_mercury_inbound`) and replayed
+      (`MercuryTaskService._run_queued`) alike — and routes a message to the owning session's
+      commands (`_local_task_command` while a task is active, `_chat_command` otherwise), so a
+      queued message can never take a second, divergent path. Recovery assigns the owner by
+      identity (`_replay_queued_input` → `recover`), and `recover_queued` leaves the rows
+      behind an active task to that task's own drain. *Remaining:* the end-to-end acceptance
+      sweep — chat → accepted agent task → rollover → checkpoint → steer or cancel → chat,
+      plus delegation completion and a refusal that stays in chat, asserting core and identity
+      at each step. See [STATUS.md](STATUS.md).
 - [ ] **A4 settings projection.** Restore honest storage visibility once the contract
       comparison above is done (`/api/storage/summary` is still refused by host policy).
       *Accept:* stable-shaped and newer fixtures project the host's real storage status;
@@ -214,6 +229,13 @@ audit-driven work list and is independent of Control Room's TODO.
       operator's ordinary Discord turn delivered a 52-character reply for a 52-character
       host answer (pre-correction: 198 for 31), with no provenance footer, and wrote one
       journal entry. Not pushed. Evidence: [STATUS.md](STATUS.md).
+- [ ] **Task 4 (A5/A6/A7, D2 routing) — not deployed.** The repo is committed and its
+      focused suite is green against this checkout, but the objective forbade restarting
+      production services, so `mercury-gateway.service` still imports the pre-Task-4 tree.
+      Deploy in an authorized window: back up `mercury.sqlite3` with its `-wal`/`-shm`,
+      restart, confirm `/api/status` is 200 with `gateway_running` true, and exercise one
+      ordinary Discord turn plus one restart-with-a-queued-input. Evidence:
+      [STATUS.md](STATUS.md).
 - [ ] Restart twice and confirm a queued input executes exactly once across both boots.
 - [ ] After authorization: one controlled live check of Discord delivery with a synthetic
       send — transport down leaves the reply owed, transport back delivers the STORED reply;
@@ -222,5 +244,7 @@ audit-driven work list and is independent of Control Room's TODO.
 
 ## Not in scope
 
-- A3–A8, S1–S5 and D1–D2 are outside the A1/A2 repair and remain open above.
+- A3's synthetic ACP-launch leg, A4's storage projection, S1–S5 and D2's acceptance sweep
+  remain open above; A5, A6, A7 and D2's routing half are closed by Task 4, D1 by Task 3,
+  and A8 by Task 3.
 - Control Room's own STATUS/TODO belong to that repository; this file is Mercury's.

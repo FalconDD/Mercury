@@ -82,6 +82,26 @@ def _source_for_thread_key(thread_key):
     )
 
 
+class QueuedInput:
+    """One durable queue row rebuilt as an inbound event for the shared dispatcher.
+
+    A queued message is dispatched by the same dispatcher a live one is — the dispatcher decides
+    the mode and runs the input through the one lifecycle — so it needs the event shape the
+    dispatcher reads: the text, the durable identity of the row it came from, and the attachments
+    already parsed and stored by the row (``files_json``), not file paths. ``_mercury_queue_id``
+    carries that identity so the dispatcher records no second in-flight row for it and the row is
+    settled once, by whoever claimed it.
+    """
+    def __init__(self, text, files, message_id, queue_id):
+        self.text = str(text or "")
+        self.message_id = message_id
+        self._mercury_queue_id = queue_id
+        self._mercury_files = list(files or [])
+        self.media_urls: list = []
+        self.media_types: list = []
+        self.media_filenames: list = []
+
+
 def _parse_command(text):
     stripped = str(text or "").lstrip()
     if not stripped.startswith("/"):
@@ -206,17 +226,23 @@ async def _replay_queued_input(runner):
 
     Without this a row left by a crash would wait for the conversation's next user message; drained
     as soon as the transport is connected, a restart delivers the promised next turn by itself.
+    A conversation whose accepted local task outlived the restart is resumed BY IDENTITY
+    (:meth:`MercuryTaskService.recover`) — the task owns the conversation and drains its own queue
+    when it ends — and one with only queued chat rows runs them through the one dispatcher.
     """
     await asyncio.sleep(QUEUE_REPLAY_STARTUP_DELAY)  # let late startup steps record their rows first
     service = _task_service(runner)
     for _ in range(QUEUE_REPLAY_ATTEMPTS):
         unresolved = False
-        for thread_key in service.store.queued_thread_keys():
-            if service.store.active_task(thread_key) is not None:
-                continue  # the link-local task owns the conversation and drains its queue when it ends
+        thread_keys = set(service.store.queued_thread_keys())
+        thread_keys.update(task["thread_key"] for task in service.store.list_active())
+        for thread_key in sorted(thread_keys):
             source = _source_for_thread_key(thread_key)
             if runner._delivery_adapter_for(source) is None:
                 unresolved = True  # transport not connected yet, so nothing can be delivered
+                continue
+            if service.store.active_task(thread_key) is not None:
+                await service.recover(runner, source, thread_key)  # resume the accepted turn by identity
                 continue
             await service.recover_queued(runner, source, thread_key)
         if not unresolved:
@@ -261,6 +287,9 @@ def _review_turn_notice(runner, reply, text, thread_key, source):
 
 
 def _attachment_entries(event):
+    stored = getattr(event, "_mercury_files", None)
+    if stored is not None:
+        return list(stored)  # a rebuilt queue row carries parsed entries, not file paths
     entries = []
     urls = list(getattr(event, "media_urls", []) or [])
     types = list(getattr(event, "media_types", []) or [])
@@ -493,14 +522,14 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
         if claimed is None:
             return None
         claimed_id = claimed["id"]
-    # Filled by ``_mercury_inbound_turn`` only when the message actually starts a chat turn: a
+    # Filled by ``dispatch_mercury_input`` only when the message actually starts a chat turn: a
     # command or a message queued behind a local task runs no model turn and must leave no row for
     # the next boot to report as interrupted.
     inflight: dict[str, int | None] = {"id": None}
     served = False
     cancelled = False
     try:
-        reply = await _mercury_inbound_turn(runner, event, source, inflight)
+        reply = await dispatch_mercury_input(runner, event, source, inflight, service)
         served = True
         return reply
     except asyncio.CancelledError:
@@ -525,10 +554,16 @@ async def handle_mercury_inbound(runner, event, source, is_internal=False):
             await _drain_queue_when_idle(runner, service, event, source)
 
 
-async def _mercury_inbound_turn(runner, event, source, inflight):
-    """Dispatch one inbound message; ``inflight`` receives the row of a chat turn it starts."""
+async def dispatch_mercury_input(runner, event, source, inflight, service=None):
+    """Dispatch one inbound message; ``inflight`` receives the row of a chat turn it starts.
+
+    The one dispatcher for every Mercury input — a live message (``handle_mercury_inbound``) and a
+    durable queue row replayed after a restart (``MercuryTaskService._run_queued``) both come here,
+    so a queued message is routed by exactly the rules a live one is and the conversation has one
+    lifecycle owner. ``service`` is the task service the caller already resolved.
+    """
     thread_key = _thread_key(source)
-    service = _task_service(runner)
+    service = service or _task_service(runner)
     await service.recover(runner, source, thread_key)
     # A review runs on its own thread; a restarted host resumes it here.
     _recover_review_job(runner)
@@ -663,7 +698,7 @@ async def handle_mercury_event(runner, event, source):
         if pending is not None:
             conversation_id = result.get("conversationId") or DISPATCHES.conversation(thread_key)
             try:
-                task = service.start_requested_task(runner, source, thread_key, pending, conversation_id)
+                task = await service.start_requested_task(runner, source, thread_key, pending, conversation_id)
             except (ControlRoomError, OSError, RuntimeError, ValueError) as error:
                 service.store.consume_request(pending["id"], thread_key)
                 reply += f"\n\n*(I couldn't start a local task: {error})*"

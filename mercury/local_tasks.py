@@ -21,7 +21,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import proxy
-from .control_room import ControlRoomClient, ControlRoomError, turn_core_fields
+from .control_room import (KIND_DRAINING, KIND_TIMEOUT, KIND_UNAVAILABLE, ControlRoomClient,
+                           ControlRoomError, turn_core_fields)
 from .cores import CoreDirectory
 from .notify import delivery_evidence
 
@@ -36,6 +37,22 @@ RESUME_QUESTION = "Resume from your verified checkpoint."
 # resume, so Mercury declares itself the owner of every rollover it asks for; a Control Room that
 # does not carry the field is never sent it.
 CALLER_OWNER = "caller"
+# Host-outage handling (A6). Control Room is a hard dependency: while it is away the task keeps
+# running and the watcher keeps watching rather than settling it as failed. One mind lookup is
+# bounded and cached briefly, so a poll never holds the event loop and never asks the host for the
+# mind on every pass; polls are bounded too. ``WATCH_NOTICE_AFTER`` consecutive away failures earn
+# one notice to the operator (the conversation stays quiet until the host answers again), and the
+# poll backoff grows exponentially to ``WATCH_BACKOFF_MAX_SECONDS``.
+MIND_LOOKUP_TIMEOUT = 30
+MIND_CACHE_SECONDS = 30
+WATCH_POLL_TIMEOUT = 30
+WATCH_POLL_INTERVAL = 1.5
+WATCH_NOTICE_AFTER = 3
+WATCH_BACKOFF_BASE_SECONDS = 2.0
+WATCH_BACKOFF_MAX_SECONDS = 60.0
+# A host that answers but has no record of the turn may simply be behind (its turn row not yet
+# written): only this many consecutive reconciled misses mean the turn is genuinely gone.
+RECONCILE_MISSES_BEFORE_FAILURE = 5
 # A queued turn's reply is delivered as a separate, bounded, receipt-checked step: the reply is
 # stored before any send, a failure is retried a few times without re-running the turn, and an
 # attempt a dead process left in flight is reconciled against the adapter's own evidence before it
@@ -553,6 +570,18 @@ def _structured_report(answer):
     return fields
 
 
+def _host_is_away(error):
+    """Whether a Control Room failure means the host is away, not that the record is gone.
+
+    A refusal (including a 404) is the host answering about this request; an unreachable host, a
+    timeout, a draining host or a 5xx is the host (or the network) not answering — a condition the
+    task survives by waiting and retrying rather than being settled as failed.
+    """
+    if getattr(error, "kind", None) in (KIND_UNAVAILABLE, KIND_TIMEOUT, KIND_DRAINING):
+        return True
+    return int(getattr(error, "status", 0) or 0) >= 500
+
+
 class MercuryTaskService:
     def __init__(self, config=None, client=None, cores=None):
         self.config = config or load_config()
@@ -563,13 +592,29 @@ class MercuryTaskService:
         self._mind_cache = {}
 
     def _mind(self):
-        mind = self.client.personal_ai()
+        mind = self.client.personal_ai(timeout=MIND_LOOKUP_TIMEOUT)
         if not mind:
             raise ControlRoomError(503, "The personal mind has not been created on the dedicated personal host.")
         return mind
 
     def _mind_id(self):
-        return self._mind()["id"]
+        """The personal mind id, cached for ``MIND_CACHE_SECONDS``. Blocking: run it off the loop.
+
+        The mind is created once and rarely changes, and a watcher polls often, so the lookup is
+        cached briefly rather than repeated on every pass — while a lookup that fails simply does
+        not extend the entry, so the next caller asks the host again. Never call this directly from
+        the event loop: use :meth:`_mind_scope`.
+        """
+        cached_at = self._mind_cache.get("at")
+        if cached_at is not None and (time.time() - cached_at) < MIND_CACHE_SECONDS:
+            return self._mind_cache["id"]
+        mind_id = self._mind()["id"]
+        self._mind_cache.update({"id": mind_id, "at": time.time()})
+        return mind_id
+
+    async def _mind_scope(self):
+        """The personal mind id, resolved off the event loop (a host read must never block it)."""
+        return await asyncio.to_thread(self._mind_id)
 
     def _local_core(self):
         """Resolve the explicitly selected local core card; no automatic fallback."""
@@ -673,7 +718,7 @@ class MercuryTaskService:
         return self.store.record_request(origin_question, objective, agreed_scope, completion_criteria,
                                          authorization_reference)
 
-    def start_requested_task(self, runner, source, thread_key, request, originating_conversation_id):
+    async def start_requested_task(self, runner, source, thread_key, request, originating_conversation_id):
         objective = request["objective"].strip()
         scope = request["agreed_scope"].strip()
         criteria = request["completion_criteria"].strip()
@@ -684,8 +729,8 @@ class MercuryTaskService:
         workspace = Path(self.config["local_workspace_path"])
         if not workspace.is_dir() or workspace.is_symlink():
             raise ValueError("The Mercury local workspace is unavailable.")
-        card = self._local_core()
-        scope_id = self._mind_id()
+        card = await asyncio.to_thread(self._local_core)
+        scope_id = await self._mind_scope()
         core_fields = turn_core_fields(card)
         auth = request.get("authorization_reference") or (
             f"discord message {getattr(source, 'message_id', '') or ''} by {source.user_id} in {source.chat_id}")
@@ -710,10 +755,11 @@ class MercuryTaskService:
             "Outcome: ... / Verified: ... / Outstanding: ... (write none if nothing remains)."
         )
         if self._host_continuation() is None:
-            self._learn_host_continuation()
+            await asyncio.to_thread(self._learn_host_continuation)
         body = self._native_start_body(task, question)
         try:
-            response = self.client.request("POST", self._native_path(scope_id, "start"), body, timeout=60)
+            response = await asyncio.to_thread(
+                self.client.request, "POST", self._native_path(scope_id, "start"), body, timeout=60)
         except ControlRoomError as error:
             self.store.update(task["task_id"], state="CHAT", final_status="failed",
                               error=str(error), outcome=f"Local task could not start: {error}",
@@ -807,7 +853,7 @@ class MercuryTaskService:
         turn_id = task.get("checkpoint_turn_id")
         if not turn_id:
             return False
-        scope = self._mind_id()
+        scope = await self._mind_scope()
         workspace = self.config["local_workspace_id"]
         for attempt in range(30):
             current = self.store.get_task(task["task_id"])
@@ -867,9 +913,10 @@ class MercuryTaskService:
         detail = str(task.get("approval_detail") or "")
         safe_internal = detail.startswith("python3 /runtime/ripcord.py")
         if safe_internal:
+            scope = await self._mind_scope()
             try:
                 await asyncio.to_thread(
-                    self.client.request, "POST", self._native_path(self._mind_id(), f"{task['session_id']}/decide"),
+                    self.client.request, "POST", self._native_path(scope, f"{task['session_id']}/decide"),
                     {"requestId": request_id, "decision": "approve"}, timeout=30,
                 )
             except ControlRoomError as error:
@@ -885,7 +932,44 @@ class MercuryTaskService:
                              "\nUse /approve or /deny.")
         return False
 
+    async def _recorded_turn_status(self, task):
+        """What the host's own turn row says about this turn: ``(recorded, terminal_label)``.
+
+        Read off the loop: the host call must never block the conversation. ``recorded`` is whether
+        the host has a row for the turn at all — a host that is merely behind has none yet, which is
+        not evidence the turn failed — and ``terminal_label`` is this service's own label once the
+        row is terminal, else None (the host still records the turn as live).
+        """
+        conversation_id = task.get("task_conversation_id")
+        turn_id = task.get("turn_id")
+        if not conversation_id or not turn_id:
+            return (False, None)
+        scope = await self._mind_scope()
+        try:
+            turn = await asyncio.to_thread(
+                self.client.turn, scope, conversation_id, turn_id, timeout=WATCH_POLL_TIMEOUT)
+        except ControlRoomError:
+            return (False, None)
+        if not isinstance(turn, dict):
+            return (False, None)
+        label = {"complete": "completed", "completed": "completed", "failed": "failed",
+                 "canceled": "cancelled", "cancelled": "cancelled",
+                 "interrupted": "failed"}.get(str(turn.get("state") or ""))
+        return (True, label)
+
     async def _watch(self, runner, source, task_id):
+        """Watch one live local-task turn to its end.
+
+        Control Room is a hard dependency, so a host that is away (unreachable, timing out,
+        draining or 5xx) is waited out with exponential backoff — the task stays ACTIVE and the
+        watcher keeps watching — rather than settled as failed; one notice marks the outage and its
+        recovery is reported. A host that ANSWERS but has no record of the turn is reconciled
+        against the host's own turn row before anything is settled. Every read is bound to the
+        turn's identity (session, turn): a watcher from a superseded turn can never settle the
+        successor that replaced it.
+        """
+        misses = 0
+        away_notified = False
         while True:
             task = self.store.get_task(task_id)
             if task is None:
@@ -897,22 +981,61 @@ class MercuryTaskService:
                 return
             if task.get("awaiting_user"):
                 return
-            scope = self._mind_id()
+            identity = (task.get("session_id"), task.get("turn_id"))
+            scope = await self._mind_scope()
             try:
                 result = await asyncio.to_thread(
                     self.client.request, "GET",
                     self._native_path(scope, f"{task['session_id']}/events?after={int(task.get('cursor') or 0)}"),
-                    None, timeout=30,
+                    None, timeout=WATCH_POLL_TIMEOUT,
                 )
             except ControlRoomError as error:
-                self.store.update(task_id, state="FINALIZING_LOCAL_TASK", final_status="failed",
-                                  error=f"Local task interrupted: {error}",
-                                  outcome=f"Local task interrupted before completion: {error}")
-                await self._finalize(runner, source, task_id)
-                return
+                if _host_is_away(error):
+                    misses += 1
+                    if misses >= WATCH_NOTICE_AFTER and not away_notified:
+                        away_notified = True
+                        await self._send(runner, source,
+                                         "Control Room is not answering; the local task is still "
+                                         "running and I will keep watching.")
+                    await asyncio.sleep(min(WATCH_BACKOFF_BASE_SECONDS * (2 ** (misses - 1)),
+                                            WATCH_BACKOFF_MAX_SECONDS))
+                    continue
+                # The host answered, but has no record of this turn: the runtime that owned it is
+                # gone. Reconcile against the host's own turn row before calling the task failed.
+                current = self.store.get_task(task_id)
+                if current is None or (current.get("session_id"), current.get("turn_id")) != identity:
+                    continue  # a successor turn owns the conversation now; this watcher is stale
+                recorded, terminal = await self._recorded_turn_status(current)
+                if not recorded:
+                    misses += 1
+                    if misses >= RECONCILE_MISSES_BEFORE_FAILURE:
+                        self.store.update(task_id, state="FINALIZING_LOCAL_TASK", final_status="failed",
+                                          error=f"Local task interrupted: {error}",
+                                          outcome=f"Local task interrupted before completion: {error}")
+                        await self._finalize(runner, source, task_id)
+                        return
+                    await asyncio.sleep(WATCH_POLL_INTERVAL)
+                    continue
+                if terminal is None:
+                    misses = 0  # the host still records the turn as live: the events read lagged
+                    await asyncio.sleep(WATCH_POLL_INTERVAL)
+                    continue
+                result = {"events": [], "cursor": current.get("cursor") or 0, "status": terminal}
+            if away_notified:
+                away_notified = False
+                await self._send(runner, source,
+                                 "Control Room is answering again; still watching the local task.")
+            misses = 0
             events = result.get("events") or []
             cursor = int(result.get("cursor") or task.get("cursor") or 0)
-            self._apply_events(task, events, cursor)
+            current = self.store.get_task(task_id)
+            if current is None:
+                return
+            if (current.get("session_id"), current.get("turn_id")) != identity:
+                # A successor turn owns the conversation now (a rollover, a steer or a resume
+                # replaced this one): this read is stale and must settle nothing.
+                continue
+            self._apply_events(current, events, cursor)
             task = self.store.get_task(task_id)
             if task is None:
                 return
@@ -979,13 +1102,13 @@ class MercuryTaskService:
                                   outstanding_items=report.get("outstanding") or task.get("outstanding_items") or "")
                 await self._finalize(runner, source, task_id)
                 return
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(WATCH_POLL_INTERVAL)
 
     # -- on-demand commands ------------------------------------------------------
     async def refresh(self, runner, source, task):
         if task["state"] != "LOCAL_TASK_ACTIVE" or task.get("awaiting_user") or not task.get("session_id"):
             return task
-        scope = self._mind_id()
+        scope = await self._mind_scope()
         try:
             result = await asyncio.to_thread(
                 self.client.request, "GET",
@@ -1058,9 +1181,10 @@ class MercuryTaskService:
             return "The local task is waiting for your reply to its checkpoint; send a normal message to continue."
         if task["state"] != "LOCAL_TASK_ACTIVE" or not task.get("session_id"):
             return "The local task is not running."
+        scope = await self._mind_scope()
         try:
             await asyncio.to_thread(
-                self.client.request, "POST", self._native_path(self._mind_id(), f"{task['session_id']}/steer"),
+                self.client.request, "POST", self._native_path(scope, f"{task['session_id']}/steer"),
                 {"message": message}, timeout=30,
             )
         except ControlRoomError as error:
@@ -1077,9 +1201,10 @@ class MercuryTaskService:
         request_id = task.get("approval_request_id")
         if not request_id or not task.get("session_id"):
             return "No approval is pending for the local task."
+        scope = await self._mind_scope()
         try:
             await asyncio.to_thread(
-                self.client.request, "POST", self._native_path(self._mind_id(), f"{task['session_id']}/decide"),
+                self.client.request, "POST", self._native_path(scope, f"{task['session_id']}/decide"),
                 {"requestId": request_id, "decision": decision}, timeout=30,
             )
         except ControlRoomError as error:
@@ -1097,9 +1222,10 @@ class MercuryTaskService:
             return "The local task is already waiting at a checkpoint."
         if task["state"] != "LOCAL_TASK_ACTIVE" or not task.get("session_id"):
             return "The local task is not running."
+        scope = await self._mind_scope()
         try:
             await asyncio.to_thread(
-                self.client.request, "POST", self._native_path(self._mind_id(), f"{task['session_id']}/ripcord"),
+                self.client.request, "POST", self._native_path(scope, f"{task['session_id']}/ripcord"),
                 {}, timeout=30,
             )
         except ControlRoomError as error:
@@ -1112,22 +1238,24 @@ class MercuryTaskService:
             return "No active local task to cancel."
         if task["state"] == "FINALIZING_LOCAL_TASK":
             return "The local task is already finishing."
-        if task.get("awaiting_user"):
-            self.store.update(task["task_id"], state="FINALIZING_LOCAL_TASK",
-                              final_status="cancelled", outcome="Local task cancelled by the user.",
-                              cancel_requested=1)
-            await self._finalize(runner, source, task["task_id"])
-            return "Local task cancelled. Returning to chat."
         if not task.get("session_id"):
+            # Nothing was ever started on a host: the task is Mercury's own to end now.
             self.store.update(task["task_id"], state="FINALIZING_LOCAL_TASK",
                               final_status="cancelled", outcome="Local task cancelled by the user.",
                               cancel_requested=1)
             await self._finalize(runner, source, task["task_id"])
             return "Local task cancelled. Returning to chat."
+        if task.get("awaiting_user"):
+            # A checkpointed turn has no live turn for ``/cancel`` to reach, so clear the checkpoint
+            # it was waiting on; the host still owns the session and must confirm the cancellation
+            # before the task returns to chat.
+            self.store.update(task["task_id"], awaiting_user=0, checkpoint_turn_id=None,
+                              checkpoint_state=None)
         self.store.update(task["task_id"], cancel_requested=1)
+        scope = await self._mind_scope()
         try:
             await asyncio.to_thread(
-                self.client.request, "POST", self._native_path(self._mind_id(), f"{task['session_id']}/cancel"),
+                self.client.request, "POST", self._native_path(scope, f"{task['session_id']}/cancel"),
                 {}, timeout=30,
             )
         except ControlRoomError as error:
@@ -1140,7 +1268,7 @@ class MercuryTaskService:
         task = self.store.active_task(thread_key)
         if task is None or not task.get("awaiting_user"):
             return None
-        scope = self._mind_id()
+        scope = await self._mind_scope()
         try:
             body = self._native_start_body(task, text,
                                            conversation_id=task.get("task_conversation_id"),
@@ -1181,28 +1309,30 @@ class MercuryTaskService:
                              "did not run it again. Send it again if the answer never arrived.")
             self.store.finish_queued(stale["id"], error="Host restarted during this queued message",
                                      status="interrupted")
-        from .gateway import MercuryChat
-        chat = MercuryChat()
-        while True:
+        # A queued message may itself start a local task (a validated request): that task then owns
+        # the conversation, and the rows behind it must stay queued for its own end-of-task drain.
+        while self.store.active_task(thread_key) is None:
             queued = self.store.claim_queued(thread_key)
             if queued is None:
                 break
-            await self._run_queued(runner, source, chat, queued)
+            await self._run_queued(runner, source, queued)
         await self._drain_queued_deliveries(runner, source, thread_key)
 
-    async def _run_queued(self, runner, source, chat, queued):
+    async def _run_queued(self, runner, source, queued):
         """Run one claimed queued message's turn, then hand its reply to the delivery path.
 
-        Inference happens exactly once. The reply is STORED before it is sent
-        (:meth:`LocalStore.record_queued_reply`), so a failed or ambiguous send is retried without
-        running the turn again — the reply is the only thing re-sent.
+        Inference happens exactly once, and the row is dispatched by the SAME dispatcher a live input
+        uses — routed by the same live rules (mode, commands, one lifecycle) — so a queued message
+        can never take a second, divergent path. The rebuilt event carries the row's durable identity,
+        so the dispatcher records no second in-flight row. The reply is STORED before it is sent
+        (:meth:`LocalStore.record_queued_reply`), so a failed or ambiguous send is retried by
+        re-sending the reply alone — never by running the turn again.
         """
+        from .gateway import QueuedInput, dispatch_mercury_input
+        event = QueuedInput(queued["text"], json.loads(queued.get("files_json") or "[]"),
+                            queued.get("message_id"), queued["id"])
         try:
-            files = json.loads(queued.get("files_json") or "[]")
-            result = await asyncio.to_thread(chat.send, queued["thread_key"], queued["text"], files)
-            reply = str(result.get("reply") or "")
-            if result.get("memoryWarning") and reply:
-                reply += "\n\n*(Note: this exchange could not be saved to memory.)*"
+            reply = str(await dispatch_mercury_input(runner, event, source, {"id": None}, service=self) or "")
             if not reply.strip():
                 reply = "I couldn't produce a reply to the queued message. Nothing was claimed as saved."
         except (ControlRoomError, OSError, RuntimeError, ValueError) as error:
