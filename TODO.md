@@ -37,12 +37,28 @@ audit-driven work list and is independent of Control Room's TODO.
       *Contracts done:* `optional_version()` (404 only), the summary's own version field
       when `/api/version` is absent, and pre-selection refusal of explicit effort without
       `effort.policy` — verified against fakes; the live host still refuses
-      `/api/storage/summary` by host policy, and the shared data-transfer consent has no
-      Control Room-side artifact to consume (see §12).
+      `/api/storage/summary` by host policy. The shared external-model consent is
+      **superseded** (2026-12-24): Control Room replaces its blocking memory-access gate
+      with a non-blocking informational notice, so there is no consent artifact to
+      consume and no attribution work to do — the constant `openai-compatible`
+      destination key and the missing core card id in the signed identity are dropped for
+      consent, and the Mercury-side `worker_memory_read` gate is retired (nothing to
+      consult). A notice is not consent. The patch is implemented, accepted and deployed
+      at Control-Room-stable `e9ed537` (what the `control-room` service runs), with the
+      store and route names kept and the existing rows left in place (an `allow` row now
+      reads as "do not remind me"; a `deny` row behaves like no row):
+      `docs/mercury/CONTROL-ROOM-MEMORY-NOTICE.md`; see `docs/mercury/CUTOVER.md` §12.
 - [ ] **S1 · Proxy trust boundary.** Signed claims are checked, but legacy no-claim
       requests enter an unscoped path on a loopback listener. Confirm the intended caller
       inventory and require authenticated authority for privileged operations while
       preserving legitimate auxiliary completions. Resolve before widening access.
+      Known caller-inventory gap (2026-12-24): the signed version 3 identity names no core
+      card, so a privileged operation whose authority depends on the card (per-card
+      dispatch rows) cannot be scoped even on a verified request; also Mercury cards are
+      personal loopback cards today, which sign no identity at all. (Re-scoped: the card
+      id was also wanted for memory-access consent, which is dropped — Control Room
+      replaces the gate with a notice; the card-identity gap stays open only for
+      per-card authority.)
       *Accept:* admission policy exercised with synthetic requests in isolation. No live
       security probing.
 

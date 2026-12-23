@@ -159,8 +159,11 @@
    evidence (3 active notes + 1 staged proposal). Agree review core, batch
    budget, and whether staged proposals/persona notes should be prioritized
    differently before continuing.
-4. **Provisioned cards:** personal host has `Mercury · DeepSeek` (conversation)
-   and `Mercury Local · Qwen4` (local agentic); worker selection defaults to
+4. **Provisioned cards:** personal host has `Mercury · DeepSeek` (memory writer and
+   reviewer only). *Superseded 2026-12-24:* conversation and local cores come from the
+   **main registry** (`Qwen・Local` by default), not from a personal card — see
+   [CORES.md](CORES.md) and `scripts/setup_stage_b.py`; the personal `Mercury Local ·
+   Qwen4` card is no longer created or selected. Worker selection defaults to
    `Qwen・Local`. Additional conversation cards are operator-created in Control
    Room; none were left behind from the temporary Alt test card (archived).
 5. **Provider credentials:** proxy still reads the existing Hermes env

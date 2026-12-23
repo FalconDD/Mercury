@@ -45,6 +45,7 @@ resumable review workflow.
 - [ARCHIVE-READER.md](ARCHIVE-READER.md) — chosen read-only historical reader approach.
 - [SKILLS.md](SKILLS.md) — Mercury procedural skill library, decision criterion, versioned history and live verification.
 - [CUTOVER.md](CUTOVER.md) — cutover preparation results, FTS investigation, rollback rehearsal, isolation checks and proposed deployment sequence.
+- [CONTROL-ROOM-MEMORY-NOTICE.md](CONTROL-ROOM-MEMORY-NOTICE.md) — implemented, accepted and deployed Control Room patch (`e9ed537`) replacing the blocking memory-access consent gate with a non-blocking notice: file inventory, kept store and route, data migration, route-key/D1 compatibility and tests.
 - [DECISIONS.md](DECISIONS.md) — accepted clarifications, Stage A decisions and open decisions for consultation.
 - [IDENTITY.md](IDENTITY.md) — Control Room conversation and turn identity at the tool proxy: headers, signature, config, fail-closed rejections, rollover and ledger limits.
 

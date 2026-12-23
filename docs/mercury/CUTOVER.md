@@ -241,8 +241,8 @@ is not a deployment prerequisite). 788 units: 784 pending, 4 reviewed.
 **Status:** contracts and deployment artifacts implemented and verified in
 isolation; **no cutover performed**. `mercury-mycelium.service` still runs the
 development `personal/host.py` in `/home/aomukai/Control-Room`. The accepted host
-is `/home/aomukai/Control-Room-stable` (HEAD `985aae6`), which serves every flag
-the live unit passes.
+is `/home/aomukai/Control-Room-stable` (HEAD `e9ed537`, the memory-notice patch),
+which serves every flag the live unit passes.
 
 ### Accepted host
 
@@ -286,17 +286,62 @@ early-return; stable writes named-column `INSERT`s. No downgrade hazard was foun
 but compatibility remains a **deployment-time gate**: never downgrade the live
 catalog, and re-check it at cutover.
 
-### Shared data-transfer consent — blocker, not implemented here
+### Shared data-transfer consent — superseded (2026-12-24): a notice, not a gate
 
-The A4 brief also asked for a shared data-transfer (external model) consent. No
-such persistent acknowledgement exists in either Control Room checkout: the only
-persistent consents are `personal/memory_access.py` `core_memory_access(card,
-destination, decision)` (memory lookup results leave the computer) and
-`personal/yolo.py` `nativeAcknowledged` (IDE sandbox). Neither is an external-model
-data-transfer consent. Mercury cannot consume an artifact Control Room does not
-write, and inventing a Mercury-side dialog, registry or auto-grant would put the
-consent where the decision is not made. **Reported as a blocker** pending a Control
-Room-side consent surface; nothing was fabricated.
+Two earlier readings are both retired here. The first said the shared external-model
+consent has no Control Room-side artifact; the second corrected it, saying
+`core_memory_access(card, destination, decision)` *is* the consent and
+`POST /api/memory-access/check` consumes it. A decision supersedes both: **Control
+Room replaces the blocking per-card memory-access gate with a non-blocking
+informational notice.** The notice names the model, the provider and the endpoint the
+lookup results are sent to, and states that they leave the computer; it carries a
+dismiss control and a persisted per-card "do not remind me" preference. No
+authorization decision is collected and nothing is withheld.
+
+- **Nothing to consume.** There is no consent artifact and none is wanted: a notice is
+  not consent, and the reminder preference must not be read as one. The accepted patch
+  keeps the store, the route and both their names — `personal/memory_access.py`,
+  `POST /api/memory-access/{check,mute,forget}` — with notice semantics inside them:
+  `choose`/`release` and every grant token are gone, and `decision` now records only
+  "do not remind me" (`MemoryAccess.muted`/`remember`/`forget`). The Mercury-side
+  readers of the old decision — `mercury/control_room.py` `memory_access_check` and its
+  only caller `scripts/setup_stage_b.py` `_allow_memory` — are deleted, and nothing
+  replaces them.
+- **The two attribution gaps retire for consent.** The constant `openai-compatible`
+  destination key no longer keys a permission (the endpoint is still resolved, now
+  only to label the notice truthfully), and the missing core card id in the signed
+  identity is no longer needed to read a decision. A card id may still be wanted to
+  scope a privileged proxy operation per card (S1, per-card dispatch rows) — an S1
+  question, not a consent one.
+- **The Mercury-side gate retires.** With no decision anywhere there is nothing for
+  `worker_memory_read` to consult; Mercury must not substitute the reminder
+  preference.
+- **Stated plainly:** after the patch nothing suppresses memory lookups; the notice is
+  the only control, and a card whose lookups were previously denied (no row) now
+  proceeds. The live `core_memory_access` rows are **kept, not migrated**: an `allow`
+  row now reads as "do not remind me", so Vesta's seven and the main catalog's nine
+  `allow` rows suppress the notice for those cards, while an older `deny` row behaves
+  exactly like no row. Reinterpreting an accepted grant as a reminder preference is the
+  accepted trade — no row is dropped, and no card is silently re-granted.
+- **Residual, unchanged:** the notice names the endpoint Control Room posts to. For a
+  card pointing at the Mercury proxy that is the proxy URL, one hop short of the real
+  upstream (`mercury/proxy.py` `UPSTREAM_BASE`); naming the true upstream would
+  require Mercury to supply it.
+- **D1 unchanged, not retired.** The accepted patch keeps the route-key memory element
+  conditional: `_recall_destination` returns it only when the card is **muted**
+  (`service.muted(card_id, destination)`), and absent otherwise. A conversation stored
+  while unmuted therefore stops matching after a *mute*, and one stored while muted
+  stops matching after `forget` — muting or unmuting **changes the route key**. The D1
+  cause is not retired: the already-stored routes (the identity-only `80fcf818…` thread
+  and any post-grant thread) still need a one-time rebind or reset, the operator's call.
+
+The patch is **implemented, accepted and deployed**: Control-Room-stable revision
+`e9ed537` ("feat(memory): make per-card memory access an informational notice") is what
+the `control-room` service runs. Mercury edited no Control Room file; the accepted shape
+is recorded in
+[docs/mercury/CONTROL-ROOM-MEMORY-NOTICE.md](CONTROL-ROOM-MEMORY-NOTICE.md) (file
+inventory, accepted store and route, data migration, route-key/D1 compatibility,
+tests). [MERCURY-AUDIT.md](../../MERCURY-AUDIT.md) §9 is re-scoped to match.
 
 ### Cutover procedure (not executed)
 

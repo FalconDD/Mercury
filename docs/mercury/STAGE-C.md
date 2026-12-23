@@ -18,10 +18,15 @@ The local exception runner uses the dedicated personal Control Room host's
 established native runtime as its working loop, with a disposable workspace at
 `/home/aomukai/.local/share/mercury-local-workspace` (granted as
 `e78bac64536bcaa128650d28`). The selected local core is an explicit Control
-Room card (currently the provisioned `Mercury Local · Qwen4` card pointing at
+Room card (originally the provisioned `Mercury Local · Qwen4` card pointing at
 the discovered `omp-model-e394…` runtime), passed to `native/start` as
 `presetId`; a task records its `core_id` so changing the selection never
-changes an active task's core. This reuses Control Room's existing OMP
+changes an active task's core. *Superseded 2026-12-24:* the conversation and local
+cards now come from the **main registry**, not a personal-host card
+([CORES.md](CORES.md)); `scripts/setup_stage_b.py` selects `Qwen・Local` (default) for
+both instead of creating a personal `Mercury Local · Qwen4` card.
+
+This reuses Control Room's existing OMP
 steering, approvals, ripcord/rollover, Mycelium capture and provenance rather
 than duplicating a second agent loop in Mercury.
 

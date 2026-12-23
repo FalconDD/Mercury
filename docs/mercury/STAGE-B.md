@@ -65,8 +65,11 @@ Known limits / next work after Stage B are superseded in part by
    receipts, recall and capture; the proxy adds and executes Mercury's
    ordinary chat tools and returns one final reply to Control Room.
    Because Control Room classifies an `openai-compatible` provider as
-   external, the personal card has a remembered `allow` memory-access
+   external, the personal card once needed a remembered `allow` memory-access
    decision in the personal data root (explicitly chosen, not local-by-default).
+   *Superseded 2026-12-24:* the blocking decision is gone — Control Room shows an
+   informational notice instead and consults no decision, so nothing is granted or
+   needed (see [CONTROL-ROOM-MEMORY-NOTICE.md](CONTROL-ROOM-MEMORY-NOTICE.md)).
 3. **Mercury chat path** — `mercury/gateway.py` plus a one-line hook in
    `gateway/run_turn.py`, disabled unless `MERCURY_CHAT_ENABLED=1`.
    It maps each Discord (chat, thread, user) to one Control Room conversation
@@ -106,6 +109,10 @@ in `/home/aomukai/.local/share/mercury/mercury.sqlite3`.
 - `gateway/run_turn.py` — `MERCURY_CHAT_ENABLED=1` early branch.
 - `scripts/setup_stage_b.py` — idempotent personal-host setup using existing
   routes; writes non-secret `~/.local/share/mercury/config.json` (`0600`).
+  *Since 2026-12-24* it selects the conversation and local cores from the **main
+  registry** (`--registry-root`/`--registry-port`, `--conversation-card`,
+  `--local-card`; default `Qwen・Local`) instead of creating a personal
+  `Mercury Local · Qwen4` card ([CORES.md](CORES.md)).
 - `tests/test_mercury_stage_b.py` — unit tests for skills path safety,
   thread keys, attachment conversion, dispatch mapping, tool loops and
   recall passthrough, and memory-failure messaging.
@@ -113,7 +120,8 @@ in `/home/aomukai/.local/share/mercury/mercury.sqlite3`.
 ## Verification evidence (actual runs)
 
 - Dedicated personal host active; personal mind and card created; provider
-  and memory-access decision verified.
+  verified. (The memory-access decision this line recorded was replaced by an
+  informational notice on 2026-12-24 and is no longer consulted.)
 - Simple-chat turn returned a normal reply; outbox had 2 sealed rows
   (`sealed` x2); personal Mycelium memories route returned entries with
   `origin: chat`, `scopeId` = personal mind, model/provider provenance

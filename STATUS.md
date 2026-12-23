@@ -139,7 +139,7 @@ No fix, no rebind and no conversation reset applied.
 ## Task 2 (A3/A4) — contracts and artifacts done, cutover not performed
 
 Target: bind Vesta to the accepted Control Room host `/home/aomukai/Control-Room-stable`
-(HEAD `985aae6`) and make Mercury contract-compatible with its release/storage
+(HEAD `e9ed537`) and make Mercury contract-compatible with its release/storage
 surface. **No checkout outside `/home/aomukai/mercury`, no service stop/restart, no
 Mycelium write, no production cutover.**
 
@@ -157,20 +157,72 @@ five-field execution digest, and (with `--core-registries`) refuses
 `/api/storage/summary` with HTTP 500 by host policy. No downgrade hazard was found in
 the live catalog, but compatibility stays a deployment-time gate.
 
-### Shared data-transfer consent — blocker
+### Shared data-transfer consent — superseded (2026-12-24): a notice, not a gate
 
-The brief's shared external-model data-transfer consent has **no Control Room-side
-artifact to consume**: the only persistent consents in either checkout are
-`core_memory_access` (memory lookups) and `nativeAcknowledged` (IDE sandbox). Nothing
-was invented; a Mercury-side dialog or auto-grant would place the decision where it is
-not made. Recorded as a blocker in [TODO.md](TODO.md) A4 and §12.
+Supersedes both earlier readings. The first ("no Control Room-side artifact") and the
+second corrected one ("`core_memory_access` **is** the consent to consume") are both
+retired by a decision: **Control Room replaces the blocking per-card memory-access
+gate with a non-blocking informational notice.** The notice names the model, the
+provider and the endpoint the lookup results are sent to and states that they leave
+the computer; it carries a dismiss control and a persisted per-card "do not remind
+me" preference. No authorization decision is collected and nothing is withheld.
+
+Therefore there is **no consent artifact for Mercury to consume, and none is wanted**
+— a notice is not consent, and the reminder preference must not be read as one. The
+consent blocker on Task 2 dissolves. The two earlier open items retire with it: the
+constant `openai-compatible` destination key no longer keys a permission (the endpoint
+is still resolved, now only to label the notice truthfully), and the missing core card
+id is no longer needed for consent. The Mercury-side obligation to gate
+`worker_memory_read` on the card's decision retires too: with no decision anywhere
+there is nothing to consult. Stated plainly: after the patch nothing suppresses memory
+lookups; the notice is the only control.
+
+The patch is **implemented, accepted and deployed**: Control-Room-stable revision
+`e9ed537` ("feat(memory): make per-card memory access an informational notice") is what
+the `control-room` service (port 8765) runs. Mercury edited no Control Room file. The
+accepted shape keeps the store, the route and both their names — the
+`core_memory_access(card, destination, decision)` table and
+`POST /api/memory-access/{check,mute,forget}` — with notice semantics inside them
+(`muted` ⇔ an `allow` row; `remember`/`forget`), and it keeps the existing rows
+**un-migrated**: an old `allow` row now reads as "do not remind me" and a `deny` row
+behaves like no row. See
+[docs/mercury/CONTROL-ROOM-MEMORY-NOTICE.md](docs/mercury/CONTROL-ROOM-MEMORY-NOTICE.md);
+MERCURY-AUDIT.md §9 is re-scoped to match.
+
+The D1 route-key consequence is **not** retired by the accepted patch: the
+conversation route key still appends its memory element conditionally, because
+`_recall_destination` returns the destination only for a **muted** card. Muting or
+unmuting a card therefore **changes the route key** — a conversation stored while
+unmuted stops matching after a mute, and one stored while muted stops after `forget`.
+The already-stored routes (the identity-only `80fcf818…` thread and any post-grant
+thread) still need a one-time rebind or reset, the operator's call.
+
+### Task 2 round (2026-12-24): consent calls removed, core-pool selection fixed
+
+Changed modules: `mercury/control_room.py` and `scripts/setup_stage_b.py`. Deployment
+configuration was **prepared but not applied** (operator call, Q1b): the live
+`mercury-mycelium.service` still runs `/home/aomukai/Control-Room/personal/host.py` and
+`~/.local/share/mercury/config.json` is untouched (it carries no `control_room_root`).
+
+| Change | File |
+|---|---|
+| Removed `ControlRoomClient.memory_access_check` — the granted/refused decision it read no longer exists, and its replacement must not read the reminder preference | `mercury/control_room.py` |
+| Removed `_allow_memory` and both its call sites (same reason) | `scripts/setup_stage_b.py` |
+| `--local-card-name` replaced by `--registry-root`/`--registry-port` (defaults matching the live `main` registry), `--conversation-card` (default `Qwen・Local`) and `--local-card` (default: the conversation card); the personal-host local-card creation block deleted; conversation and local cores are now selected **from the registry** (`CoreDirectory(registry=…, personal=…, worker=…, store=…)`); the one-time Discord migration seeds `conversation_card["id"]` | `scripts/setup_stage_b.py` |
+
+`directory.select("conversation", …)`/`("local", …)` resolve a name through
+`CoreDirectory.find` against the registry source for those scopes, and the script's
+default `Qwen・Local` is byte-identical to the live registry card `cd5577…` name.
 
 ### Verification
 
 | Check | Result |
 |---|---|
-| Focused suite (Control Room client, cores, storage, settings, proxy, core routes, conversation, commands) | 189 passed, 13 subtests passed (77.39 s) over the eight named files |
-| `py_compile` of the three changed modules | Covered by the suite: every changed module is imported (and thus compiled) during collection |
+| A3/A4 contracts (previous round): focused suite over the eight named files | 189 passed, 13 subtests passed (77.39 s) |
+| A3/A4 contracts (previous round): `py_compile` of the three changed modules | Covered by the suite: every changed module is imported (and thus compiled) during collection |
+| This round: `tests.test_mercury_control_room`, `test_mercury_cores`, `test_mercury_storage`, `test_mercury_conversation`, `test_mercury_commands`, `test_mercury_stage_b` | 138 tests OK (88.3 s) |
+| This round: `py_compile` of `mercury/control_room.py` and `scripts/setup_stage_b.py` | OK |
+| This round: script default vs live registry card | `Qwen・Local` byte-equal to registry preset `cd5577…` name |
 
 ## Limits
 

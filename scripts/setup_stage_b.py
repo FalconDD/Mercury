@@ -24,15 +24,6 @@ from mercury.control_room import ControlRoomClient, ControlRoomError
 from mercury.cores import CoreDirectory, CoreSelectionStore
 
 
-def _allow_memory(client, preset_id):
-    check = client.memory_access_check(preset_id)
-    if check.get("destination") and check.get("decision") != "allow":
-        client.request("POST", "/api/memory-access/choose", {
-            "presetId": preset_id, "destination": check["destination"],
-            "decision": "allow", "remember": True,
-        })
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=str(Path.home() / ".local/share/mercury/mycelium"))
@@ -40,7 +31,13 @@ def main():
     parser.add_argument("--proxy-url", default="http://127.0.0.1:8878/v1")
     parser.add_argument("--model", default="deepseek/deepseek-v4.1-flash-1214")
     parser.add_argument("--preset-name", default="Mercury · DeepSeek")
-    parser.add_argument("--local-card-name", default="Mercury Local · Qwen4")
+    parser.add_argument("--registry-root", default=str(Path.home() / ".local/share/control-room/personal"))
+    parser.add_argument("--registry-port", type=int, default=8765)
+    parser.add_argument("--conversation-card", default="Qwen・Local",
+                        help="Registry core card for chat turns.")
+    parser.add_argument("--local-card", default=None,
+                        help="Registry core card for local agentic turns; "
+                             "defaults to the conversation card.")
     parser.add_argument("--worker-root", default=str(Path.home() / ".local/share/control-room/personal"))
     parser.add_argument("--worker-port", type=int, default=8765)
     parser.add_argument("--worker-card", default="Qwen・Local")
@@ -88,7 +85,6 @@ def main():
             "name": args.preset_name, "endpoint": provider["id"],
             "model": args.model, "internet": True,
         })
-    _allow_memory(client, preset["id"])
     settings = client.request("GET", f"/api/mycelia/{mind['id']}/memory-settings")
     if (not settings.get("enabled") or settings.get("writerPresetId") != preset["id"]
             or not settings.get("reviewEnabled") or settings.get("reviewerPresetId") != preset["id"]):
@@ -112,24 +108,16 @@ def main():
     local_workspace = Path.home() / ".local/share/mercury-local-workspace"
     local_workspace.mkdir(parents=True, mode=0o700, exist_ok=True)
     workspace = client.request("POST", "/api/workspaces", {"path": str(local_workspace)}).get("workspace", {})
-    runtimes = client.request("GET", "/api/ide-runtimes").get("runtimes", [])
-    local_runtime = next((r["id"] for r in runtimes if r.get("family") == "oh-my-pi"
-                          and r.get("id", "").startswith("omp-model-") and r.get("available")), "")
-    local_cards = [c for c in client.presets() if c.get("cli") and c.get("provider") == "configured"]
-    local_card = next((c for c in local_cards if c.get("name") == args.local_card_name), None)
-    if local_card is None:
-        if not local_runtime:
-            raise SystemExit("No configured Oh My Pi model runtime is available on the personal host.")
-        local_card = client.request("POST", "/api/core-presets", {
-            "name": args.local_card_name, "cli": local_runtime, "internet": True,
-        })
-        _allow_memory(client, local_card["id"])
     state_db = Path.home() / ".local/share/mercury/mercury.sqlite3"
+    registry_client = ControlRoomClient(args.registry_root, port=args.registry_port, timeout=15)
     worker_client = ControlRoomClient(args.worker_root, port=args.worker_port, timeout=15)
-    directory = CoreDirectory(personal=client, worker=worker_client,
+    # The registry owns the conversation and local cards (docs/mercury/CORES.md);
+    # the personal host only executes them. `preset` above is the personal card the
+    # memory writer and reviewer run on, never a chat or local selection.
+    directory = CoreDirectory(registry=registry_client, personal=client, worker=worker_client,
                               store=CoreSelectionStore(state_db))
-    directory.select("conversation", preset["id"])
-    directory.select("local", local_card["id"])
+    conversation_card = directory.select("conversation", args.conversation_card)
+    local_card = directory.select("local", args.local_card or args.conversation_card)
     worker_selection = None
     try:
         worker_card = directory.select("worker", args.worker_card)
@@ -148,7 +136,7 @@ def main():
             for thread_key, conversation_id, updated in db.execute(
                     "SELECT thread_key,conversation_id,updated FROM discord_conversations"):
                 db.execute("INSERT OR IGNORE INTO core_conversations(thread_key,core_id,conversation_id,updated) "
-                           "VALUES(?,?,?,?)", (thread_key, preset["id"], conversation_id, updated))
+                           "VALUES(?,?,?,?)", (thread_key, conversation_card["id"], conversation_id, updated))
         db.commit()
     finally:
         db.close()
@@ -168,7 +156,7 @@ def main():
     path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     path.chmod(0o600)
     print(json.dumps({"mind": mind.get("id"), "name": mind.get("name"),
-                      "conversation_core": {"id": preset["id"], "name": preset["name"]},
+                      "conversation_core": {"id": conversation_card["id"], "name": conversation_card["name"]},
                       "local_core": {"id": local_card["id"], "name": local_card["name"]},
                       "worker_core": worker_selection,
                       "provider": provider["id"], "config": str(path)}, ensure_ascii=False))

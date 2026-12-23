@@ -387,9 +387,6 @@ class ControlRoomClient:
         return self.request(
             "POST", f"/api/mycelia/{mind_id}/native/{session_id}/decide", body, timeout=timeout)
 
-    def memory_access_check(self, preset_id: str):
-        return self.request("POST", "/api/memory-access/check", {"presetId": preset_id})
-
     def worker_memory(self, mind_id: str, query: str = "", *, limit: int = 6):
         from urllib.parse import quote
         return self.request(
