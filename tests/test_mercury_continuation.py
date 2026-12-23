@@ -450,7 +450,7 @@ class _PersonalHost:
         self.requests = []
         self.turns = []
 
-    def personal_ai(self):
+    def personal_ai(self, timeout=None):
         return {"id": "mind"}
 
     def request(self, method, path, body=None, timeout=None):

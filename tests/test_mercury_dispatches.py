@@ -487,7 +487,7 @@ class FakeCores:
 
 
 class FakeClient:
-    def personal_ai(self):
+    def personal_ai(self, timeout=None):
         return {"id": "mind-1", "name": "Hermes"}
 
     def request(self, method, path, body=None, timeout=None):

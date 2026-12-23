@@ -48,7 +48,7 @@ class _Client:
     def __init__(self):
         self.calls = []
 
-    def personal_ai(self):
+    def personal_ai(self, timeout=None):
         return {"id": "mind-1", "name": "Hermes"}
 
     def simple_chat(self, mind_id, preset_id, question, **kwargs):

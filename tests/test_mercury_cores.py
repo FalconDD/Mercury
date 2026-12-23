@@ -75,7 +75,7 @@ class StubClient:
     def __init__(self):
         self.starts = []
 
-    def personal_ai(self):
+    def personal_ai(self, timeout=None):
         return {"id": "mind-1", "name": "Hermes"}
 
     def worker_memory(self, mind_id, query="", *, limit=6):
@@ -348,7 +348,7 @@ class ConversationMappingTests(unittest.TestCase):
         dispatches = proxy.Dispatches(Path(tmp.name) / "mercury.sqlite3")
 
         class Client:
-            def personal_ai(self):
+            def personal_ai(self, timeout=None):
                 return {"id": "mind-identity-1", "name": "Hermes"}
 
             def simple_chat(self, mind_id, preset_id, question, *, conversation_id=None, files=None,
