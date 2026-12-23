@@ -375,16 +375,15 @@ provenance footer reached the operator.
 | Gateway reply contract | `tests/gateway/test_mercury_discord_entry.py` asserts the reply equals the host answer, keeps the memory note, carries no provenance text, and that the journal was written |
 | No real-home pollution before deployment | `/home/aomukai/.local/share/mercury/diagnostics` did not exist before this work |
 | `ruff check --config ruff.toml` over the six changed files | clean apart from one pre-existing `unnecessary-return-none` at `tests/gateway/test_mercury_notify_delivery.py:51`, present at HEAD (commit `6c5da59da53`) and not introduced here; the repository's whole-repo lint lane is likewise red at HEAD independently (21 pre-existing errors under `tests/`) |
+| Live post-deploy turn | operator Discord turn 2026-12-24 04:05:48 JST in `discord|1467485080782897328||101349242613805056` — the adapter sent a 52-character reply for a 52-character host answer, i.e. the reply is the model content alone (the pre-correction turn sent 198 characters for a 31-character answer); one new `diagnostics/provenance.jsonl` entry recorded the host core/model (`Qwen・Local`, `qwen4-35b-a3b-custom-qwen4-35b-a3b-abliterated`) internally. Operator-confirmed: the reply text "All systems nominal. What would you like to work on?" arrived with no provenance footer |
+| Retention | `DIAGNOSTIC_RETENTION_DAYS = 7`; a real `record()` call against a temporary journal pruned an 8-day-old head line and kept a 1-day-old entry, appending the new `loggedAt`/`mind`/`answerChars`/`recorded`/`detail` entry |
 
-Deployment: `mercury-gateway.service` restarted 2026-12-24 03:56:06 JST into
-`/home/aomukai/mercury` (the unit's `WorkingDirectory`/`PYTHONPATH`), so the running
-process imports the corrected tree (the only later edit to those files is a lint-only
-`datetime.UTC` alias with identical semantics, so the running behaviour is the
-committed one); `/api/status` answers 200 with `gateway_running`
-true, `gateway_state` running, discord connected and `gateway_exit_reason` null. A
-live post-deploy turn — a reply with no "Mercury host-recorded provenance" text and one
-new `diagnostics/provenance.jsonl` entry — is the operator's next ordinary Discord
-message.
+Deployment: `mercury-gateway.service` restarted 2026-12-24 04:01:40 JST into
+`/home/aomukai/mercury` (the unit's `WorkingDirectory`/`PYTHONPATH`), after the last
+edit to the corrected files, so the running process imports exactly the committed tree;
+`/api/status` answers 200 with `gateway_running` true, `gateway_state` running, discord
+connected and `gateway_exit_reason` null. The operator's next ordinary Discord message
+was the live post-deploy turn in the verification table above.
 
 ## Limits
 

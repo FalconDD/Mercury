@@ -210,8 +210,10 @@ audit-driven work list and is independent of Control Room's TODO.
 - [x] **Presentation correction deployed** 2026-12-24 JST — the host-recorded provenance
       suffix no longer reaches the operator's reply; it is kept internally (the logger and a
       7-day `diagnostics/provenance.jsonl` journal beside the state database). Gateway
-      restarted 03:56:06 JST; the focused suite passed 101 tests. Not pushed. Evidence:
-      [STATUS.md](STATUS.md).
+      restarted 04:01:40 JST into the committed tree; the focused suite passed 101 tests; the
+      operator's ordinary Discord turn delivered a 52-character reply for a 52-character
+      host answer (pre-correction: 198 for 31), with no provenance footer, and wrote one
+      journal entry. Not pushed. Evidence: [STATUS.md](STATUS.md).
 - [ ] Restart twice and confirm a queued input executes exactly once across both boots.
 - [ ] After authorization: one controlled live check of Discord delivery with a synthetic
       send — transport down leaves the reply owed, transport back delivers the STORED reply;
