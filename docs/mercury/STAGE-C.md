@@ -81,11 +81,12 @@ compaction cannot touch Mercury chat or local tasks.
    `--core-registries`), which runs the mind's own agentic execution natively:
    its granted IDE turns run on the host account's own filesystem and runtime
    directory, not in a sandboxed profile, regardless of the install-wide sandbox
-   setting. The launch environment is minimal, so a turn that needs the systemd
-   user bus sets `XDG_RUNTIME_DIR=/run/user/$(id -u)` itself. YOLO stays off
-   unless the operator enables it. Ordinary hosts keep the operator's explicit
-   sandbox consent. Generic approval requests surface on
-   Discord and require `/approve` or `/deny`. The system-provided
+   setting. The launch also supplies that account's session runtime --
+   `XDG_RUNTIME_DIR`, and the session bus when its socket exists -- so ordinary
+   commands such as `systemctl --user` work without the agent reconstructing its
+   environment. YOLO stays off unless the operator enables it. Ordinary hosts
+   keep the operator's explicit sandbox consent. Generic approval requests
+   surface on Discord and require `/approve` or `/deny`. The system-provided
    `python3 /runtime/ripcord.py` handoff command is approved by the host because
    it is part of the established ripcord mechanism, not a broader permission.
 
@@ -234,7 +235,8 @@ started") instead of starting a fake task or crashing the turn.
   required, change the local runtime or its steering capability rather than
   inventing new semantics.
 - Local task approvals are explicit (`/approve`, `/deny`) except the internal
-  ripcord script; yolo remains off and sandbox remains on on the personal host.
+  ripcord script; yolo remains off, and the personal host runs the agentic turn
+  natively rather than under the install-wide sandbox setting.
 - Model-requested task activation is separated from host validation but the
   host validates fields/state, not intent semantics; the model prompt and
   conversation policy enforce "conversation is not a commission". Review if a
