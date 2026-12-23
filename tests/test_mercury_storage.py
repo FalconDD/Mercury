@@ -155,10 +155,11 @@ class _ControlRoomTest(unittest.TestCase):
         db.close()
         return root
 
-    def _serve(self, *, version_body=VERSION, summary_body=None, closing=False, delay=0.0):
+    def _serve(self, *, version_body=VERSION, summary_body=None, closing=False, delay=0.0,
+               advertise=True):
         room = FakeControlRoom(closing=closing, delay=delay)
         self.addCleanup(room.stop)
-        room.routes = {"/api/version": (200, version_body)}
+        room.routes = {"/api/version": (200, version_body)} if advertise else {}
         if summary_body is not None:
             body = summary_body(room.port) if callable(summary_body) else summary_body
             room.routes["/api/storage/summary"] = (200, body)
@@ -229,6 +230,27 @@ class StorageProjectionTest(_ControlRoomTest):
         status = storage.storage_status()
         self.assertEqual(status["state"], "unavailable")
         self.assertIn("storage summary", status["reason"])
+
+    def test_a_host_without_the_version_route_uses_the_summarys_own_version(self):
+        # The accepted stable host serves no /api/version. The v1 summary's own
+        # version field is then the whole contract it offers, and it is honoured.
+        self._serve(advertise=False, summary_body=self._v1(minds=[mind()]))
+        status = storage.storage_status()
+        self.assertEqual(status["state"], "ready")
+        self.assertEqual(status["version"], 1)
+        self.assertEqual([row["id"] for row in status["minds"]], [MIND_ID])
+
+    def test_a_host_without_the_version_route_still_refuses_an_unsupported_summary(self):
+        self._serve(advertise=False, summary_body=self._v1(version=2))
+        status = storage.storage_status()
+        self.assertEqual(status["state"], "unavailable")
+        self.assertIn("version 2", status["reason"])
+
+    def test_a_host_without_the_version_route_that_serves_no_summary_is_unavailable(self):
+        self._serve(advertise=False)
+        status = storage.storage_status()
+        self.assertEqual(status["state"], "unavailable")
+        self.assertTrue(status["reason"])
 
     def test_a_malformed_body_is_unavailable(self):
         self._serve(summary_body={"version": 1})

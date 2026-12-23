@@ -109,6 +109,32 @@ class _ClientCase(unittest.TestCase):
         self.client = ControlRoomClient(self.root, port=self.host.port, timeout=5)
 
 
+class OptionalVersionTest(_ClientCase):
+    """``GET /api/version`` as an optional contract: an absent route is not an outage."""
+
+    def test_a_host_without_the_route_reports_no_advertisement(self):
+        self.host.respond = lambda method, path: (404, {"error": "Unknown route."})
+        self.assertIsNone(self.client.optional_version())
+        self.assertEqual(self.host.requests[-1]["path"], "/api/version")
+
+    def test_a_failed_version_read_still_raises(self):
+        self.host.respond = lambda method, path: (503, {"error": "unavailable"})
+        with self.assertRaises(ControlRoomError) as caught:
+            self.client.optional_version()
+        self.assertEqual(caught.exception.status, 503)
+
+    def test_advertisement_uses_the_same_rule_as_version(self):
+        self.host.respond = lambda method, path: (200, VERSION_BODY)
+        payload = self.client.optional_version()
+        self.assertTrue(control_room.advertises(payload, "effort.policy", 1))
+        self.assertFalse(control_room.advertises(payload, "effort.policy", 2))
+        self.assertFalse(control_room.advertises(payload, "storage.summary", 2))
+        self.assertFalse(control_room.advertises(None, "effort.policy", 1))
+        self.assertFalse(control_room.advertises({"capabilities": {"capabilityVersion": 2,
+                                                                  "effort": {"policy": 1}}},
+                                                 "effort.policy", 1))
+
+
 class BuildHandshakeTest(_ClientCase):
     """The header the host's handshake needs, on writes and never on reads."""
 

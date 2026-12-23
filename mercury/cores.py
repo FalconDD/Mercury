@@ -29,7 +29,7 @@ import threading
 import time
 from pathlib import Path
 
-from .control_room import SNAPSHOT_FIELDS, ControlRoomClient, ControlRoomError
+from .control_room import SNAPSHOT_FIELDS, ControlRoomClient, ControlRoomError, advertises
 
 HOME = Path.home()
 DEFAULT_CONFIG = HOME / ".local/share/mercury/config.json"
@@ -41,6 +41,12 @@ REGISTRY_PROTOCOL = "core-registry/v1"
 # the display name is deliberately not covered; every execution-relevant field
 # is sealed on the registry side and covered here.
 DIGEST_FIELDS = ("id", "endpoint", "model", "cli", "internet")
+#: A sealed reasoning effort is a sixth digest field, which only a host that
+#: advertises this capability computes. A host that omits it resolves the
+#: five-field digest, so an explicit-effort card could never agree with it.
+EFFORT_CAPABILITY = ("effort.policy", 1)
+#: The entry point of the Control Room installation Mercury executes turns with.
+HOST_SCRIPT = Path("personal") / "host.py"
 _EXECUTION_TTL = 60.0
 
 
@@ -70,7 +76,27 @@ def load_core_config(config=None):
                              or data.get("registry_port") or worker_port),
         "registry_id": os.environ.get("MERCURY_REGISTRY_ID") or data.get("registry_id") or "main",
         "state_db": os.environ.get("MERCURY_STATE_DB") or data.get("state_db") or str(DEFAULT_STATE_DB),
+        # The Control Room installation the personal execution host is run from.
+        # It is deployment configuration, not a constant: a cutover between
+        # checkouts moves the dependency by changing this one value.
+        "control_room_root": (os.environ.get("MERCURY_CONTROL_ROOM_ROOT")
+                              or data.get("control_room_root")),
     }
+
+
+def host_installation(config=None):
+    """The Control Room installation this Mercury is bound to, and its host script.
+
+    ``present`` is whether that installation really holds the personal host
+    entry point, so a stale path is reported as itself instead of surfacing later
+    as a host that will not start.
+    """
+    root = (config or {}).get("control_room_root")
+    if not root:
+        return {"root": None, "host": None, "present": False}
+    path = Path(root).expanduser()
+    host = path / HOST_SCRIPT
+    return {"root": str(path), "host": str(host), "present": host.is_file()}
 
 
 def card_snapshot(card, registry):
@@ -205,7 +231,9 @@ class CoreDirectory:
                     self.config["registry_root"], port=self.config["registry_port"], timeout=timeout)
         self.registry_id = self.config["registry_id"]
         self.store = store or CoreSelectionStore(self.config["state_db"])
+        self.installation = host_installation(self.config)
         self._execution = None
+        self._contracts = None
 
     def _host(self, scope):
         if scope not in SCOPES:
@@ -252,6 +280,40 @@ class CoreDirectory:
         self._execution = (support, message, now)
         return support, message
 
+    def _host_contracts(self):
+        """The execution host's capability advertisement, cached briefly.
+
+        ``(payload, error)``: ``payload`` is None for a host that predates
+        ``/api/version``, and ``error`` is set only when the advertisement could
+        not be read at all. Reading it is one small GET, so a failure is cached
+        with the same short lifetime as the execution probe instead of being
+        retried for every card.
+        """
+        now = time.time()
+        if self._contracts is not None and now - self._contracts[1] < _EXECUTION_TTL:
+            return self._contracts[0]
+        try:
+            result = (self.personal.optional_version(), None)
+        except ControlRoomError as error:
+            result = (None, str(error))
+        except AttributeError:
+            result = (None, "this client cannot read the host's capability advertisement")
+        self._contracts = (result, now)
+        return result
+
+    def _effort_support(self):
+        """Whether the execution host can enforce a sealed reasoning effort."""
+        payload, error = self._host_contracts()
+        if advertises(payload, *EFFORT_CAPABILITY):
+            return True, None
+        if error:
+            return False, (f"the personal Control Room host's capability advertisement could not be "
+                           f"read ({error})")
+        if payload is None:
+            return False, ("the personal Control Room host predates /api/version, so it computes the "
+                           "five-field execution digest")
+        return False, "the personal Control Room host does not advertise effort.policy >= 1"
+
     def require_execution(self, scope):
         """Refuse a personal-scope turn the execution host cannot resolve."""
         if self._host(scope) == "worker":
@@ -279,6 +341,15 @@ class CoreDirectory:
             return False, "card is archived"
         if card.get("effortRefusal"):
             return False, str(card["effortRefusal"])
+        # An explicit effort is the sixth field of the execution digest, which a
+        # host computes only if it advertises the capability. Refused here, the
+        # operator reads the reason; allowed, the turn would fail on a digest the
+        # host never could have reproduced.
+        if scope != "worker" and card.get("effort") is not None:
+            supported, why = self._effort_support()
+            if not supported:
+                return False, (f"sealed effort {card['effort']!r} requires a host that advertises "
+                               f"effort.policy, and {why}")
         if scope == "conversation":
             provider = card.get("provider")
             if provider != "openai-compatible":
@@ -332,9 +403,33 @@ class CoreDirectory:
         if len(found) == 1:
             return found[0]
         if not found:
+            reason = self._refusal(scope, key)
+            if reason:
+                raise ControlRoomError(409, f"The {scope} core card '{key}' cannot be selected: "
+                                            f"{reason}. Choose another with /core {scope} <name>.")
             raise ControlRoomError(400, f"Unknown {scope} core card: {key}. Use /cores or /core {scope} <name>.")
         names = ", ".join(str(c.get("name")) for c in found)
         raise ControlRoomError(400, f"Ambiguous {scope} core card '{key}': matches {names}. Use the full name or id.")
+
+    def _refusal(self, scope, key):
+        """Why an explicitly unselectable card may not be selected, or None.
+
+        Only a card refused for its sealed effort is answered here, and only on
+        the failure path: a selectable card costs no extra request, and every
+        other exclusion keeps the established "unknown card" answer.
+        """
+        try:
+            raw = self._source(scope).presets()
+        except ControlRoomError:
+            return None
+        folded = str(key or "").strip().casefold()
+        for card in raw:
+            if not isinstance(card, dict) or card.get("effort") is None:
+                continue
+            if folded in (str(card.get("id", "")).casefold(), str(card.get("name", "")).casefold()):
+                eligible, reason = self._eligibility(scope, card)
+                return None if eligible else reason
+        return None
 
     def select(self, scope, key):
         self._host(scope)
@@ -395,7 +490,8 @@ class CoreDirectory:
         out = {"scopes": {}, "registry_id": self.registry_id,
                "registry_available": True, "registry_error": None,
                "personal_available": True, "personal_error": None,
-               "worker_available": True, "worker_error": None}
+               "worker_available": True, "worker_error": None,
+               "control_room": dict(self.installation)}
         registry_cards = []
         registry_error = None
         try:
@@ -468,6 +564,11 @@ def format_cores(summary, max_chars=1900):
                     else f"unavailable ({summary.get('worker_error')})")
     lines.append(f"Core registry ({summary.get('registry_id')} · Control Room): {registry_state}")
     lines.append(f"Personal execution host: {personal_state}")
+    installation = summary.get("control_room")
+    if installation and installation.get("root"):
+        lines.append("Control Room installation: "
+                     + installation["host"] + ("" if installation.get("present")
+                                               else " (missing — configure control_room_root)"))
     for scope in ("conversation", "local"):
         info = summary["scopes"][scope]
         selected = info.get("selected")

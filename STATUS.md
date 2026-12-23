@@ -136,10 +136,46 @@ the identity-plus-memory route and still start; acp-profile mtimes date `80fcf81
 Recorded as an outstanding issue for the stateless chat task (D1) in [TODO.md](TODO.md).
 No fix, no rebind and no conversation reset applied.
 
+## Task 2 (A3/A4) — contracts and artifacts done, cutover not performed
+
+Target: bind Vesta to the accepted Control Room host `/home/aomukai/Control-Room-stable`
+(HEAD `985aae6`) and make Mercury contract-compatible with its release/storage
+surface. **No checkout outside `/home/aomukai/mercury`, no service stop/restart, no
+Mycelium write, no production cutover.**
+
+| Change | File |
+|---|---|
+| `advertises(payload, dotted, minimum)` — the `version()` capability rule for one feature; `ControlRoomClient.optional_version()` returns None only for a 404 and re-raises every other failure | `mercury/control_room.py` |
+| Configurable bind: `control_room_root` (env `MERCURY_CONTROL_ROOM_ROOT`, config key, default None); `host_installation(config)` → `{root, host, present}`; `/cores` names the installation and flags a stale path. Pre-selection refusal (409) of an explicit-effort card when the host does not advertise `effort.policy` | `mercury/cores.py` |
+| `_require_capability` reads the summary's own `version` field when `/api/version` answers 404, still requires `storage.summary` when capabilities are advertised, still raises on any other failure | `mercury/storage.py` |
+| Parameterised host unit (placeholders: installation root, python, port, data root, mycelium source/root, omp-model, registry file, PATH) | `deploy/mercury-mycelium.service.in` |
+| Cutover procedure preserving Vesta identity, data root, `--mycelium-root`, registry file, pairing and port 8877; never downgrade the catalog | `docs/mercury/CUTOVER.md` §12 |
+
+The accepted host answers no `/api/version` and no `/api/activation`, returns a
+`core_registry.status()` identical to development, projects `effort` null with the
+five-field execution digest, and (with `--core-registries`) refuses
+`/api/storage/summary` with HTTP 500 by host policy. No downgrade hazard was found in
+the live catalog, but compatibility stays a deployment-time gate.
+
+### Shared data-transfer consent — blocker
+
+The brief's shared external-model data-transfer consent has **no Control Room-side
+artifact to consume**: the only persistent consents in either checkout are
+`core_memory_access` (memory lookups) and `nativeAcknowledged` (IDE sandbox). Nothing
+was invented; a Mercury-side dialog or auto-grant would place the decision where it is
+not made. Recorded as a blocker in [TODO.md](TODO.md) A4 and §12.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Focused suite (Control Room client, cores, storage, settings, proxy, core routes, conversation, commands) | 189 passed, 13 subtests passed (77.39 s) over the eight named files |
+| `py_compile` of the three changed modules | Covered by the suite: every changed module is imported (and thus compiled) during collection |
+
 ## Limits
 
-A1/A2 do not repair A3–A8, S1–S5 or D1–D2. Vesta's host divergence (A3) and the
-release/storage contract gap (A4) are untouched by this change and remain the
-precondition for a Vesta cutover; see [TODO.md](TODO.md). The audit report
+A1/A2 do not repair A3–A8, S1–S5 or D1–D2. A3's cutover and the live-host parts of A4
+remain open (the contracts are implemented, the host is not repointed); see
+[TODO.md](TODO.md). The audit report
 (`MERCURY-AUDIT.md`) is not tracked in this repository; its A1/A2 repairs are
 recorded in [docs/mercury/STAGE-C.md](docs/mercury/STAGE-C.md).

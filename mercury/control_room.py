@@ -119,6 +119,26 @@ def _capability_shortfall(payload):
     return None
 
 
+def advertises(payload, dotted: str, minimum: int = 1) -> bool:
+    """Whether a version payload advertises one capability at ``minimum`` or later.
+
+    ``payload`` is the ``/api/version`` body, read exactly as
+    :meth:`ControlRoomClient.version` reads it: the capability object is its
+    ``capabilities`` member, whose own version must match and whose ``dotted``
+    value must be a number at least ``minimum``. A host that predates
+    ``/api/version`` (``payload`` is None) advertises nothing, so a capability it
+    never named is never assumed.
+    """
+    capabilities = payload.get("capabilities") if isinstance(payload, dict) else None
+    if not isinstance(capabilities, dict):
+        return False
+    version = _capability(capabilities, "capabilityVersion")
+    if isinstance(version, bool) or version != REQUIRED_CAPABILITY_VERSION:
+        return False
+    value = _capability(capabilities, dotted)
+    return not isinstance(value, bool) and isinstance(value, int) and value >= minimum
+
+
 def _classify(status: int, result) -> tuple[str, str]:
     """The ``(kind, actionable message)`` for a non-2xx response.
 
@@ -218,6 +238,22 @@ class ControlRoomClient:
             conn.close()
 
     # -- Established public routes ------------------------------------------------
+    def optional_version(self, timeout: int = 5):
+        """The host's capability advertisement, or None when it predates the route.
+
+        A build without ``/api/version`` answers 404, and that absence is the only
+        statement such a host makes about its contract: it is reported as None so
+        a caller can negotiate against the route's own version field instead.
+        Every other failure still raises, so an outage is never read as a legacy
+        host and a legacy host is never read as an outage.
+        """
+        try:
+            return self.request("GET", "/api/version", timeout=timeout)
+        except ControlRoomError as error:
+            if error.status != 404:
+                raise
+            return None
+
     def version(self):
         """The host's advertised build and capabilities (``GET /api/version``).
 

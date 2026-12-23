@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +8,14 @@ from unittest.mock import patch
 from mercury import gateway, proxy
 from mercury.control_room import ControlRoomError, turn_core_fields
 from mercury.conversation import ConversationService
-from mercury.cores import CoreDirectory, CoreSelectionStore, card_snapshot, format_cores
+from mercury.cores import (
+    CoreDirectory,
+    CoreSelectionStore,
+    card_snapshot,
+    format_cores,
+    host_installation,
+    load_core_config,
+)
 from mercury.local_tasks import LocalStore, MercuryTaskService
 
 
@@ -15,7 +23,8 @@ class FakeHost:
     """One Control Room role: a registry (cards), a personal execution host, or a worker."""
 
     def __init__(self, cards, *, down=False, runtimes=None,
-                 protocol="core-registry/v1", registries=("main",)):
+                 protocol="core-registry/v1", registries=("main",), effort=True,
+                 version_error=None):
         self.cards = cards
         self.down = down
         self.runtimes = runtimes if runtimes is not None else [
@@ -25,7 +34,24 @@ class FakeHost:
         ]
         self.protocol = protocol
         self.registries = list(registries)
+        # The personal host's capability advertisement: ``True`` advertises
+        # effort.policy, ``False`` advertises other capabilities without it, and
+        # ``None`` predates /api/version altogether.
+        self.effort = effort
+        self.version_error = version_error
+        self.version_reads = 0
         self.requests = []
+
+    def optional_version(self):
+        self.version_reads += 1
+        if self.version_error is not None:
+            raise ControlRoomError(503, self.version_error)
+        if self.effort is None:
+            return None
+        capabilities = {"capabilityVersion": 1, "storage": {"summary": 1}}
+        if self.effort:
+            capabilities["effort"] = {"policy": 1}
+        return {"build": "b" * 40, "version": "0.6.0", "capabilities": capabilities}
 
     def presets(self):
         if self.down:
@@ -171,6 +197,52 @@ class CoreDirectoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ControlRoomError, "cannot enforce high effort"):
             self.directory.resolve_selected("conversation")
         self.assertIn("cannot enforce high effort", format_cores(self.directory.summary()))
+
+    def test_explicit_effort_is_refused_before_selection_without_the_capability(self):
+        # The accepted stable host predates /api/version, so it computes the
+        # five-field digest. Selecting an explicit-effort card there would fail at
+        # turn start with a digest the host never could have reproduced.
+        self.registry.cards[0]["effort"] = "high"
+        self.personal.effort = None
+        summary = self.directory.summary()
+        excluded = {row["id"]: row for row in summary["scopes"]["conversation"]["excluded"]}
+        self.assertIn("effort.policy", excluded["p-conv-a"]["reason"])
+        self.assertIn("five-field", excluded["p-conv-a"]["reason"])
+        self.assertIn("effort.policy", format_cores(summary))
+        with self.assertRaises(ControlRoomError) as error:
+            self.directory.select("conversation", "p-conv-a")
+        self.assertEqual(error.exception.status, 409)
+        self.assertIn("effort.policy", str(error.exception))
+        self.assertIsNone(self.store.get("conversation"))
+
+    def test_explicit_effort_is_refused_when_the_host_advertises_other_capabilities(self):
+        self.registry.cards[0]["effort"] = "high"
+        self.personal.effort = False
+        with self.assertRaisesRegex(ControlRoomError, "does not advertise effort.policy"):
+            self.directory.select("conversation", "p-conv-a")
+        # A second directory on a host that does advertise it selects normally.
+        supported = CoreDirectory(registry=self.registry, personal=FakeHost([], effort=True),
+                                  worker=self.worker, store=self.store)
+        self.assertEqual(supported.select("conversation", "p-conv-a")["effort"], "high")
+
+    def test_an_unreadable_capability_advertisement_refuses_explicit_effort(self):
+        self.registry.cards[0]["effort"] = "high"
+        self.personal.version_error = "Control Room is unavailable; confirm the loopback host is running"
+        with self.assertRaisesRegex(ControlRoomError, "could not be read"):
+            self.directory.select("conversation", "p-conv-a")
+        self.assertIsNone(self.store.get("conversation"))
+
+    def test_default_effort_resolves_on_a_host_without_the_capability_route(self):
+        # A default-effort card carries no sixth digest field, so the five-field
+        # digest still agrees on a host that predates /api/version — and resolving
+        # it never reads the advertisement at all.
+        self.directory.select("conversation", "p-conv-a")
+        self.personal.effort = None
+        self.directory._contracts = None
+        resolved = self.directory.resolve_selected("conversation")
+        self.assertEqual(resolved["digest"],
+                         card_snapshot(dict(self.registry.cards[0]), "main")["digest"])
+        self.assertEqual(self.personal.version_reads, 0)
 
     def test_archived_card_id_cannot_select_a_similarly_named_replacement(self):
         old = "a" * 32
@@ -493,6 +565,58 @@ class WorkerUnavailableTests(unittest.TestCase):
             self.directory.resolve_selected("conversation")
             listed = proxy.cores_list()
         self.assertEqual(listed["scopes"]["conversation"]["selected"]["id"], "p-conv-a")
+
+
+class ControlRoomInstallationTests(unittest.TestCase):
+    """The Control Room installation Mercury executes personal turns with."""
+
+    def test_config_reads_the_installation_root_from_the_environment_then_the_file(self):
+        with patch.dict(os.environ, {"MERCURY_CONTROL_ROOM_ROOT": "/env/room"}):
+            self.assertEqual(load_core_config({"control_room_root": "/cfg/room"})["control_room_root"],
+                             "/env/room")
+        with patch.dict(os.environ, {"MERCURY_CONTROL_ROOM_ROOT": ""}):
+            self.assertEqual(load_core_config({"control_room_root": "/cfg/room"})["control_room_root"],
+                             "/cfg/room")
+            self.assertIsNone(load_core_config({})["control_room_root"])
+
+    def test_host_installation_reports_the_entry_point_and_whether_it_exists(self):
+        self.assertEqual(host_installation(None), {"root": None, "host": None, "present": False})
+        self.assertEqual(host_installation({}), {"root": None, "host": None, "present": False})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            host = str(root / "personal" / "host.py")
+            self.assertEqual(host_installation({"control_room_root": str(root)}),
+                             {"root": str(root), "host": host, "present": False})
+            (root / "personal").mkdir()
+            (root / "personal" / "host.py").write_text("", encoding="utf-8")
+            self.assertEqual(host_installation({"control_room_root": str(root)}),
+                             {"root": str(root), "host": host, "present": True})
+
+    def test_summary_names_the_installation_and_flags_a_missing_entry_point(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"MERCURY_CONTROL_ROOM_ROOT": ""}):
+            root = Path(tmp)
+            home = root / "room"
+            (home / "personal").mkdir(parents=True)
+            (home / "personal" / "host.py").write_text("", encoding="utf-8")
+            registry = FakeHost([card("p-conv-a", "Mercury · A")])
+
+            def directory(config, name):
+                return CoreDirectory(config=config, registry=registry, personal=FakeHost([]),
+                                     worker=FakeHost([]),
+                                     store=CoreSelectionStore(root / f"{name}.sqlite3"))
+
+            bound = directory({"control_room_root": str(home)}, "bound")
+            self.assertEqual(bound.summary()["control_room"],
+                             {"root": str(home), "host": str(home / "personal" / "host.py"),
+                              "present": True})
+            self.assertIn("Control Room installation: " + str(home / "personal" / "host.py"),
+                          format_cores(bound.summary()))
+            self.assertIn("missing — configure control_room_root",
+                          format_cores(directory({"control_room_root": str(root / "gone")},
+                                                 "gone").summary()))
+            self.assertNotIn("Control Room installation:",
+                             format_cores(directory({"control_room_root": None}, "unset").summary()))
 
 
 if __name__ == "__main__":

@@ -21,6 +21,10 @@ audit-driven work list and is independent of Control Room's TODO.
       accepted host. Preserve Vesta's identity, data root, registry, pairing and
       authoritative root. Never downgrade the live catalog or repoint the worker workspace
       at the stable source tree.
+      *Artifacts done, cutover pending:* the bind is configurable
+      (`MERCURY_CONTROL_ROOM_ROOT` / config `control_room_root`, `host_installation`,
+      `/cores` line); `deploy/mercury-mycelium.service.in` is the parameterised unit;
+      the cutover procedure is `docs/mercury/CUTOVER.md` §12. Not deployed.
 - [ ] **A4 · Release/storage contract compatibility.** HEAD's `storage.py` requires
       `MERCURY_STORAGE_ROOT`/`MERCURY_STORAGE_PORT` and `/api/version`, which stable's host
       does not serve; `cores.py:card_snapshot` adds a sixth (effort) digest field stable
@@ -30,6 +34,11 @@ audit-driven work list and is independent of Control Room's TODO.
       *Accept:* stable-shaped and newer fixtures, wrong-mind rejection, missing capability,
       default-effort digest agreement, explicit-effort refusal. Never substitute the
       worker's storage status.
+      *Contracts done:* `optional_version()` (404 only), the summary's own version field
+      when `/api/version` is absent, and pre-selection refusal of explicit effort without
+      `effort.policy` — verified against fakes; the live host still refuses
+      `/api/storage/summary` by host policy, and the shared data-transfer consent has no
+      Control Room-side artifact to consume (see §12).
 - [ ] **S1 · Proxy trust boundary.** Signed claims are checked, but legacy no-claim
       requests enter an unscoped path on a loopback listener. Confirm the intended caller
       inventory and require authenticated authority for privileged operations while

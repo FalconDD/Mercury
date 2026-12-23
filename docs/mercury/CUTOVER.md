@@ -236,6 +236,93 @@ is not a deployment prerequisite). 788 units: 784 pending, 4 reviewed.
    `python -B scripts/rollback_to_hermes.py --apply`; verify old Hermes sole
    consumer and Mercury data/archive preserved.
 
+## 12. Vesta personal host bind and release/storage contract compatibility (A3/A4)
+
+**Status:** contracts and deployment artifacts implemented and verified in
+isolation; **no cutover performed**. `mercury-mycelium.service` still runs the
+development `personal/host.py` in `/home/aomukai/Control-Room`. The accepted host
+is `/home/aomukai/Control-Room-stable` (HEAD `985aae6`), which serves every flag
+the live unit passes.
+
+### Accepted host
+
+| Item | Value |
+|---|---|
+| Installation | `/home/aomukai/Control-Room-stable` (`personal/host.py` present) |
+| `/api/version` | **no route** (an authenticated unknown path answers 404); the development host serves it at `personal/host.py:605` |
+| `/api/activation` | no route; the development host serves it at `personal/host.py:610` |
+| `/api/core-registry` | present; `status()` is `{protocol, registries}`, identical to the development host |
+| `/api/storage/summary` | present, but refused (HTTP 500) when the host starts with `--core-registries` — storage status belongs to the authoritative Control Room host |
+| advertised capabilities | none (no `effort.policy`) |
+| core projections | `effort` null; five-field execution digest |
+
+### Mercury's bind
+
+Mercury executes personal-scope turns with the installation named by
+`MERCURY_CONTROL_ROOM_ROOT` (environment) or `control_room_root` (config). It is
+deployment configuration, not a constant: a cutover between checkouts moves the
+dependency by changing this one value. `mercury/cores.py:host_installation`
+resolves it to `<root>/personal/host.py` and reports whether that entry point
+exists; the gateway's `/cores` listing names the installation and flags a stale
+path. With the value unset (the current development binding) no installation line
+is shown. `deploy/mercury-mycelium.service.in` is the parameterised unit: only
+`@CONTROL_ROOM_ROOT@` (and the interpreter/paths it holds) changes; port 8877,
+identity, data root, mycelium root, registry file and pairing do not.
+
+### A4 contract compatibility
+
+| Surface | Accepted-host behaviour | Mercury behaviour |
+|---|---|---|
+| `/api/version` | 404 | `ControlRoomClient.optional_version()` returns None only for a 404 and re-raises every other failure, so an outage is never read as a legacy host |
+| explicit sealed effort | not advertised | `CoreDirectory` refuses an explicit-effort card **before selection** (before any registry preview), naming the missing `effort.policy` capability; a host that advertises other capabilities without it is refused the same way. The refusal is a 409 on `find()` and an exclusion reason in `summary()`/`format_cores` |
+| default (null) effort | five-field digest | a null-effort card needs no advertisement and resolves against the five-field digest without reading `/api/version` |
+| storage projection | 500 when `--core-registries` is set | `storage_status()` reads the summary's own `version` field only when `/api/version` is a 404; it still requires `storage.summary` when capabilities are advertised, still refuses everything else (`_project` validates version, allowlisted fields and typed values), and reports unavailable with the host's own reason — it never substitutes the worker's storage status |
+
+Catalog/schema compatibility (read-only `PRAGMA` plus source comparison): the live
+data-root databases carry only nullable extra columns over the stable declarations;
+`core-presets.sqlite3.presets` already declares `sealed_at` and the partial index
+`presets_active_name_key`, so stable's `_seal_schema` and `_scope_names` both
+early-return; stable writes named-column `INSERT`s. No downgrade hazard was found,
+but compatibility remains a **deployment-time gate**: never downgrade the live
+catalog, and re-check it at cutover.
+
+### Shared data-transfer consent — blocker, not implemented here
+
+The A4 brief also asked for a shared data-transfer (external model) consent. No
+such persistent acknowledgement exists in either Control Room checkout: the only
+persistent consents are `personal/memory_access.py` `core_memory_access(card,
+destination, decision)` (memory lookup results leave the computer) and
+`personal/yolo.py` `nativeAcknowledged` (IDE sandbox). Neither is an external-model
+data-transfer consent. Mercury cannot consume an artifact Control Room does not
+write, and inventing a Mercury-side dialog, registry or auto-grant would put the
+consent where the decision is not made. **Reported as a blocker** pending a Control
+Room-side consent surface; nothing was fabricated.
+
+### Cutover procedure (not executed)
+
+Preserve Vesta's identity, data root, `--mycelium-root`, `--core-registries` file,
+pairing and port (8877) exactly; only the installation root changes.
+
+1. Confirm the accepted checkout: `git -C /home/aomukai/Control-Room-stable rev-parse
+   HEAD` equals the recorded revision, and
+   `test -f /home/aomukai/Control-Room-stable/personal/host.py`.
+2. Re-run the catalog check above against the live data root (read-only `PRAGMA`).
+3. Render `deploy/mercury-mycelium.service.in` into
+   `~/.config/systemd/user/mercury-mycelium.service`, substituting
+   `@CONTROL_ROOM_ROOT@` with `/home/aomukai/Control-Room-stable` and every other
+   placeholder from the live values; diff it against the running unit — only
+   `WorkingDirectory` and the `host.py` path may change.
+4. Set Mercury's bind: add `MERCURY_CONTROL_ROOM_ROOT=/home/aomukai/Control-Room-stable`
+   to the gateway's environment (or `control_room_root` in the gateway config). The
+   gateway unit's own workspace is unchanged.
+5. `systemctl --user daemon-reload`, then restart `mercury-mycelium.service` inside an
+   approved window; verify `http://127.0.0.1:8877/` is 200, the mind identity is
+   unchanged, and Mercury's `/cores` names the bound installation.
+6. Synthetic acceptance on the accepted host: an ACP launch and a recall inspection,
+   then the A4 behaviours above.
+7. Rollback: restore the previous unit file and restart. The data root, catalog,
+   mycelium root, registry file and pairing are untouched by the swap.
+
 ## Remaining limitations
 
 - Production cutover has not been performed; Mercury gateway has not been

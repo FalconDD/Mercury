@@ -86,13 +86,23 @@ def _connection():
 
 
 def _require_capability(client):
-    """Refuse a host that does not advertise the storage-summary capability.
+    """Refuse a host that advertises capabilities without the storage summary.
 
-    A capability is required, never assumed: an older host, or one whose
-    ``capabilities`` omit ``storage.summary``, must fail closed here rather than
-    be trusted to have answered a route it never advertised.
+    A capability is required, never assumed: a host whose ``capabilities`` omit
+    ``storage.summary`` must fail closed here rather than be trusted to have
+    answered a route it never advertised. A host that predates ``/api/version``
+    answers 404 and advertises nothing at all; the summary's own ``version``
+    field is then the contract it does offer, and ``_project`` validates it
+    strictly (version, allowlisted fields, typed values) before any field is
+    used. A failed version read that is not that absence is a refusal, so an
+    outage is never mistaken for a legacy host.
     """
-    payload = client.request("GET", VERSION_PATH)
+    try:
+        payload = client.request("GET", VERSION_PATH)
+    except ControlRoomError as error:
+        if error.status == 404:
+            return
+        raise
     if not isinstance(payload, dict):
         raise _Unavailable("The Control Room version response was unreadable.")
     capabilities = payload.get("capabilities")
