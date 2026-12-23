@@ -47,7 +47,6 @@ resumable review workflow.
 - [CUTOVER.md](CUTOVER.md) — cutover preparation results, FTS investigation, rollback rehearsal, isolation checks and proposed deployment sequence.
 - [DECISIONS.md](DECISIONS.md) — accepted clarifications, Stage A decisions and open decisions for consultation.
 - [IDENTITY.md](IDENTITY.md) — Control Room conversation and turn identity at the tool proxy: headers, signature, config, fail-closed rejections, rollover and ledger limits.
-- [../MERCURY-AUDIT.md](../MERCURY-AUDIT.md) — 23 December implementation and integration audit; its A1/A2 queue and delivery repairs are recorded in [STAGE-C.md](STAGE-C.md).
 
 ## Repository provenance
 

@@ -2,8 +2,9 @@
 
 Development tracking for this repository (`aomukai/Mercury`, private, `main`). It is
 Mercury's own record and is independent of Control Room's STATUS/TODO. The defect
-source of truth is [MERCURY-AUDIT.md](MERCURY-AUDIT.md) (23 December implementation
-and integration audit); the engineering journal is [docs/mercury/](docs/mercury/README.md).
+source of truth is the 23 December implementation and integration audit
+(`MERCURY-AUDIT.md`, not tracked in this repository); the engineering journal is
+[docs/mercury/](docs/mercury/README.md).
 Open work is in [TODO.md](TODO.md).
 
 Recorded 2026-12-24 JST.
@@ -120,6 +121,6 @@ Post-restart checks (future, in an authorized window — recorded, not performed
 Live observations used immutable main-file reads and a read-only copy of the
 main/WAL/shm trio; the original database and its sidecars were never opened for write.
 WAL-mode counts describe the checkpointed state at the time of the copy and the WAL's
-contents as copied. `MERCURY-AUDIT.md` is currently untracked in this repository, so
-references to it resolve only in a working tree that holds the file; its A1/A2 repairs
-are recorded in [docs/mercury/STAGE-C.md](docs/mercury/STAGE-C.md).
+contents as copied. The audit report (`MERCURY-AUDIT.md`) is not tracked in this
+repository; its A1/A2 repairs are recorded in
+[docs/mercury/STAGE-C.md](docs/mercury/STAGE-C.md).

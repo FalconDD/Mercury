@@ -1,8 +1,9 @@
 # Mercury TODO
 
 Open work for this repository (`aomukai/Mercury`), in priority order. Items are the
-defects and gaps of [MERCURY-AUDIT.md](MERCURY-AUDIT.md) (23 December implementation and
-integration audit) with the audit's own acceptance checks. Completed work is in
+defects and gaps of the 23 December implementation and integration audit
+(`MERCURY-AUDIT.md`, not tracked in this repository) with the audit's own acceptance
+checks. Completed work is in
 [STATUS.md](STATUS.md), not here.
 
 Upstream removed its root `TODO.md` in `74fe1e22542` ("all items tracked as issues").
