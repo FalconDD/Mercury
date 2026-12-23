@@ -419,10 +419,10 @@ class LocalStore:
     def claim_queued_delivery(self, thread_key, queue_id=None):
         """Claim one reply delivery for *thread_key*: the named row, or the oldest waiting.
 
-        Mirrors ``ConversationStore.claim_delivery``: a ``delivering`` row is a send a process
-        started; one THIS process still holds is left alone, one a dead process left is returned
-        with ``delivery_ambiguous`` so the caller reconciles it against the adapter's own evidence
-        before re-sending. Attempts beyond the bound settle the row as failed, keeping the reply.
+        A ``delivering`` row is a send a process started; one THIS process still holds is left
+        alone, one a dead process left is returned with ``delivery_ambiguous`` so the caller
+        reconciles it against the adapter's own evidence before re-sending. Attempts beyond the
+        bound settle the row as failed, keeping the reply.
         """
         now = _now()
         with self.lock, self._db() as db:

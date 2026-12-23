@@ -27,7 +27,7 @@ audit-driven work list and is independent of Control Room's TODO.
       checks (hosts, `/cores` installation, Vesta identity, recall plus a labelled
       capture `93497b1f…`, consent code absent, Ninereeds untouched) are in
       [STATUS.md](STATUS.md). *Still open:* the synthetic ACP launch (it starts a
-      native turn) and operator acceptance.
+      native turn). *Operator-accepted 2026-12-24 JST* as Task 2.
 - [ ] **A4 · Release/storage contract compatibility.** HEAD's `storage.py` requires
       `MERCURY_STORAGE_ROOT`/`MERCURY_STORAGE_PORT` and `/api/version`, which stable's host
       does not serve; `cores.py:card_snapshot` adds a sixth (effort) digest field stable
@@ -70,43 +70,47 @@ audit-driven work list and is independent of Control Room's TODO.
 
 ## P1 — settlement, outages, recovery
 
-- [ ] **A5 · Cancellation and stale watchers.** `/cancel` is acknowledged before the host
-      confirms terminal state, and `poll_once` updates by thread alone, so an old poll can
-      settle a newer turn. Keep cancellation pending until the host confirms it, condition
-      updates/delivery/successor changes on the expected turn identity, and keep the thread
-      busy through settlement. `tests/test_mercury_conversation.py:test_cancel_ends_the_recorded_turn`
-      currently encodes the early settlement and must change with this repair.
-      *Accept:* deterministic interleaving of cancel, successor start, delayed old poll and
-      new input.
-- [ ] **A6 · Host-outage handling.** Synchronous host I/O on the event loop with a 420 s
-      client timeout; unbounded one-second retries on errors, missing turns and incomplete
-      chains; a local task can return to chat while host work continues. Move host I/O off
-      the loop with bounded timeouts, distinguish unavailable/missing/terminal states, back
-      off, and reconcile before finalizing.
-      *Accept:* slow host, temporary refusal, persistent missing turn, cyclic successor and
-      eventual recovery with a responsive second channel.
+- [ ] **A5 · Cancellation and stale watchers.** The defect lived in the deleted
+      `mercury/conversation.py` (Task 3): `/cancel` was acknowledged before the host
+      confirmed terminal state, and its `poll_once` updated by thread alone, so an old poll
+      could settle a newer turn. That engine and its
+      `tests/test_mercury_conversation.py:test_cancel_ends_the_recorded_turn` are gone. The
+      surviving local-task path keeps cancellation pending until the host confirms it
+      (`MercuryTaskService.cancel` sets `cancel_requested=1` and finalises through the
+      watcher), so re-verify A5 against `mercury/local_tasks.py` and close it if it holds.
+      *Accept:* deterministic interleaving of cancel, successor start, a delayed settlement
+      and new input on the local-task path.
+- [ ] **A6 · Host-outage handling.** `ControlRoomClient` still carries a synchronous 420 s
+      timeout (`mercury/control_room.py`), the local-task watcher still retries on a
+      one-second `asyncio.sleep` (`mercury/local_tasks.py`), and a local task can return to
+      chat while host work continues. (The "missing turns and incomplete chains" clause was
+      the deleted `mercury/conversation.py`; Task 3.) Move host I/O off the loop with
+      bounded timeouts, distinguish unavailable/missing/terminal states, back off, and
+      reconcile before finalizing.
+      *Accept:* slow host, temporary refusal, persistent missing turn and eventual recovery
+      with a responsive second channel.
 - [ ] **A7 · Restart recovery routing.** `gateway.py:_replay_queued_input` retries only
-      unresolved local queue adapters, `conversation.py:recover` silently skips missing
-      adapters, `local_tasks.py:recover_queued/_run_queued` invokes `MercuryChat.send`
-      directly even with the conversation runtime enabled, and `_drain_queue_when_idle`
-      ignores a pending native conversation. Include unresolved conversation work in
-      adapter-ready recovery and route unstarted inputs through the mode-aware dispatcher
-      with their existing claim IDs; resume accepted turns by identity only.
+      unresolved local queue adapters (the `conversation.py:recover` it used to call is gone
+      with the engine, Task 3), `local_tasks.py:recover_queued/_run_queued` invokes
+      `MercuryChat.send` directly, and `_drain_queue_when_idle` skips a thread whose local
+      task is active. Route unstarted inputs through the dispatcher with their existing
+      claim IDs and resume accepted turns by identity only.
       *Accept:* late adapter connection, mixed queues and a restart during an owed reply,
       asserting ordering and one execution.
 
 ## P1 — mode contract and integration
 
-- [ ] **D1 · Per-turn context.** Ordinary chat reuses `conversationId`, requests rollover
-      and resends prior recall IDs (deliberate as of `5db2b5ee8dd`), so unrelated topics
-      carry context; `control_room.py:worker_memory` ignores its limit and
-      `_select_recall` requests 8 but stops at 16. Use fresh execution context with a
-      bounded selection per chat input while preserving capture and routing identity, keep
-      persistent context for agentic work, and distinguish unavailable search from zero
-      hits.
-      *Accept:* unrelated successive questions, changed recall, unavailable search and
-      uninterrupted agent continuation. Switching to `MercuryChat.send` alone is not
-      sufficient.
+- [x] **D1 · Per-turn context — done (Task 3).** Ordinary chat now runs on Control Room's
+      simple-chat path: a fresh execution context per turn, a bounded per-input recall
+      (`worker_memory` caps the host page to the caller's `limit`; `proxy.worker_memory_read`
+      clamps 1..12 and returns `{"error": …}` for an unavailable search against a `count: 0`
+      for zero hits), capture preserved and routing identity unchanged; persistent context
+      stays for agentic work. The Mercury-side engine that reused `conversationId`,
+      requested rollover and resurfaced prior recall ids is deleted, not switchable.
+      *Accept:* covered by `tests/test_mercury_stateless_chat.py` (no cross-turn context,
+      stable UID, a changed preference changes nothing, an active local task still owns the
+      thread) and the focused suites; switching to `MercuryChat.send` alone was not
+      sufficient — the competing engine is gone.
       *Outstanding issue (2026-12-24, operator Discord test).* A thread whose stored
       conversation predates a change to its card's memory-access decision fails every turn
       with `Start a new conversation after changing identity, model settings or memory
@@ -121,42 +125,55 @@ audit-driven work list and is independent of Control Room's TODO.
       inference and no capture runs. Same-card conversations created after the grant store
       the new route and still start, and the memory element in the route key predates all of
       them (`git log -S memoryDestination` → only `c3dfa97`, 2026-12-06): stored state, not a
-      code regression. A fresh execution context per chat input (this task) avoids the stale
-      conversation; an explicit rebind or reset of the affected thread is the operator's
-      decision. Full evidence and cause are in [STATUS.md](STATUS.md).
+      code regression. A fresh execution context per chat input (this task, now done) means
+      the stale conversation is never resumed, so the thread starts working again; an
+      explicit rebind or reset of the affected thread remains the operator's decision if a
+      native (agentic) turn is wanted on it. Full evidence and cause are in
+      [STATUS.md](STATUS.md).
 - [ ] **D2 · One lifecycle owner.** The local-task handoff in
-      `gateway.py:handle_mercury_event`, the conversation watcher, and
-      `_chat_command`/`_local_task_command` disagree about the active session and command
-      coverage (Ripcord rejected during a native conversation, `/skill` routed to the older
-      handler). Route status, steering, decisions, Ripcord, cancellation, skill invocation
-      and recovery to the owning session.
+      `gateway.py:handle_mercury_event` and `_chat_command`/`_local_task_command` disagree
+      about the active session and command coverage (`/skill` routed to the older handler;
+      the conversation watcher and the native conversation it owned are gone with the
+      engine, Task 3). Route status, steering, decisions, Ripcord, cancellation, skill
+      invocation and recovery to the owning session.
       *Accept:* chat → accepted agent task → rollover → checkpoint → steer or cancel →
       chat, plus delegation completion and a refusal that stays in chat, asserting core and
       identity at each step.
-- [ ] **A4 settings projection and A8 attachments.** Restore honest storage visibility once
-      the contract comparison above is done, and forward supported attachments through the
-      selected host contract and queue — or explicitly report unsupported input before
-      starting (`gateway.py:_conversation_turn` currently passes text and message ID only).
-      *Accept:* text plus file, file only, oversize, and queued replay with synthetic files.
+- [ ] **A4 settings projection.** Restore honest storage visibility once the contract
+      comparison above is done (`/api/storage/summary` is still refused by host policy).
+      *Accept:* stable-shaped and newer fixtures project the host's real storage status;
+      never substitute the worker's storage status.
+- [x] **A8 · Attachments — done (Task 3).** Ordinary chat forwards the message's attachments
+      through the selected host contract: `MercuryChat.send` passes `files` to the host
+      simple-chat with `remember=True` under the stable UID, and the host reports a withheld
+      image as `attachmentNotice`. The deleted `gateway.py:_conversation_turn` passed text
+      and message ID only. *Accept:* attachments forwarded per turn, covered by
+      `tests/test_mercury_stateless_chat.py`; the host's own attachment handling covers the
+      file-only and withheld-image cases, and a live oversize/queued-replay check is the
+      operator's.
 - [ ] **S2 · Stale dispatch status.** `proxy.py:_refresh_ide_dispatch/dispatch_status_text`
       reads recent registry records; one checkpointed running dispatch had no terminal
       observation. Show unknown/stale contact when warranted and reconcile by the original
       dispatch and successor IDs.
       *Accept:* compare current read-only registry metadata with host terminal evidence
       after approval. Never redispatch to check.
-- [ ] **S4 · Capture failures after an answer.** `poll_once` consults
-      `terminal_outcome.for_turn` only for empty answers, while the host exposes asynchronous
-      `memoryProcessing`. Surface confirmed capture/processing failures separately from
-      pending work.
+- [ ] **S4 · Capture failures after an answer.** The chat path surfaces only an empty answer
+      or a `memoryWarning` (`terminal_outcome.for_chat`; `for_turn` is gone with the engine,
+      Task 3), while the host exposes asynchronous `memoryProcessing`. Surface confirmed
+      capture/processing failures separately from pending work.
       *Accept:* answer plus failed capture, delayed processing failure, successful capture;
       check whether an existing notification already covers each case.
-- [ ] **S5 · Reply destination metadata.** `conversation.py:_send` and `local_tasks.py:_send`
-      omit thread metadata although the Discord adapter honors metadata first.
+- [ ] **S5 · Reply destination metadata.** `local_tasks.py:_send` passes only
+      `metadata={'notify': True}` and omits thread metadata although the Discord adapter
+      honors metadata first. (The `conversation.py:_send` half is gone with the engine,
+      Task 3.)
       *Accept:* DM, channel, forum thread and reconstructed restart sources with adapter
       fixtures.
-- [ ] **S3 · Retained state (measure first).** Abandoned receipts, the turn cache TTL and one
-      launch lock per thread. Bound or expire abandoned entries without evicting in-flight
-      work, only if measurement shows retention.
+- [ ] **S3 · Retained state (measure first).** Abandoned receipts (the proxy's
+      continuation/dispatch rows and the notifier's acceptance rows). The deleted
+      `mercury/conversation.py`'s turn-cache TTL and per-thread launch lock are gone with the
+      engine (Task 3). Bound or expire abandoned entries without evicting in-flight work,
+      only if measurement shows retention.
       *Accept:* retained counts after synthetic abandoned calls and thread churn.
 
 ## Deployment tasks (authorized windows only)
@@ -177,8 +194,13 @@ audit-driven work list and is independent of Control Room's TODO.
       `/home/aomukai/Control-Room-stable`, gateway bound via
       `MERCURY_CONTROL_ROOM_ROOT`, backups at
       `/home/aomukai/.local/share/mercury/backups/pre-task2-deploy-20261224-025818`,
-      six live checks passed. Not pushed; operator acceptance pending. Evidence:
+      six live checks passed. Not pushed. Operator-accepted 2026-12-24 JST. Evidence:
       [STATUS.md](STATUS.md).
+- [ ] **Task 3 (D1/A8) committed, not deployed** 2026-12-24 JST — ordinary chat is stateless
+      and the native-continuation engine is deleted. The `90-conversation-runtime.conf` line
+      is now inert and the old D1 thread needs no reset. Deploy in an authorized window
+      (backup, gateway restart, health check, one ordinary Discord turn). Not pushed.
+      Evidence and procedure: [STATUS.md](STATUS.md).
 - [ ] Restart twice and confirm a queued input executes exactly once across both boots.
 - [ ] After authorization: one controlled live check of Discord delivery with a synthetic
       send — transport down leaves the reply owed, transport back delivers the STORED reply;

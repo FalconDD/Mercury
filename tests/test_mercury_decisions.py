@@ -27,7 +27,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from mercury import notify, proxy
-from mercury.control_room import ControlRoomError
+from mercury.control_room import ControlRoomClient, ControlRoomError
 from mercury.dispatch_events import LIFECYCLE_KINDS
 
 GRANTED = [{"id": proxy.WORKER_WORKSPACE, "name": "mercury"}]
@@ -751,6 +751,37 @@ class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
             # acceptance receipt stands regardless of how the pause ended.
             self.assertEqual(self._notices(adapter), [])
             self.assertEqual(len(adapter.sent), 2)
+
+
+class NativeDecideBodyTests(unittest.TestCase):
+    """The decide body carries ``approval`` only when the caller names a source, so a legacy host
+    that rejects the unknown field still accepts the operator's own manual decision."""
+
+    def _client(self):
+        captured = []
+        client = ControlRoomClient(Path("/nonexistent"))
+        client.request = lambda method, path, body=None, timeout=None: (
+            captured.append((method, path, body)) or {"status": "answered"})
+        return client, captured
+
+    def test_a_manual_decision_omits_the_approval_field(self):
+        client, captured = self._client()
+
+        client.native_decide("mind-1", "s1", "r1", "approve")
+
+        method, path, body = captured[-1]
+        self.assertEqual(method, "POST")
+        self.assertTrue(path.endswith("/api/mycelia/mind-1/native/s1/decide"))
+        self.assertEqual(body, {"requestId": "r1", "decision": "approve"})
+        self.assertNotIn("approval", body)
+
+    def test_an_automatic_decision_names_the_approval_source(self):
+        client, captured = self._client()
+
+        client.native_decide("mind-1", "s1", "r1", "decline", approval="auto")
+
+        self.assertEqual(captured[-1][2], {"requestId": "r1", "decision": "decline",
+                                           "approval": "auto"})
 
 
 if __name__ == "__main__":

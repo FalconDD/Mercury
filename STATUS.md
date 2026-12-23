@@ -15,9 +15,10 @@ Recorded 2026-12-24 JST.
 |---|---|
 | Branch | `main` |
 | Repair commit | `2480dcac06f` — queue replay and delivery acknowledgement (see below) |
-| Acceptance | Task 1 (A1/A2) accepted and deployed 2026-12-24 JST — operator Discord test, `local_task_queue id=84`, one send; the pre-existing conversation error that reply surfaced is tracked in [TODO.md](TODO.md) (D1) |
+| Task 3 commit | this commit — ordinary chat is stateless and the native-continuation engine is deleted (D1/A8; see below). Committed, **not deployed** |
+| Acceptance | Task 1 (A1/A2) accepted and deployed 2026-12-24 JST — operator Discord test, `local_task_queue id=84`, one send; the pre-existing conversation error that reply surfaced is tracked in [TODO.md](TODO.md) (D1). Task 2 (A3/A4) accepted by the operator 2026-12-24 JST; deployment evidence below |
 | Tracking record | this commit — `STATUS.md` and [TODO.md](TODO.md) |
-| Remote | not pushed; local `origin/main` is 13 commits behind `main` at the tracking commit |
+| Remote | not pushed; local `origin/main` is 20 commits behind `main` at this tracking commit |
 | Runtime tree | `/home/aomukai/mercury` — the gateway unit's `WorkingDirectory` and `PYTHONPATH` point at exactly this checkout |
 
 ## Audit repairs A1 and A2 — done, verified
@@ -250,11 +251,103 @@ default `Qwen・Local` is byte-identical to the live registry card `cd5577…` n
 | Deployment: consent code removed | no `memory_access_check`, `_allow_memory` or `memory-access` in `mercury/` or `scripts/`; `git show --stat c40cb937b22` = `control_room.py` −3, `setup_stage_b.py` −44 |
 | Deployment: Ninereeds untouched | `/mnt/data/mycelium/ninereeds/ninereeds` manifest id `2369150e…`, identity "Ninereeds"; `control-room.service` still MainPID 1363626 from 02:38:20 with `--mycelium-root /mnt/data/mycelium/ninereeds`; `http://127.0.0.1:8765/` 200 |
 
+## Task 3 (D1/A8) — ordinary chat is stateless; the native-continuation engine is deleted, 2026-12-24 JST
+
+Target: every ordinary conversational turn starts from a fresh model context. D1 asks
+for a fresh execution context with a bounded per-input recall while preserving capture
+and routing identity; the A8 attachment half asks that supported attachments be
+forwarded. The repair reuses Control Room's own simple-chat path — the one the
+deployed stable host serves — and **deletes** Mercury's competing native-continuation
+engine rather than leaving it switchable.
+
+### Design evidence (Control-Room-stable `e9ed537`, the deployed host)
+
+| Claim | Evidence |
+|---|---|
+| An ordinary turn starts fresh | `personal/simple_chat.py:1054` — `native = remember and self.conversations is not None and bool(self.library.personal_ai())`; the native branch resets `summary, recent = "", []` and replays no prior turn. Continuity is offered only as a session note plus selective recall ids (`_continuation_uid` for a `conversationUid`-keyed turn, `_continuation` otherwise) |
+| The exchange is still captured | `personal/simple_chat.py:1229` — `_record_memory(...) if remember` records the exchange into the shared Conversations store (queued to memory processing); a capture failure never breaks the reply and is reported as `memoryWarning` |
+| That branch is live | `personal/host.py:1576` — `SimpleChat(..., conversations=server.conversations, ...)` |
+| The D1 refusal cannot fire on this path | the text "Start a new conversation after changing identity, model settings or memory access." exists only at `personal/native_runtime.py:1147`, on the native conversation path; simple-chat never raises it, so the stale stored conversation of the 2026-12-24 thread no longer blocks an ordinary turn |
+| The conversation identity stays stable | the host returns `conversationUid` for a `conversationUid`-keyed turn and derives the Conversations chat id from the card (`_card_chat_id`), so the memory chat identity is stable across turns even though the model context is not |
+
+### Change (Mercury)
+
+Ordinary chat always dispatches through `handle_mercury_event` → `MercuryChat.send`,
+which posts to the host simple-chat with `remember=True`, the thread's stable
+conversation UID (`conversation_id`/`conversation_uid`) and the message's attachments
+(`files`). The Mercury-side engine that resumed one model context across turns is
+deleted.
+
+| Change | File |
+|---|---|
+| Ordinary chat always reaches `handle_mercury_event`; `CONVERSATION_RUNTIME_ENV`, `_conversation_runtime_enabled`, `_conversation_service`, `_conversation_turn`, `_yolo_command` and every `ConversationService` branch removed; `_replay_queued_input` no longer recovers a conversation service; the available-command text lists only `/status,/cancel,/steer,/approve,/deny,/ripcord,/core,/cores,/skills,/skill` | `mercury/gateway.py` |
+| The native-continuation engine, its approval view and its YOLO mode deleted | `mercury/conversation.py`, `mercury/buttons.py`, `mercury/yolo.py`, `plugins/platforms/discord/adapter_conversation_approval_view.py` |
+| Conversation-approval view wiring removed | `plugins/platforms/discord/adapter.py` |
+| `answer`, `grant` and `yolo` command specs removed; `cancel` description reworded | `mercury/commands.py` |
+| `for_turn` and its answer/status vocabulary deleted; the classifier is `classify(answer, status, memory_failed, message)` with `for_chat`/`for_error` | `mercury/terminal_outcome.py` |
+| `worker_memory` caps the host's page to `limit` (the host ignores the bound) | `mercury/control_room.py` |
+| `worker_memory_read` normalises `limit` to 1..12 then forwards it | `mercury/proxy.py` |
+| `claim_queued_delivery` docstring | `mercury/local_tasks.py` |
+
+Deleted tests: `tests/test_mercury_conversation.py`, `tests/test_mercury_yolo.py`,
+`tests/gateway/test_discord_conversation_approval_card.py`. Rewritten/trimmed:
+`tests/test_mercury_terminal_outcome.py`, `tests/test_mercury_cores.py`,
+`tests/test_mercury_decisions.py` (the `native_decide` body-shape tests moved in from
+the deleted YOLO file), `tests/test_mercury_commands.py`,
+`tests/test_mercury_proxy_identity.py`. New: `tests/test_mercury_stateless_chat.py`.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Named Mercury suites, run A: `test_mercury_commands`, `test_mercury_terminal_outcome`, `test_mercury_stateless_chat`, `test_mercury_cores`, `test_mercury_decisions`, `test_mercury_proxy_identity` | 130 tests OK (118.5 s) |
+| Named Mercury suites, run B: `test_mercury_stage_c`, `test_mercury_notifications`, `test_mercury_lifecycle`, `test_mercury_continuation`, `test_mercury_steering`, `test_mercury_dispatches`, `test_mercury_storage`, `test_mercury_control_room`, `tests/gateway/test_mercury_busy_queue.py` | 214 tests OK (167.8 s) |
+| The 15 named modules together | 344 tests OK |
+| `py_compile` / import of every changed module | Covered by the suites: every changed module is imported (and thus compiled) during collection |
+| No deleted engine remains reachable | no `mercury.conversation` / `mercury.yolo` / `mercury.buttons` import, no `ConversationService`, `for_turn`, `_conversation_turn`, `_yolo_command` or `adapter_conversation_approval_view` reference anywhere in `mercury/`, `plugins/`, `scripts/` or `tests/`; the new test asserts the module's absence and the flag constant's absence |
+| No conversation-runtime flag remains | no `MERCURY_CONVERSATION_RUNTIME` or `conversation_runtime` reference in `mercury/` (or in Control-Room-stable's `personal/`) |
+
+New coverage in `tests/test_mercury_stateless_chat.py`: an ordinary turn reaches
+`handle_mercury_event` whatever `MERCURY_CONVERSATION_RUNTIME` says; the flag constant
+and the `mercury.conversation` module are absent; a turn carries attachments,
+`remember=True` and a stable UID with no cross-turn session/turn/reminder field; a
+changed legacy preset preference changes neither the UID nor the selected card; an
+active local task still queues the message; a queued message is claimed and settled
+exactly once; `worker_memory` caps to `limit`; `proxy.worker_memory_read` clamps 1..12
+and forwards.
+
+Note: one earlier attempt at run B reported a single error — a `shutil.rmtree`
+"Directory not empty" race in a Hermes scratch dir during teardown, unrelated to the
+change; the same 15 modules re-ran clean (run B above).
+
+### Deployment procedure (authorized window; not yet performed)
+
+Task 3 is committed only. To deploy it in an authorized window:
+
+1. Back up `mercury.sqlite3` with its `-wal`/`-shm` under
+   `~/.local/share/mercury/backups/`.
+2. Restart `mercury-gateway.service` so the new tree is imported.
+3. Confirm the dashboard health endpoint and that an ordinary Discord message is
+   answered (a fresh context per turn; the reply footer still attributes the card).
+
+Two points the operator needs:
+
+- The drop-in `90-conversation-runtime.conf` still sets `MERCURY_CONVERSATION_RUNTIME=1`.
+  That line is now **inert**: no Mercury code reads it (and neither does the
+  Control-Room-stable host), so it can be left in place or removed at leisure; it
+  changes nothing either way.
+- The **old D1 thread needs no reset or rebind.** The D1 failure came from resuming a
+  stored conversation whose route no longer matched; with a fresh context per ordinary
+  turn that stored conversation is never resumed, so the affected thread
+  (`discord|1467485080782897328||101349242613805056`) starts working again on its own.
+  An explicit rebind remains the operator's call if a *native* (agentic) turn is wanted
+  on that thread.
+
 ## Limits
 
-A1/A2 do not repair A3–A8, S1–S5 or D1–D2. A3's cutover is deployed but not yet
-accepted: the ACP-launch leg of its acceptance and the operator acceptance remain
-outstanding. A4's live-host parts remain partly open — the host is repointed, but
+A1/A2 do not repair A3–A8, S1–S5 or D1–D2. A3's cutover is deployed and
+operator-accepted 2026-12-24 JST; the synthetic ACP-launch leg of its acceptance
+remains outstanding. A4's live-host parts remain partly open — the host is repointed, but
 `/api/storage/summary` is still refused by host policy; see [TODO.md](TODO.md). The audit report
 (`MERCURY-AUDIT.md`) is not tracked in this repository; its A1/A2 repairs are
 recorded in [docs/mercury/STAGE-C.md](docs/mercury/STAGE-C.md).

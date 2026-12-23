@@ -5,9 +5,10 @@ side — `mercury/identity.py` verifies and admits host-issued identity, and
 `mercury/proxy.py` wires it into the request path — with the signing and
 rejection shapes taken from the Control Room tool-proxy identity contract
 (`/home/aomukai/Control-Room/docs/architecture/MERCURY-TOOL-PROXY-IDENTITY-CONTRACT.md`).
-Control Room issues a claim only for conversation-profile turns, and only when
-conversation runtime is enabled; a request that carries no claim keeps the
-established simple-chat route unchanged.** See [STAGE-B.md](STAGE-B.md) for
+Control Room presents a signed identity for the turns it routes through the proxy —
+the conversation-profile bridge, and, for a registry-backed local endpoint, the host's
+simple-chat path; a request that carries no claim keeps the established direct route
+unchanged.** See [STAGE-B.md](STAGE-B.md) for
 the proxy this identity guards.
 
 ## Why the identity exists
@@ -113,12 +114,16 @@ bridge refuses further requests, so replay after close does not succeed.
 
 ## Activation and rollback
 
-Control Room builds the bridge, and so presents a claim, only for
-conversation-profile turns when conversation runtime is enabled
-(`MERCURY_CONVERSATION_RUNTIME`). The proxy verifies a claim whenever one is
-presented, regardless of that setting; with runtime off nothing presents one
-and the established simple-chat path is unchanged. Turning it off is the
-rollback.
+Control Room builds the bridge, and so presents a capability-backed claim, for every
+conversation-profile turn whose card has an endpoint bearer; a card with no bearer has
+no shared secret to sign with and keeps its direct route. The proxy verifies a claim
+whenever one is presented. Mercury has no conversation-runtime switch: the
+`MERCURY_CONVERSATION_RUNTIME` flag this section used to describe is gone — no Mercury
+code reads it, and Control Room's bridge does not consult it — so a gateway drop-in
+that still sets it is inert. Ordinary chat runs on the host's simple-chat path, which
+signs the same headers for a turn it routes to a registry-backed local endpoint.
+Rollback is Control Room-side: stop routing conversation-profile turns through the
+bridge and no claim is presented; the direct route is unchanged.
 
 ## Fail-closed rejection table
 

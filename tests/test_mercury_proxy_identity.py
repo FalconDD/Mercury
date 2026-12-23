@@ -16,10 +16,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from mercury import core_routes, identity, notify, proxy
-from tests.test_mercury_conversation import Adapter, Runner, make_service, source
 from tests.test_mercury_proxy import (ScriptedProvider, _ProxyStackTestCase, MODEL, _call, _final,
                                       _tool_calls)
 
@@ -648,16 +648,51 @@ class RecipientRoutingTest(unittest.TestCase):
             ["d-legacy"])
 
 
+class _RecordingAdapter:
+    """A recording outbound adapter: no conversation, no turn, just a send."""
+
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None, **kwargs):
+        self.sent.append((chat_id, content))
+        return SimpleNamespace(success=True, message_id="sent", error=None)
+
+
+class _DeliveryRunner:
+    def __init__(self, adapter):
+        self.adapter = adapter
+
+    def _delivery_adapter_for(self, source):
+        return self.adapter
+
+
 class ConversationTurnBindingTest(_IdentityStackTestCase):
-    """One registry, both real halves: the proxy stamps admitted rows, the turn binds them.
+    """One registry, both real halves: the proxy stamps admitted rows, the chat turn binds them.
 
     The model's tool calls run in the proxy process, which records each notify request and
-    dispatch origin under the request's verified identity; the host conversation turn alone holds
-    the thread key and the verified inbound origin, so it binds those rows by the admitted
-    conversation. Nothing here patches Mercury's own binding code.
+    dispatch origin under the request's verified identity; the host chat turn alone holds the
+    thread key and the verified inbound origin, so it binds those rows by the admitted
+    conversation. Nothing here patches Mercury's own binding code: the turn calls the same
+    ``notify`` entry points ``gateway.handle_mercury_event`` does.
     """
 
     QUESTION = "tell me when the audit is done"
+    ORIGIN = {"platform": "discord", "chat_id": "chan-1", "thread_id": None, "scope_id": None,
+              "user_id": "u-1", "profile": None}
+
+    async def _bind_turn(self, adapter, conversation_id=CONVERSATION):
+        """Bind the admitted rows exactly as the host chat turn does, off the same live API."""
+        notifier = notify.MercuryNotifier(interval=0.01, startup_delay=0)
+        runner = _DeliveryRunner(adapter)
+        bound = notify.bind_dispatch_origins("thread", self.ORIGIN, question=self.QUESTION,
+                                             conversation_id=conversation_id)
+        await notifier.deliver_receipts(runner, bound)
+        await notifier.bind_requests(
+            runner, question=self.QUESTION, thread_key="thread", origin=self.ORIGIN,
+            conversation_uid=conversation_id,
+            requests=notify.claim_notify_requests(self.QUESTION, conversation_id))
+        return bound
 
     def _admitted_turn(self, content=None):
         """One signed HTTP turn whose model starts a dispatch and asks to be notified of it."""
@@ -694,11 +729,8 @@ class ConversationTurnBindingTest(_IdentityStackTestCase):
         self.assertEqual(self.registry.pending_notify_requests(self.QUESTION), [])
         self.assertEqual(self.registry.pending_origin_requests(self.QUESTION), [])
 
-        # The host conversation turn owns the admitted conversation; it binds the rows by it.
-        service, _host, _config = make_service(self, start_response={
-            "sessionId": "t1", "turnId": "t1", "conversationId": CONVERSATION})
-        service.start_turn("thread", self.QUESTION)
-        asyncio.run(service.poll_once(Runner(Adapter()), source(), "thread"))
+        # The host chat turn owns the admitted conversation; it binds the rows by it.
+        asyncio.run(self._bind_turn(_RecordingAdapter()))
 
         self.assertEqual(self.registry.identity_notify_requests(CONVERSATION), [])
         self.assertEqual(self.registry.identity_origin_requests(CONVERSATION), [])
@@ -723,18 +755,15 @@ class ConversationTurnBindingTest(_IdentityStackTestCase):
         self.assertEqual(len(origin_rows), 1)
         started = origin_rows[0]["dispatch_id"]
 
-        service, _host, _config = make_service(self, start_response={
-            "sessionId": "t1", "turnId": "t1", "conversationId": CONVERSATION})
-        adapter = Adapter()
-        service.start_turn("thread", self.QUESTION)
-        asyncio.run(service.poll_once(Runner(adapter), source(), "thread"))
+        adapter = _RecordingAdapter()
+        asyncio.run(self._bind_turn(adapter))
 
         self.assertEqual(self.registry.identity_notify_requests(CONVERSATION), [])
         self.assertEqual(self.registry.identity_origin_requests(CONVERSATION), [])
         self.assertEqual([w["dispatch_id"] for w in self.registry.pending_watches()], [seed])
         self.assertEqual([t["dispatch_id"] for t in self.registry.pending_decision_targets()],
                          [started])
-        receipts = [text for _chat, text, _reply in adapter.sent if "was accepted and started" in text]
+        receipts = [text for _chat, text in adapter.sent if "was accepted and started" in text]
         self.assertEqual(len(receipts), 1)
         self.assertIn(started, receipts[0])
 

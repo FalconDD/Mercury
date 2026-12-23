@@ -7,7 +7,6 @@ from unittest.mock import patch
 
 from mercury import gateway, proxy
 from mercury.control_room import ControlRoomError, turn_core_fields
-from mercury.conversation import ConversationService
 from mercury.cores import (
     CoreDirectory,
     CoreSelectionStore,
@@ -295,42 +294,6 @@ class CoreDirectoryTests(unittest.TestCase):
         self.assertIn("Worker Control Room: unavailable", format_cores(summary))
 
 
-class ConversationTurnBindingTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.store = CoreSelectionStore(Path(self.tmp.name) / "state.sqlite3")
-        self.registry = FakeHost([card("p-conv-a", "Mercury · A", model="m-a")])
-        self.directory = CoreDirectory(
-            registry=self.registry, personal=FakeHost([]), worker=FakeHost([]), store=self.store)
-        self.directory.select("conversation", "p-conv-a")
-        self.client = StubClient()
-        self.service = ConversationService(
-            config={"personal_root": self.tmp.name, "personal_port": 1,
-                    "state_db": str(Path(self.tmp.name) / "conversations.sqlite3")},
-            client=self.client, cores=self.directory)
-
-    def test_start_turn_binds_the_registry_definition_and_records_it(self):
-        row = self.service.start_turn("discord|chat|t|u", "hello")
-        method, path, body = self.client.starts[-1]
-        self.assertEqual((method, path), ("POST", "/api/mycelia/mind-1/native/start"))
-        self.assertEqual(body["coreRegistry"], "main")
-        expected = card_snapshot(card("p-conv-a", "Mercury · A", model="m-a"), "main")
-        self.assertEqual(body["coreDigest"], expected["digest"])
-        self.assertEqual(body["coreSnapshot"], {k: expected[k] for k in (
-            "id", "name", "endpoint", "model", "cli", "internet", "provider", "runtimeId", "effort")})
-        self.assertEqual(json.loads(row["core_snapshot"]), body["coreSnapshot"])
-
-    def test_explicit_effort_survives_turn_record_and_mind_stays_personal(self):
-        self.registry.cards[0]["effort"] = "high"
-        self.directory.select("conversation", "p-conv-a")
-        row = self.service.start_turn("discord|chat|t|u", "hello")
-        _, path, body = self.client.starts[-1]
-        self.assertEqual(path, "/api/mycelia/mind-1/native/start")
-        self.assertEqual(body["coreSnapshot"]["effort"], "high")
-        self.assertEqual(json.loads(row["core_snapshot"])["effort"], "high")
-
-
 class LocalTaskBindingTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -425,121 +388,6 @@ class ConversationMappingTests(unittest.TestCase):
             self.assertEqual(calls[0][6]["digest"],
                              card_snapshot(card("core-a", "Core A", endpoint="p1", model="ma"),
                                            "main")["digest"])
-
-
-class CardHost:
-    """A personal host that keeps each card's conversations, as Control Room does.
-
-    A card's runtime database holds only the conversations that card started, so a
-    start naming a conversation its card never started is refused with the host's
-    own error — the failure this regression pins.
-    """
-
-    def __init__(self):
-        self.starts = []
-        self.conversations = {}
-        self.grants = {}
-        self.memories = []
-        self.memory_calls = []
-
-    def personal_ai(self):
-        return {"id": "mind-1", "name": "Hermes"}
-
-    def worker_memory(self, mind_id, query="", *, limit=6):
-        self.memory_calls.append(query)
-        return {"memories": [{"id": memory} for memory in self.memories]}
-
-    def request(self, method, path, body=None, *, timeout=None):
-        if path.endswith("/native/start"):
-            self.starts.append(body)
-            card_id, conversation_id = body["presetId"], body.get("conversationId")
-            known = self.conversations.get(card_id)
-            if conversation_id is not None and conversation_id != known:
-                raise ControlRoomError(400, "Unknown conversation for this Mycelium and workspace.")
-            conversation_id = conversation_id or f"conv-{card_id}"
-            self.conversations[card_id] = conversation_id
-            return {"conversationId": conversation_id, "sessionId": f"sess-{len(self.starts)}",
-                    "turnId": f"turn-{len(self.starts)}"}
-        if path.endswith("/grant"):
-            conversation_id = path.split("/native/")[1].split("/")[0]
-            if method == "GET":
-                grant = self.grants.get(conversation_id)
-                return {"grant": grant} if grant else {}
-            if method == "POST":
-                grant = {"workspaceId": body["workspaceId"], "mode": body["mode"]}
-                self.grants[conversation_id] = grant
-                return {"grant": grant}
-        raise AssertionError(f"unexpected personal request {method} {path}")
-
-
-class ConversationCardIsolationTests(unittest.TestCase):
-    """A card's conversation is that card's own.
-
-    Control Room resolves a conversation inside the runtime database of the card the
-    turn names, so a conversation started under one card does not exist under another
-    and replaying its id into a newly selected card is refused there. The turn row is
-    per thread and names only the card that last ran, so the per-card map is what a
-    switch back to a card resumes.
-    """
-
-    THREAD = "discord|chat|t|u"
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        root = Path(self.tmp.name)
-        self.dispatches = proxy.Dispatches(root / "dispatches.sqlite3")
-        self.store = CoreSelectionStore(root / "state.sqlite3")
-        self.registry = FakeHost([card("p-conv-a", "Mercury · A", endpoint="p1", model="m-a"),
-                                  card("p-conv-b", "Mercury · B", endpoint="p1", model="m-b")])
-        self.directory = CoreDirectory(registry=self.registry, personal=FakeHost([]),
-                                       worker=FakeHost([]), store=self.store)
-        self.directory.select("conversation", "p-conv-a")
-        self.host = CardHost()
-        self.service = ConversationService(
-            config={"personal_root": self.tmp.name, "personal_port": 1,
-                    "state_db": str(root / "conversations.sqlite3")},
-            client=self.host, cores=self.directory, dispatches=self.dispatches)
-
-    def test_a_previously_unused_card_starts_its_own_conversation(self):
-        recall_a, recall_b = "a" * 32, "b" * 32
-        self.host.memories = [recall_a]
-        first = self.service.start_turn(self.THREAD, "hello")
-        self.assertNotIn("conversationId", self.host.starts[-1])
-        self.assertEqual(first["conversation_id"], "conv-p-conv-a")
-        self.assertEqual(self.dispatches.conversation_for(self.THREAD, "p-conv-a"), "conv-p-conv-a")
-        self.assertEqual(self.service.command("grant", "ws-a write", self.THREAD),
-                         "Conversation workspace ws-a granted (write).")
-
-        # Card B has never run in this thread: its first turn starts B's own
-        # conversation and carries neither A's conversation, grant nor recall.
-        self.host.memories = [recall_b]
-        self.directory.select("conversation", "p-conv-b")
-        second = self.service.start_turn(self.THREAD, "next")
-
-        body = self.host.starts[-1]
-        self.assertNotIn("conversationId", body)
-        self.assertIsNone(body["workspaceId"])
-        self.assertEqual(body["recallIds"], [recall_b])
-        self.assertEqual(body["presetId"], "p-conv-b")
-        self.assertEqual(second["conversation_id"], "conv-p-conv-b")
-        self.assertEqual(second["core_id"], "p-conv-b")
-        self.assertIsNone(second["grant_workspace"])
-        self.assertEqual(self.dispatches.conversation_for(self.THREAD, "p-conv-b"), "conv-p-conv-b")
-
-        # Back on card A: its own conversation resumes, with the execution grant the
-        # host still holds for it; card B's binding stays for the next switch.
-        self.directory.select("conversation", "p-conv-a")
-        third = self.service.start_turn(self.THREAD, "back")
-
-        body = self.host.starts[-1]
-        self.assertEqual(body["conversationId"], "conv-p-conv-a")
-        self.assertEqual(body["workspaceId"], "ws-a")
-        self.assertEqual(body["presetId"], "p-conv-a")
-        self.assertEqual(third["conversation_id"], "conv-p-conv-a")
-        self.assertEqual(self.dispatches.conversation_for(self.THREAD, "p-conv-b"), "conv-p-conv-b")
-        # A recall selection belongs to its conversation: each card selected its own.
-        self.assertEqual(len(self.host.memory_calls), 3)
 
 
 class WorkerUnavailableTests(unittest.TestCase):

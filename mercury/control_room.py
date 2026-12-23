@@ -378,8 +378,8 @@ class ControlRoomClient:
         pending rather than answering it twice. ``approval`` names who answered: omit it for the
         operator's own authenticated decision — the host's ``"operator"`` default, which a host
         that predates the field still accepts, so an existing client is unchanged — or pass
-        ``"auto"`` for the operator-scoped YOLO window acting on its own. The host refuses
-        ``"auto"`` for any request it did not mark auto-approvable.
+        ``"auto"`` for a host-side auto-approval acting on its own. The host refuses ``"auto"``
+        for any request it did not mark auto-approvable.
         """
         body = {"requestId": str(request_id), "decision": str(decision)}
         if approval is not None:
@@ -388,12 +388,20 @@ class ControlRoomClient:
             "POST", f"/api/mycelia/{mind_id}/native/{session_id}/decide", body, timeout=timeout)
 
     def worker_memory(self, mind_id: str, query: str = "", *, limit: int = 6):
+        """Read the worker's memories, capped to ``limit``.
+
+        The host ignores the bound and returns its own page, so Mercury caps the
+        list here: a caller's limit is honoured whatever the host does.
+        """
         from urllib.parse import quote
-        return self.request(
+        result = self.request(
             "GET",
             f"/api/mycelia/{mind_id}/memories?q={quote(query)}",
             timeout=60,
         )
+        if isinstance(result, dict) and isinstance(result.get("memories"), list):
+            result = dict(result, memories=result["memories"][:max(0, int(limit))])
+        return result
 
     def worker_memories_route(self, mind_id: str, query: str = ""):
         return f"/api/mycelia/{mind_id}/memories?q={query}"

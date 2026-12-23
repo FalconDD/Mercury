@@ -702,7 +702,6 @@ from plugins.platforms.discord.adapter_config_readers import (
     _DISCORD_PROMPT_TIMEOUT_DEFAULT, _DISCORD_PROMPT_TIMEOUT_MIN, _read_discord_prompt_timeout, _read_dm_role_auth_guild,
     _resolve_exec_approval_admin_gate)
 from plugins.platforms.discord.adapter_exec_approval_view import build_exec_approval_view
-from plugins.platforms.discord.adapter_conversation_approval_view import build_conversation_approval_view
 from plugins.platforms.discord.adapter_component_auth import opener_refusal
 
 
@@ -5138,33 +5137,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return {"content": content, "embed": embed, "view": view}, view
         return await self._send_prompt(chat_id, metadata, _build)
 
-    @classmethod
-    def supports_conversation_approval_buttons(cls) -> bool:
-        """Discord renders Mercury's conversation-approval and YOLO cards with real buttons."""
-        return True
-
-    async def send_conversation_approval(
-        self, chat_id: str, *, thread_key: str, text: str, actions, request_id: Optional[str] = None,
-        session_id: Optional[str] = None, kind: Optional[str] = None, detail: Optional[str] = None,
-        metadata: Optional[dict[str, Any]] = None,
-    ) -> SendResult:
-        """Send Mercury's operator card (a conversation approval or a YOLO prompt). The buttons
-        carry Mercury's own actions and resolve through Mercury's own resolver, never the gateway
-        approval queue."""
-        header = "⚠️ Mercury action required"
-
-        def _build(_channel):
-            view = ConversationApprovalView(
-                thread_key=thread_key, text=text, actions=actions,
-                allowed_user_ids=self._allowed_user_ids, allowed_role_ids=self._allowed_role_ids,
-                request_id=request_id, session_id=session_id)
-            embed = discord.Embed(  # ty: ignore[missing-attribute]
-                title=_truncate_discord_component_text(header, _DISCORD_EMBED_TITLE_LIMIT),
-                color=discord.Color.orange())  # ty: ignore[missing-attribute]
-            content = self._self_contained_prompt_content(f"**{header}**", text)
-            return {"content": content, "embed": embed, "view": view}, view
-        return await self._send_prompt(chat_id, metadata, _build, fail_log="send_conversation_approval")
-
     async def send_clarify(
         self, chat_id: str, question: str, choices: Optional[list], clarify_id: str,
         session_key: str, metadata: Optional[dict[str, Any]] = None,
@@ -5764,7 +5736,7 @@ def _define_discord_view_classes() -> None:
     """Register Discord UI view classes as module globals.
     Called at module load and after a lazy install so the classes exist whenever DISCORD_AVAILABLE."""
     global ExecApprovalView, SlashConfirmView, UpdatePromptView, ModelPickerView, ClarifyChoiceView, ChoicePickerView
-    global VaultCodeView, ConversationApprovalView
+    global VaultCodeView
 
     class _HermesView(discord.ui.View):
         """Shared plumbing for Hermes component views: allowlist auth, single-use
@@ -5864,7 +5836,6 @@ def _define_discord_view_classes() -> None:
 
     ExecApprovalView = build_exec_approval_view(discord, _HermesView, unauthorized=_unauthorized)
     VaultCodeView = build_vault_code_view(discord, _HermesView)
-    ConversationApprovalView = build_conversation_approval_view(discord, _HermesView, unauthorized=_unauthorized)
 
     class SlashConfirmView(_HermesView):
         """Approve Once / Always Approve / Cancel for slash-command confirmations (``/reload mcp``,

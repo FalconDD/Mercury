@@ -9,13 +9,11 @@ from mercury.gateway import handle_mercury_inbound, _parse_command
 
 _REQUIRED = object()
 _EXPECTED_NAMES = ("core", "cores", "skills", "skill", "status",
-                   "steer", "cancel", "answer", "grant", "ripcord", "yolo", "approve", "deny",
+                   "steer", "cancel", "ripcord", "approve", "deny",
                    "settings", "options")
 # One sample value per spec arg so every template renders into a real command string.
 _SAMPLE_ARGS = {"args": "conversation Mercury DeepSeek", "filter": "probe",
-                "name": "probe-skill", "request": "apply it", "message": "be brief",
-                "decision": "d-1", "text": "yes", "workspace": "off", "mode": "read",
-                "action": "status"}
+                "name": "probe-skill", "request": "apply it", "message": "be brief"}
 
 
 class CommandSpecTests(unittest.TestCase):
@@ -41,7 +39,7 @@ class CommandSpecTests(unittest.TestCase):
     def test_only_steer_and_skill_mark_an_argument_required(self):
         required = {name for name, _d, args, _t, _f in self.specs
                     for _an, _at, default, _ad, _c in args if default is _REQUIRED}
-        self.assertEqual(required, {"skill", "steer", "answer"})
+        self.assertEqual(required, {"skill", "steer"})
 
     def test_templates_reparse_to_their_own_command(self):
         for name, _d, _args, template, _f in self.specs:

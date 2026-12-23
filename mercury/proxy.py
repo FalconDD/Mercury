@@ -818,9 +818,9 @@ def skill_manage(action="", name="", *, category="", description="", instruction
 
 def worker_memory_read(query="", limit=6):
     try:
-        result = WORKER.worker_memory(WORKER_MIND, query)
-        memories = result.get("memories", []) if isinstance(result, dict) else []
         limit = max(1, min(int(limit or 6), 12))
+        result = WORKER.worker_memory(WORKER_MIND, query, limit=limit)
+        memories = result.get("memories", []) if isinstance(result, dict) else []
         entries = []
         for item in memories[:limit]:
             entries.append({k: item.get(k) for k in ("id", "text", "source", "createdAt", "provenance") if k in item})

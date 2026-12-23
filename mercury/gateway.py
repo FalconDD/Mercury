@@ -108,24 +108,6 @@ def _review_service(runner):
     return service
 
 
-CONVERSATION_RUNTIME_ENV = "MERCURY_CONVERSATION_RUNTIME"
-
-
-def _conversation_runtime_enabled():
-    """Rollback switch: off keeps the established simple-chat path untouched."""
-    return str(os.environ.get(CONVERSATION_RUNTIME_ENV) or "").strip().lower() in {
-        "1", "true", "yes", "on"}
-
-
-def _conversation_service(runner):
-    service = getattr(runner, "_mercury_conversation_service", None)
-    if service is None:
-        from .conversation import ConversationService
-        service = ConversationService(config=_config(), dispatches=DISPATCHES)
-        runner._mercury_conversation_service = service
-    return service
-
-
 async def _notify_turn_claim(runner, reply, text, thread_key, source, result):
     """Bind this turn's completion-notification requests and dispatched origins to the conversation
     that asked.
@@ -237,8 +219,6 @@ async def _replay_queued_input(runner):
                 unresolved = True  # transport not connected yet, so nothing can be delivered
                 continue
             await service.recover_queued(runner, source, thread_key)
-        if _conversation_runtime_enabled():
-            await _conversation_service(runner).recover(runner, _source_for_thread_key)
         if not unresolved:
             return
         await asyncio.sleep(QUEUE_REPLAY_RETRY_DELAY)
@@ -559,46 +539,9 @@ async def _mercury_inbound_turn(runner, event, source, inflight):
     # A chat turn that starts here leaves a durable, already-claimed row, so a restart that finds it
     # still started reports it interrupted instead of running it a second time. A follow-up already
     # has its row: the caller claimed it, and recording another would queue the same message twice.
-    if _conversation_runtime_enabled():
-        if getattr(event, "_mercury_queue_id", None) is None:
-            inflight["id"] = _record_inflight(service, thread_key, event, source)
-        return await _conversation_turn(
-            runner, service, event, source, thread_key, text, inflight)
     if getattr(event, "_mercury_queue_id", None) is None:
         inflight["id"] = _record_inflight(service, thread_key, event, source)
     return await handle_mercury_event(runner, event, source)
-
-
-async def _conversation_turn(runner, service, event, source, thread_key, text, inflight):
-    """Start a host-owned conversation turn; its watcher delivers the one reply.
-
-    A refusal (a revoked grant, an invalid request) is returned as the turn's
-    ordinary reply. There is no fallback to simple-chat and no escalation: the
-    turn did not run, and the user is told why. A message that arrives while a
-    turn's answer is still owed is durably queued behind it instead of
-    overwriting that turn's row.
-    """
-    conversation = _conversation_service(runner)
-    try:
-        outcome = await asyncio.to_thread(
-            conversation.submit_turn, thread_key, text,
-            message_id=getattr(event, "message_id", None))
-    except ControlRoomError as error:
-        if error.status in (400, 403):
-            return str(error)
-        return _chat_error_reply(error)
-    except (OSError, RuntimeError, ValueError) as error:
-        return f"Mercury could not start the conversation turn. Nothing was saved. ({error})"
-    if outcome.get("queued"):
-        # The queue row is this message's durable trace; the in-flight row would
-        # make the next boot report a message that never needed to run as
-        # interrupted.
-        if inflight.get("id") is not None:
-            service.store.finish_queued(inflight["id"])
-            inflight["id"] = None
-        return "Queued for the current conversation turn."
-    conversation.ensure_watcher(runner, source, thread_key)
-    return None
 
 
 async def _local_task_command(
@@ -655,66 +598,17 @@ async def _chat_command(runner, event, source, command, args):
                 + "\n\n" + dispatch_status_text())
     if command in ("settings", "options"):
         return MERCURY_DASHBOARD_REPLY
-    if command in ("steer", "cancel", "answer", "grant", "approve", "deny"):
-        if not _conversation_runtime_enabled():
-            return {
-                "steer": "No active local task to steer.",
-                "cancel": "No active local task to cancel.",
-                "answer": "No conversation checkpoint is waiting for an answer.",
-                "grant": "The conversation runtime is disabled.",
-                "approve": "No active local task approval is pending.",
-                "deny": "No active local task approval is pending.",
-            }[command]
-        try:
-            return await asyncio.to_thread(
-                _conversation_service(runner).command, command, args, _thread_key(source))
-        except ControlRoomError as error:
-            return f"Conversation {command} failed: {error}"
-        except (OSError, RuntimeError, ValueError) as error:
-            return f"Conversation {command} failed: {error}"
+    if command in ("steer", "cancel", "approve", "deny"):
+        return {
+            "steer": "No active local task to steer.",
+            "cancel": "No active local task to cancel.",
+            "approve": "No active local task approval is pending.",
+            "deny": "No active local task approval is pending.",
+        }[command]
     if command == "ripcord":
         return "No active local task."
-    if command == "yolo":
-        if not _conversation_runtime_enabled():
-            return "The conversation runtime is disabled."
-        return await _yolo_command(runner, source, args)
     return ("That command isn't available in Mercury chat. Available: /status, /cancel, /steer, "
-            "/answer, /approve, /deny, /grant, /ripcord, /yolo, /core, /cores, /skills, /skill.")
-
-
-async def _yolo_command(runner, source, args):
-    """Handle /yolo outside the conversation queue: it is an operator toggle, not a turn."""
-    from .yolo import YoloStore, describe, operator_key
-    store = YoloStore(_config()["state_db"])
-    operator = operator_key(_thread_key(source))
-    action = str(args or "").strip().lower()
-    if action in ("", "status"):
-        return describe(store.state(operator))
-    if action == "off":
-        store.disable(operator)
-        return "YOLO mode is off. Conversation tool requests will ask for approval again."
-    if action == "confirm":
-        return describe(store.enable(operator)) + " It now auto-approves tool requests."
-    if action == "on":
-        adapter = runner._delivery_adapter_for(source)
-        supports = getattr(adapter, "supports_conversation_approval_buttons", None)
-        if adapter is not None and supports is not None and supports():
-            try:
-                result = await adapter.send_conversation_approval(
-                    source.chat_id, thread_key=_thread_key(source),
-                    text=("YOLO mode auto-approves this conversation's tool requests for 3 hours "
-                          "without asking. Enable it?"),
-                    actions=(("Enable YOLO", "yolo_enable", "success"),
-                             ("Cancel", "cancel", "secondary")),
-                    metadata={"thread_id": source.thread_id} if getattr(source, "thread_id", None) else None)
-            except Exception:
-                logger.exception("Mercury YOLO confirmation card failed")
-                result = None
-            if getattr(result, "success", False):
-                return None  # the card is the prompt
-        return ("YOLO mode is not enabled. Reply /yolo confirm to enable it for 3 hours, or ignore "
-                "this message.")
-    return "Usage: /yolo [on|confirm|off]"
+            "/approve, /deny, /ripcord, /core, /cores, /skills, /skill.")
 
 
 def _chat_error_reply(error):
