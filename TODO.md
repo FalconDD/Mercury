@@ -76,6 +76,23 @@ audit-driven work list and is independent of Control Room's TODO.
       *Accept:* unrelated successive questions, changed recall, unavailable search and
       uninterrupted agent continuation. Switching to `MercuryChat.send` alone is not
       sufficient.
+      *Outstanding issue (2026-12-24, operator Discord test).* A thread whose stored
+      conversation predates a change to its card's memory-access decision fails every turn
+      with `Start a new conversation after changing identity, model settings or memory
+      access.` (the reply the gateway sent, 82 characters; thread
+      `discord|1467485080782897328||101349242613805056`). The thread's `conversation_turns`
+      core (`bfd9a5b7…`, DS 4.1Flash) differs from the conversation-scope selection
+      (`cd557711…`, Qwen·Local), so the turn resumes stored conversation `80fcf818…`; that
+      conversation's stored route (`273931092761d155`, identity only) no longer equals the
+      current route (`5eb1c3b1955f43d8`, identity plus memory) now that `core_memory_access`
+      allows `cd557711… → cli:omp-card-0bb43c371a41829b7b3e25ef:2f85cfabc4aa1331d806d472`.
+      Control Room raises before the turn starts (`personal/native_runtime.py:1218`), so no
+      inference and no capture runs. Same-card conversations created after the grant store
+      the new route and still start, and the memory element in the route key predates all of
+      them (`git log -S memoryDestination` → only `c3dfa97`, 2026-12-06): stored state, not a
+      code regression. A fresh execution context per chat input (this task) avoids the stale
+      conversation; an explicit rebind or reset of the affected thread is the operator's
+      decision. Full evidence and cause are in [STATUS.md](STATUS.md).
 - [ ] **D2 · One lifecycle owner.** The local-task handoff in
       `gateway.py:handle_mercury_event`, the conversation watcher, and
       `_chat_command`/`_local_task_command` disagree about the active session and command
@@ -113,11 +130,18 @@ audit-driven work list and is independent of Control Room's TODO.
 
 ## Deployment tasks (authorized windows only)
 
-- [ ] Back up `mercury.sqlite3` with its `-wal` and `-shm` before the next gateway restart
-      (see [STATUS.md](STATUS.md) for the live state and the restart precautions).
-- [ ] After the first post-repair gateway start: confirm `local_task_queue` has no
-      `processed=1` row with a non-terminal status (live `id=1`, a synthetic Stage C fixture
-      row, reconciles to `done`).
+- [x] **Task 1 (A1/A2) accepted and deployed** 2026-12-24 JST — the authorized restart
+      deployed the repair; the operator Discord test showed exactly one processed row
+      (`local_task_queue id=84`) and exactly one send, and the reply's pre-existing
+      conversation-error text is recorded under D1 above. Status, evidence and cause:
+      [STATUS.md](STATUS.md).
+- [x] Back up `mercury.sqlite3` with its `-wal` and `-shm` before the next gateway restart
+      (done 2026-12-24 in the authorized restart window:
+      `/home/aomukai/.local/share/mercury/backups/pre-a1a2-deploy-20261224-012132`).
+- [x] After the first post-repair gateway start: confirm `local_task_queue` has no
+      `processed=1` row with a non-terminal status (done; the live `id=1` synthetic row was
+      reconciled to `processed=1, status='done'`, and the 83 rows kept `max(id)=83` with
+      nothing replayed).
 - [ ] Restart twice and confirm a queued input executes exactly once across both boots.
 - [ ] After authorization: one controlled live check of Discord delivery with a synthetic
       send — transport down leaves the reply owed, transport back delivers the STORED reply;

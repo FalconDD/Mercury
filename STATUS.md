@@ -15,6 +15,7 @@ Recorded 2026-12-24 JST.
 |---|---|
 | Branch | `main` |
 | Repair commit | `2480dcac06f` — queue replay and delivery acknowledgement (see below) |
+| Acceptance | Task 1 (A1/A2) accepted and deployed 2026-12-24 JST — operator Discord test, `local_task_queue id=84`, one send; the pre-existing conversation error that reply surfaced is tracked in [TODO.md](TODO.md) (D1) |
 | Tracking record | this commit — `STATUS.md` and [TODO.md](TODO.md) |
 | Remote | not pushed; local `origin/main` is 13 commits behind `main` at the tracking commit |
 | Runtime tree | `/home/aomukai/mercury` — the gateway unit's `WorkingDirectory` and `PYTHONPATH` point at exactly this checkout |
@@ -84,14 +85,56 @@ Migration result (read from the live WAL-inclusive database after startup):
 - `local_tasks` gained `completion_attempts`. Still 11 rows, all `state='CHAT'`
   (3 cancelled, 7 completed, 1 failed); none in `FINALIZING_LOCAL_TASK`.
 
-Post-restart checks still open:
+Post-restart checks:
 
 1. ~~`local_task_queue` has no row with `processed=1` and a non-terminal status.~~ Done
    above.
 2. Restart twice and confirm a queued input executes exactly once across both boots.
 3. A synthetic Discord send with the transport down leaves the reply owed, then
    delivers the stored reply when the transport returns, without re-running the turn.
-4. Operator Discord smoke test against the deployed gateway.
+4. ~~Operator Discord smoke test against the deployed gateway.~~ Done 2026-12-24; the
+   acceptance record below.
+
+## Task 1 (A1/A2) — accepted and deployed, 2026-12-24 JST
+
+Operator test: Discord thread `discord|1467485080782897328||101349242613805056`,
+message `1585332474534174911`, text `hi, you there?`, 2026-12-24 01:25:17 JST. The
+gateway returned Mercury's pre-existing conversation error as the reply text (82
+characters); it did not answer the message. The A1/A2 invariants held regardless:
+
+| Invariant | Evidence (read-only, live database and journal) |
+|---|---|
+| Executed exactly once | `local_task_queue` holds exactly one row for the message: `id=84`, `status='done'`, `processed=1`, `error` NULL, `reply`/`final_status` NULL, `delivery_attempts=0`, `started_at` 01:25:17.348; no duplicate in `local_task_queue`, `conversation_queue` or `conversation_turns`; no row with `processed=0` |
+| Delivered exactly once | gateway journal 01:25:16 `Flushing text batch (14 chars)`, 01:25:20 `Sending response (82 chars) to 1467485080782897328` — one send, no retry |
+| No hidden failure | journal from the 01:21:34 start holds no traceback, error or exception line; the 01:25:20 POST is a handled 400 (the reply is `str(error)` from the host, not a transport failure) |
+
+Accepted on the operator's criterion (the A1/A2 invariants hold): the reply was owed
+nothing, was never re-run, and was sent once.
+
+### Cause of the reply text (pre-existing, not A1/A2)
+
+The thread's `conversation_turns` row binds core `bfd9a5b7bbd245409913893bc1168baf`
+(DS 4.1Flash); Mercury's conversation-scope selection is now
+`cd5577114f6148d4806768b7b0a9bac3` (Qwen·Local), so the turn starts `switched` and
+resumes the stored conversation `80fcf818d8174585aaeca74087030d4e` (presetId `cd5577`,
+digest `b61244fc…`, registry `main`). The host resolves that card to runtime
+`omp-card-0bb43c371a41829b7b3e25ef`, whose database stores the conversation with route
+`273931092761d155` — identity only (`59733dfb61c64179a76447754278e401`, no card, no
+memory element). The current computation yields identity plus memory
+(`5eb1c3b1955f43d8`) because `core_memory_access` now records
+`cd5577 → cli:omp-card-0bb43c371a41829b7b3e25ef:2f85cfabc4aa1331d806d472` with decision
+`allow`. The mismatch raises at `personal/native_runtime.py:1218` before inference runs,
+and the gateway surfaces `str(error)` as the ordinary reply (HTTP 400, 82 characters).
+
+Stored state, not a code regression: two conversations on the same card created after
+the grant (`031aa39070854400a1eca369f85524eb`, `d835ebe4109947bbad1966dd14c1ca8b`) store
+the identity-plus-memory route and still start; acp-profile mtimes date `80fcf818…` to
+2026-12-20 05:20:35 JST and those two to 06:19:27 and 06:38:46, so the grant landed after
+`80fcf818…` existed; and the memory element itself predates all of them
+(`git log -S memoryDestination` in Control Room → only `c3dfa97`, 2026-12-06).
+
+Recorded as an outstanding issue for the stateless chat task (D1) in [TODO.md](TODO.md).
+No fix, no rebind and no conversation reset applied.
 
 ## Limits
 
