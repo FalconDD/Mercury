@@ -17,10 +17,10 @@ Recorded 2026-12-24 JST.
 | Repair commit | `2480dcac06f` — queue replay and delivery acknowledgement (see below) |
 | Task 3 commit | `2231ea92ae5` — ordinary chat is stateless and the native-continuation engine is deleted (D1/A8; see below). Deployed 2026-12-24 JST; operator-accepted by an ordinary Discord turn |
 | Presentation correction | the host-recorded provenance record stays internal (the logger and a 7-day diagnostics journal beside the state database); it is no longer appended to the reply (see below) |
-| Task 4 commit | this commit — one authoritative host-owned agentic lifecycle: A5 cancellation and stale watchers, A6 host-outage handling, A7 restart recovery, and the single-dispatcher half of D2 (see below). Not yet deployed — the running gateway is the pre-Task-4 tree until an authorized restart |
-| Acceptance | Task 1 (A1/A2) accepted and deployed 2026-12-24 JST — operator Discord test, `local_task_queue id=84`, one send; the pre-existing conversation error that reply surfaced is tracked in [TODO.md](TODO.md) (D1). Task 2 (A3/A4) accepted by the operator 2026-12-24 JST. Task 3 (D1/A8) deployed and operator-accepted 2026-12-24 JST — the ordinary turn answered normally and the stale-conversation refusal no longer fires; deployment, acceptance and correction evidence below |
+| Task 4 commit | `604b952575` + `9f2622f897` — one authoritative host-owned agentic lifecycle: A5 cancellation and stale watchers, A6 host-outage handling, A7 restart recovery, and the single-dispatcher half of D2 (see below). Deployed 2026-12-24 JST and operator-accepted by Vesta's own native agentic turn |
+| Acceptance | Task 1 (A1/A2) accepted and deployed 2026-12-24 JST — operator Discord test, `local_task_queue id=84`, one send; the pre-existing conversation error that reply surfaced is tracked in [TODO.md](TODO.md) (D1). Task 2 (A3/A4) accepted by the operator 2026-12-24 JST. Task 3 (D1/A8) deployed and operator-accepted 2026-12-24 JST — the ordinary turn answered normally and the stale-conversation refusal no longer fires; deployment, acceptance and correction evidence below. Task 4 (A5/A6/A7, D2 routing) deployed and operator-accepted 2026-12-24 JST — Vesta's own native agentic turn through Discord reported the gateway PID, the systemd user-service status and the Git revision, then returned to conversational mode; evidence below |
 | Tracking record | this commit — `STATUS.md` and [TODO.md](TODO.md) |
-| Remote | not pushed; local `origin/main` is 20 commits behind `main` at this tracking commit |
+| Remote | published to `origin/main` 2026-12-24 JST — this tip merged with the remote's one owner README commit (`4b8502dd368`), which is preserved |
 | Runtime tree | `/home/aomukai/mercury` — the gateway unit's `WorkingDirectory` and `PYTHONPATH` point at exactly this checkout |
 
 ## Audit repairs A1 and A2 — done, verified
@@ -429,10 +429,11 @@ with inert review/notify stubs; `await service.start_requested_task(...)`; and t
 `gateway._mercury_inbound_turn` → `gateway.dispatch_mercury_input` call sites in
 `tests/test_mercury_stateless_chat.py`.
 
-Deployment: **not deployed.** The objective forbade restarting production services, so the
-running `mercury-gateway.service` still imports the pre-Task-4 tree; the module compiles
-and the focused suite is green against this checkout. Deploy in an authorized window
-(restart, then confirm `/api/status` and one ordinary Discord turn).
+Deployment: **deployed 2026-12-24 JST.** `mercury-tool-proxy` and `mercury-gateway`
+restarted 04:35:09–04:35:10 JST into the committed tree (`code_sha` `9f2622f897` in
+`gateway_state.json`), and the gateway was restarted again at 05:08:34 JST into the tree
+that carries the agentic-commission fix (recorded `code_sha` `cf022d8d68c`). Live Discord
+agentic acceptance: see *Operator acceptance* below.
 
 ## Agentic commission reaches the host — joint request record, 2026-12-24 JST
 
@@ -471,9 +472,24 @@ operator turn replayed through the proxy stack records a pending request whose
 the operator's own commission; and the model-facing surface (prompt, tool description,
 `cores_list` note) teaches the mapping while keeping the guards.
 
-Not deployed: the objective forbade restarting services, so the running gateway is
-unchanged until an authorized restart. Live Discord agentic acceptance needs the
-operator. Not pushed.
+Deployed: the gateway restarted 2026-12-24 05:08:34 JST into this tree (`gateway_state.json`
+`code_sha` `cf022d8d68c`); the two commits above it (`61e9f7431a6`, `c229ca2b0c6`) are
+documentation only, so the running code is this fix. Live Discord agentic acceptance: the
+operator's Vesta turn below. Published to `origin/main` 2026-12-24 JST.
+
+## Operator acceptance — Vesta's own native agentic turn, 2026-12-24 JST
+
+The operator accepted the deployed Task 4 tree and the agentic-commission fix on the live
+system: Vesta, driven through Discord, ran her own native agentic execution and correctly
+reported Mercury's gateway PID, the systemd **user**-service status and the Git revision,
+then returned to conversational mode on its own.
+
+| Item | Value |
+|---|---|
+| Gateway | `mercury-gateway.service`, MainPID **1427381**, started 2026-12-24 05:08:34 JST; `gateway_state.json` `code_sha` `cf022d8d68c` |
+| Tool proxy | `mercury-tool-proxy.service`, MainPID 1427350, started 2026-12-24 05:08:33 JST |
+| Vesta's host | `mercury-mycelium.service`, MainPID 1442306, started 2026-12-24 05:51:24 JST — `/home/aomukai/Control-Room-stable/personal/host.py` at Control-Room-stable `f7528a20de`, whose native launch carries the account's session runtime (`XDG_RUNTIME_DIR` and the session bus), so `systemctl --user` answers from the agent |
+| Return to conversational mode | recorded by the operator — the task settled and the mind answered normally afterwards |
 
 ## Limits
 
@@ -484,8 +500,7 @@ remains outstanding. A4's live-host parts remain partly open — the host is rep
 closes A5, A6 and A7 against the local-task path and makes one dispatcher the single
 lifecycle owner for live and replayed input (the routing half of D2); D2's end-to-end
 acceptance sweep — rollover → checkpoint → steer or cancel → chat, delegation completion,
-and command coverage — remains open, as does S1–S5. Task 4 is **not deployed**: the
-objective forbade restarting production services, so the running gateway is the pre-Task-4
-tree until an authorized restart. The audit report
+and command coverage — remains open, as does S1–S5. Task 4 is **deployed** (2026-12-24
+JST) and operator-accepted by Vesta's own native agentic turn. The audit report
 (`MERCURY-AUDIT.md`) is not tracked in this repository; its A1/A2 repairs are
 recorded in [docs/mercury/STAGE-C.md](docs/mercury/STAGE-C.md).

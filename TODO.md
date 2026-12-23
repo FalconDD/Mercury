@@ -245,6 +245,14 @@ audit-driven work list and is independent of Control Room's TODO.
       `quick_check` ok. Ordinary chat, agentic dispatch/completion/cancellation and a
       restart with a queued input still need the operator; D2's acceptance sweep stays open.
       Not pushed. Evidence: [STATUS.md](STATUS.md).
+- [x] **Operator acceptance — Vesta's own native agentic turn** 2026-12-24 JST — the
+      operator accepted the deployed Task 4 tree and the agentic-commission fix by driving
+      Vesta through Discord: she ran her own native agentic execution and correctly reported
+      Mercury's gateway PID, the systemd user-service status and the Git revision, then
+      returned to conversational mode on her own. Gateway MainPID 1427381 (started 05:08:34
+      JST, `code_sha` `cf022d8d68c`); Vesta's host MainPID 1442306 (05:51:24 JST) running
+      Control-Room-stable `f7528a20de`. Published to `origin/main` 2026-12-24 JST. Evidence:
+      [STATUS.md](STATUS.md).
 - [ ] Restart twice and confirm a queued input executes exactly once across both boots.
 - [ ] After authorization: one controlled live check of Discord delivery with a synthetic
       send — transport down leaves the reply owed, transport back delivers the STORED reply;
