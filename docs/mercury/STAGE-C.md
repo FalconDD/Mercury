@@ -76,12 +76,18 @@ compaction cannot touch Mercury chat or local tasks.
    consumes it, records the task, starts the native runtime with
    `rollover: true`, announces the switch in Discord and ends the chat segment.
    Chat conversation identity is preserved for return to chat.
-3. Activation does not expand permissions. The native runtime runs with the
-   personal host's sandbox enabled and YOLO off (unless the operator changes
-   it); generic approval requests surface on Discord and require `/approve` or
-   `/deny`. The system-provided `python3 /runtime/ripcord.py` handoff command
-   is approved by the host because it is part of the established ripcord
-   mechanism, not a broader permission.
+3. Activation does not expand permissions beyond the execution it names.
+   Mercury's agentic turn runs on the personal-dashboard host (started with
+   `--core-registries`), which runs the mind's own agentic execution natively:
+   its granted IDE turns run on the host account's own filesystem and runtime
+   directory, not in a sandboxed profile, regardless of the install-wide sandbox
+   setting. The launch environment is minimal, so a turn that needs the systemd
+   user bus sets `XDG_RUNTIME_DIR=/run/user/$(id -u)` itself. YOLO stays off
+   unless the operator enables it. Ordinary hosts keep the operator's explicit
+   sandbox consent. Generic approval requests surface on
+   Discord and require `/approve` or `/deny`. The system-provided
+   `python3 /runtime/ripcord.py` handoff command is approved by the host because
+   it is part of the established ripcord mechanism, not a broader permission.
 
 ## Commands and queued conversation
 
