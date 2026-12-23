@@ -21,8 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mercury import identity, proxy
 from mercury.control_room import ControlRoomError
 from mercury.conversation import (
-    APPROVAL_ACTIONS, DETAIL_INLINE_LIMIT, HOST_OWNER, PROFILE, YOLO_WARNING_ACTIONS,
-    ConversationService, ConversationStore)
+    APPROVAL_ACTIONS, DELIVERY_CLAIM_GRACE_SECONDS, DELIVERY_MAX_ATTEMPTS, DETAIL_INLINE_LIMIT,
+    HOST_OWNER, PROFILE, YOLO_WARNING_ACTIONS, ConversationService, ConversationStore)
 from mercury.gateway import (CONVERSATION_RUNTIME_ENV, _thread_key,
                              handle_mercury_inbound)
 from mercury.local_tasks import LocalStore
@@ -931,6 +931,126 @@ class ConversationApprovalCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adapter.cards, [])  # a gone request is not announced as a prompt
         self.assertEqual(adapter.sent, [])
         self.assertIsNone(service.store.get("thread")["pending_approvals"])
+
+
+class ReceiptedAdapter(Adapter):
+    """A recording adapter whose send can fail, raise, or attest an already-delivered reply.
+
+    ``success=False`` is Discord's disconnection contract: a nonthrowing, retryable rejection that
+    must never be recorded as a delivered answer.
+    """
+
+    def __init__(self, *, success=True, explode=False, evidence=None):
+        super().__init__()
+        self.success = success
+        self.explode = explode
+        self.evidence = evidence
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None, **kwargs):
+        self.sent.append((chat_id, content, reply_to))
+        if self.explode:
+            raise RuntimeError("transport exploded")
+        return SimpleNamespace(success=self.success, message_id="sent" if self.success else None,
+                               error=None if self.success else "discord is disconnected")
+
+    def delivery_evidence(self, message_id):
+        return bool(self.evidence)
+
+
+class AnswerDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    """A2: an answer is delivered only when the adapter confirms it, and redelivery never re-runs
+    the turn. A rejected, raising or ambiguous send stays owed; a permanently failing one retires
+    after a bounded number of attempts."""
+
+    def _owed(self, answer="Owed."):
+        service, host, _ = make_service(self)
+        host.turns = {"t1": {"id": "t1", "terminal": True, "answer": answer}}
+        service.start_turn("thread", "question", message_id="m-1")
+        return service, host
+
+    async def test_a_rejected_send_stays_owed_and_the_stored_answer_is_retried(self):
+        service, host = self._owed()
+        adapter = ReceiptedAdapter(success=False)
+
+        self.assertFalse(await service.poll_once(Runner(adapter), source(), "thread"))
+        row = service.store.get("thread")
+        self.assertEqual((row["delivered"], row["delivery_status"]), (0, "pending"))
+        self.assertEqual(row["delivery_attempts"], 1)
+        self.assertTrue(row["delivery_error"])
+        self.assertEqual([text for _c, text, _r in adapter.sent], ["Owed."])
+        reads = len(host.turn_reads)
+
+        # The backoff has not elapsed: no second attempt and no duplicate send.
+        self.assertFalse(await service.poll_once(Runner(adapter), source(), "thread"))
+        self.assertEqual(len(adapter.sent), 1)
+
+        # The transport recovers: the STORED answer is re-sent, and the turn is never read again.
+        adapter.success = True
+        service.store.update("thread", delivery_next_at=0)
+        self.assertTrue(await service.poll_once(Runner(adapter), source(), "thread"))
+        self.assertEqual([text for _c, text, _r in adapter.sent], ["Owed.", "Owed."])
+        self.assertEqual(len(host.turn_reads), reads)
+        self.assertEqual(service.store.get("thread")["delivered"], 1)
+
+    async def test_a_send_that_raises_stays_owed_with_its_error(self):
+        service, _host = self._owed()
+        adapter = ReceiptedAdapter(explode=True)
+
+        self.assertFalse(await service.poll_once(Runner(adapter), source(), "thread"))
+
+        row = service.store.get("thread")
+        self.assertEqual((row["delivered"], row["delivery_status"]), (0, "pending"))
+        self.assertIn("transport exploded", row["delivery_error"])
+
+    async def test_a_claim_a_dead_process_left_is_reconciled_against_adapter_evidence(self):
+        service, _host = self._owed()
+        service.store.update("thread", state="done", answer="Owed.")
+        self.assertTrue(service.store.claim_delivery("thread"))  # the claim a dying process took
+        service.store.update("thread",
+                             delivery_claim_at=time.time() - DELIVERY_CLAIM_GRACE_SECONDS - 1)
+
+        # The adapter attests the reply went out: acknowledged, never sent twice.
+        delivered = ReceiptedAdapter(evidence=True)
+        self.assertTrue(await service.poll_once(Runner(delivered), source(), "thread"))
+        self.assertEqual(delivered.sent, [])
+        self.assertEqual(service.store.get("thread")["delivered"], 1)
+
+        # With no such evidence the ambiguous claim is re-sent rather than silently dropped.
+        service, _host = self._owed()
+        service.store.update("thread", state="done", answer="Owed.")
+        service.store.claim_delivery("thread")
+        service.store.update("thread",
+                             delivery_claim_at=time.time() - DELIVERY_CLAIM_GRACE_SECONDS - 1)
+        unsure = ReceiptedAdapter(evidence=False)
+        self.assertTrue(await service.poll_once(Runner(unsure), source(), "thread"))
+        self.assertEqual([text for _c, text, _r in unsure.sent], ["Owed."])
+        self.assertEqual(service.store.get("thread")["delivered"], 1)
+
+    async def test_without_a_transport_no_delivery_attempt_is_made(self):
+        service, _host = self._owed()
+
+        self.assertFalse(await service.poll_once(Runner(None), source(), "thread"))
+
+        row = service.store.get("thread")
+        self.assertEqual((row["delivered"], row["delivery_attempts"]), (0, 0))
+        self.assertEqual(row["delivery_status"], "pending")
+
+    async def test_a_permanently_failing_send_retires_the_answer_after_the_bound(self):
+        service, host = self._owed()
+        adapter = ReceiptedAdapter(success=False)
+
+        for _ in range(DELIVERY_MAX_ATTEMPTS):
+            service.store.update("thread", delivery_next_at=0)
+            await service.poll_once(Runner(adapter), source(), "thread")
+
+        self.assertEqual(len(adapter.sent), DELIVERY_MAX_ATTEMPTS)
+        self.assertEqual(service.store.get("thread")["delivery_status"], "failed")
+        self.assertFalse(service.store.busy("thread"))
+
+        reads = len(host.turn_reads)
+        self.assertTrue(await service.poll_once(Runner(adapter), source(), "thread"))
+        self.assertEqual(len(adapter.sent), DELIVERY_MAX_ATTEMPTS)
+        self.assertEqual(len(host.turn_reads), reads)
 
 
 if __name__ == "__main__":

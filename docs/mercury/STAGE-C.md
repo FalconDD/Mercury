@@ -114,6 +114,39 @@ compaction cannot touch Mercury chat or local tasks.
   with a terminal status rather than silently replayed. Finalized tasks with
   `completion_sent=1` never emit a second completion.
 
+## Delivery acknowledgement and queued-input replay (23 December audit repairs)
+
+Two defects the 23 December implementation audit (`MERCURY-AUDIT.md`, A1 and A2)
+recorded are repaired. Both are about a restart, a late transport or a
+disconnected platform turning owed work into silently lost or duplicated work.
+
+- **A1 — a processed input can no longer be claimed again.** The `status` column
+  added to `local_task_queue` defaulted an already-`processed` row to `queued`,
+  so `queued_head`/`claim_queued` (which read `status` alone) could hand a settled
+  instruction to a later drain. Every claim and head query now also filters
+  `processed=0`, `started_queued` does the same, and the upgrade reconciles an
+  existing `processed=1` row left `queued`/`started` to `done` without replaying
+  it. The input is only marked settled, never re-run.
+- **A2 — a failed reply is no longer recorded as delivered.** Delivery is now a
+  step separate from the turn's own settlement: the answer is stored first, and
+  `delivered` (or the queue row's terminal status) is recorded only on an
+  adapter-confirmed send. A `SendResult` reporting failure, a raised exception or
+  a missing transport leaves the answer owed; a failure is released for a
+  bounded, backed-off retry that re-sends the STORED answer, so inference never
+  runs again to redeliver text. A claim a dead process left in flight is
+  reconciled against the adapter's own evidence
+  (`notify.delivery_evidence`, the Discord adapter's persistent-completion
+  ledger) before it is re-sent, and a reply that exhausts its attempts retires
+  with its text and error kept for an explicit hand recovery. The same terms
+  cover a local task's completion notice: a rejected notice keeps the task in
+  `FINALIZING_LOCAL_TASK` instead of returning to chat as if it had been sent.
+
+Tests added for both (`tests/test_mercury_conversation.py`,
+`tests/test_mercury_stage_c.py`): a pre-`status` database with one settled and one
+pending row through two boots and an idle drain; a rejected, raising and
+ambiguous send; no transport; the bounded retire; and a queued reply and a
+completion notice each re-sent without re-running the turn.
+
 ## Hard dependency and worker isolation (updated)
 
 Control Room is now a hard dependency for the personal instance. The earlier

@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,8 +7,53 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from mercury.control_room import ControlRoomError
-from mercury.local_tasks import LocalStore, MercuryTaskService, _structured_report
+from mercury.local_tasks import (DELIVERY_MAX_ATTEMPTS, LocalStore, MercuryTaskService,
+                                 _structured_report)
 from mercury.gateway import handle_mercury_inbound, _thread_key
+
+
+class QueueAdapter:
+    """A recording outbound adapter whose send can be rejected the way Discord rejects one."""
+
+    def __init__(self, *, success=True):
+        self.sent = []
+        self.success = success
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None, **kwargs):
+        self.sent.append((chat_id, content, reply_to))
+        return SimpleNamespace(success=self.success, message_id="sent" if self.success else None,
+                               error=None if self.success else "discord is disconnected")
+
+
+class QueueRunner:
+    def __init__(self, adapter):
+        self.adapter = adapter
+
+    def _delivery_adapter_for(self, source):
+        return self.adapter
+
+
+class RecordingChat:
+    """The turn runner the queued path uses: it counts inference, not sends."""
+
+    def __init__(self, reply="the answer"):
+        self.sent = []
+        self.reply = reply
+
+    def send(self, thread_key, text, files):
+        self.sent.append(text)
+        return {"reply": self.reply}
+
+
+def _queue_row(store, queue_id):
+    with store._db() as db:
+        return dict(db.execute("SELECT * FROM local_task_queue WHERE id=?", (queue_id,)).fetchone())
+
+
+def _release_delivery_backoff(store, queue_id):
+    """Skip the backoff wait the way an elapsed retry would: no production API advances a clock."""
+    with store._db() as db:
+        db.execute("UPDATE local_task_queue SET delivery_next_at=0 WHERE id=?", (queue_id,))
 
 
 class FakeCores:
@@ -106,6 +152,34 @@ class LocalStoreTests(unittest.TestCase):
         self.assertTrue(self.store.claim_completion(task["task_id"]))
         self.assertFalse(self.store.claim_completion(task["task_id"]))
 
+    def test_a_processed_row_left_queued_is_reconciled_and_never_claimed(self):
+        """A1: the added ``status`` column defaulted an already-processed row to ``queued``, so a
+        later drain could run a settled input again. The upgrade reconciles it, and no claim reads
+        a processed row."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "state.sqlite3"
+        with sqlite3.connect(path) as db:  # the pre-``status`` schema, one settled and one pending
+            db.execute("""CREATE TABLE local_task_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, thread_key TEXT NOT NULL, text TEXT NOT NULL,
+                files_json TEXT, message_id TEXT, user_id TEXT, created_at REAL NOT NULL,
+                processed INTEGER NOT NULL DEFAULT 0, error TEXT)""")
+            db.execute("INSERT INTO local_task_queue(thread_key,text,created_at,processed) "
+                       "VALUES('thread','already run',1.0,1)")
+            db.execute("INSERT INTO local_task_queue(thread_key,text,created_at,processed) "
+                       "VALUES('thread','never run',2.0,0)")
+
+        store = LocalStore(path)
+
+        with store._db() as db:
+            statuses = {row["text"]: row["status"]
+                        for row in db.execute("SELECT text, status FROM local_task_queue")}
+        self.assertEqual(statuses, {"already run": "done", "never run": "queued"})
+        self.assertEqual(store.queued_head("thread")["text"], "never run")
+        self.assertEqual(store.claim_queued("thread")["text"], "never run")
+        self.assertIsNone(store.claim_queued("thread"))
+        self.assertEqual(store.started_queued("thread"), [])
+
     def test_structured_report_parses_labels(self):
         text = "Done.\n\nOutcome: token local-ok-42\nVerified: read probe.txt\nOutstanding: none"
         parsed = _structured_report(text)
@@ -166,6 +240,113 @@ class ServiceUnitTests(unittest.IsolatedAsyncioTestCase):
         result = await service.decide(None, None, "thread", "approve")
         self.assertIn("approved", result)
         self.assertIsNone(service.store.get_task(task["task_id"])["approval_request_id"])
+
+    def _source(self):
+        return SimpleNamespace(platform="discord", chat_id="c", thread_id=None,
+                               user_id="u", message_id="m")
+
+    async def test_only_a_never_run_row_replays_once_across_two_recoveries(self):
+        """A1: one settled row the added ``status`` column left ``queued`` and one that never ran,
+        through two boots and an idle drain: only the never-run row executes, exactly once."""
+        service, _client, root = self.make_service()
+        thread_key = "discord|c||u"
+        settled = service.store.enqueue(thread_key, "already run", [], "m1", "u1")
+        service.store.claim_queued(thread_key)
+        service.store.finish_queued(settled)
+        with service.store._db() as db:  # settled, but its added status column still said queued
+            db.execute("UPDATE local_task_queue SET status='queued' WHERE id=?", (settled,))
+        service.store.enqueue(thread_key, "never run", [], "m2", "u1")
+
+        chat = RecordingChat()
+        adapter = QueueAdapter()
+        runner = QueueRunner(adapter)
+        source = self._source()
+        with patch("mercury.gateway.MercuryChat", lambda: chat):
+            await service.recover_queued(runner, source, thread_key)
+            service.store = LocalStore(root / "state.sqlite3")  # a second boot over the same rows
+            await service.recover_queued(runner, source, thread_key)
+
+        self.assertEqual(chat.sent, ["never run"])
+        self.assertEqual([text for _c, text, _r in adapter.sent], ["the answer"])
+        self.assertEqual(service.store.queue_count(thread_key), 0)
+
+    async def test_a_failed_queued_reply_is_resent_without_rerunning_the_turn(self):
+        """A2: a rejected send leaves the STORED reply owed; the retry re-sends it and never runs
+        the turn again."""
+        service, _client, _root = self.make_service()
+        thread_key = "discord|c||u"
+        queue_id = service.store.enqueue(thread_key, "queued question", [], "m1", "u1")
+        chat = RecordingChat()
+        adapter = QueueAdapter(success=False)
+        runner = QueueRunner(adapter)
+        source = self._source()
+
+        with patch("mercury.gateway.MercuryChat", lambda: chat):
+            await service.recover_queued(runner, source, thread_key)
+            row = _queue_row(service.store, queue_id)
+            self.assertEqual(chat.sent, ["queued question"])
+            self.assertEqual((row["status"], row["reply"], row["processed"]),
+                             ("delivery", "the answer", 0))
+            self.assertEqual(row["delivery_attempts"], 1)
+
+            adapter.success = True
+            _release_delivery_backoff(service.store, queue_id)
+            await service.recover_queued(runner, source, thread_key)
+
+        self.assertEqual(chat.sent, ["queued question"])  # inference ran exactly once
+        self.assertEqual([text for _c, text, _r in adapter.sent], ["the answer", "the answer"])
+        row = _queue_row(service.store, queue_id)
+        self.assertEqual((row["status"], row["processed"]), ("done", 1))
+
+    async def test_a_permanently_failing_queued_reply_retires_after_the_bound(self):
+        service, _client, _root = self.make_service()
+        thread_key = "discord|c||u"
+        queue_id = service.store.enqueue(thread_key, "queued question", [], "m1", "u1")
+        chat = RecordingChat()
+        adapter = QueueAdapter(success=False)
+        runner = QueueRunner(adapter)
+        source = self._source()
+
+        with patch("mercury.gateway.MercuryChat", lambda: chat):
+            for _ in range(DELIVERY_MAX_ATTEMPTS):
+                _release_delivery_backoff(service.store, queue_id)
+                await service.recover_queued(runner, source, thread_key)
+
+            self.assertEqual(len(adapter.sent), DELIVERY_MAX_ATTEMPTS)
+            row = _queue_row(service.store, queue_id)
+            self.assertEqual((row["status"], row["processed"]), ("failed", 1))
+            self.assertEqual(row["reply"], "the answer")  # kept for an explicit recovery
+
+            await service.recover_queued(runner, source, thread_key)  # never sent again
+
+        self.assertEqual(chat.sent, ["queued question"])
+        self.assertEqual(len(adapter.sent), DELIVERY_MAX_ATTEMPTS)
+
+    async def test_a_completion_notice_that_fails_keeps_the_task_finalizing(self):
+        """A2: a rejected completion notice must not return the task to chat as if it were sent."""
+        service, _client, _root = self.make_service()
+        task = service.store.create_task(
+            thread_key="thread", objective="o", agreed_scope="s", completion_criteria="c",
+            originating_conversation_id="conv", authorization_reference="a",
+            workspace_id="w1", runtime_id="r1")
+        service.store.update(task["task_id"], state="FINALIZING_LOCAL_TASK", final_status="completed")
+        adapter = QueueAdapter(success=False)
+        runner = QueueRunner(adapter)
+        source = self._source()
+
+        async def _no_replay(runner, source, thread_key):
+            return
+
+        service.recover_queued = _no_replay
+
+        await service._finalize(runner, source, task["task_id"])
+        row = service.store.get_task(task["task_id"])
+        self.assertEqual((row["state"], row["completion_sent"]), ("FINALIZING_LOCAL_TASK", 0))
+
+        adapter.success = True
+        await service._finalize(runner, source, task["task_id"])
+        self.assertEqual(service.store.get_task(task["task_id"])["state"], "CHAT")
+        self.assertEqual(len(adapter.sent), 2)
 
 
 class GatewayCommandUnitTests(unittest.IsolatedAsyncioTestCase):

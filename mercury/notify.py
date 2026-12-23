@@ -757,6 +757,30 @@ async def deliver_notice(runner, watch, text):
                            f"{getattr(receipt, 'error', None) or 'unknown'}")
 
 
+def delivery_evidence(adapter, message_id):
+    """Whether *adapter* can attest the reply owed for inbound *message_id* already went out.
+
+    A claimed send whose process died mid-send is ambiguous: the reply may or may not have
+    reached the platform, and the adapter's own recovery ledger is the only place that knows.
+    An adapter that keeps such evidence exposes ``delivery_evidence(inbound_message_id)`` (or, as
+    the Discord adapter does, ``_discord_message_is_persistently_complete``); absent either, the
+    answer is False — "no evidence", so the caller re-sends rather than silently losing the reply.
+    """
+    if not message_id:
+        return False
+    probe = getattr(adapter, "delivery_evidence", None)
+    if probe is None:
+        probe = getattr(adapter, "_discord_message_is_persistently_complete", None)
+    if probe is None:
+        return False
+    try:
+        return bool(probe(str(message_id)))
+    except Exception:
+        logger.exception("Mercury delivery-evidence probe failed for %s message %s",
+                         getattr(adapter, "name", "?"), message_id)
+        return False
+
+
 def _origin_source(watch):
     """Rebuild the originating conversation's source from the host-stored origin.
 

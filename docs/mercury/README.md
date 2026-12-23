@@ -6,8 +6,10 @@ implemented and exercised; Stage D read-only archive reader and resumable
 review workflow implemented and exercised on the real archive; procedural
 learning integration and cross-core conversation UID continuity implemented
 and verified; cutover preparation completed and verified in isolation; live
-cutover not started. No changes have been made to the running Hermes gateway
-or worker Control Room.**
+cutover not started. The 23 December implementation audit's A1 (a processed
+queued input replaying) and A2 (a failed Discord reply recorded as delivered)
+defects are repaired, with regression tests; see [STAGE-C.md](STAGE-C.md). No
+changes have been made to the running Hermes gateway or worker Control Room.**
 
 Cutover preparation, procedural learning and rollback evidence: see
 [SKILLS.md](SKILLS.md) and [CUTOVER.md](CUTOVER.md).
@@ -45,6 +47,7 @@ resumable review workflow.
 - [CUTOVER.md](CUTOVER.md) — cutover preparation results, FTS investigation, rollback rehearsal, isolation checks and proposed deployment sequence.
 - [DECISIONS.md](DECISIONS.md) — accepted clarifications, Stage A decisions and open decisions for consultation.
 - [IDENTITY.md](IDENTITY.md) — Control Room conversation and turn identity at the tool proxy: headers, signature, config, fail-closed rejections, rollover and ledger limits.
+- [../MERCURY-AUDIT.md](../MERCURY-AUDIT.md) — 23 December implementation and integration audit; its A1/A2 queue and delivery repairs are recorded in [STAGE-C.md](STAGE-C.md).
 
 ## Repository provenance
 

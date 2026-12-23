@@ -23,6 +23,7 @@ from uuid import uuid4
 from . import proxy
 from .control_room import ControlRoomClient, ControlRoomError, turn_core_fields
 from .cores import CoreDirectory
+from .notify import delivery_evidence
 
 logger = logging.getLogger(__name__)
 HOME = Path.home()
@@ -35,6 +36,18 @@ RESUME_QUESTION = "Resume from your verified checkpoint."
 # resume, so Mercury declares itself the owner of every rollover it asks for; a Control Room that
 # does not carry the field is never sent it.
 CALLER_OWNER = "caller"
+# A queued turn's reply is delivered as a separate, bounded, receipt-checked step: the reply is
+# stored before any send, a failure is retried a few times without re-running the turn, and an
+# attempt a dead process left in flight is reconciled against the adapter's own evidence before it
+# is re-sent. A task's own completion notice is retried on the same terms.
+DELIVERY_MAX_ATTEMPTS = 5
+DELIVERY_BACKOFF_BASE_SECONDS = 5.0
+DELIVERY_BACKOFF_MAX_SECONDS = 300.0
+COMPLETION_MAX_ATTEMPTS = 5
+# The delivery states of a queue row: ``queued`` waits for its turn, ``started``/``delivering`` are
+# claimed work (a turn running, or a claim a process may have died inside), ``delivery`` holds a
+# finished reply awaiting its send, and ``done``/``failed``/``interrupted`` are settled.
+QUEUE_DELIVERY_STATES = ("delivery", "delivering")
 
 
 def _now():
@@ -127,6 +140,10 @@ class LocalStore:
                 # The exact registry execution fields the task started with, re-sent verbatim on
                 # every rollover/resume: a registry edit mid-task must not change its execution.
                 ("core_snapshot", "TEXT"),
+                # Completion is delivered with its own bounded claim (see ``claim_completion``);
+                # this counts the sends so a permanently failing transport retires rather than
+                # blocking the task's return to chat forever.
+                ("completion_attempts", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if name not in columns:
                     db.execute(f"ALTER TABLE local_tasks ADD COLUMN {name} {definition}")
@@ -142,9 +159,24 @@ class LocalStore:
                 error TEXT
             )""")
             queue_columns = {row["name"] for row in db.execute("PRAGMA table_info(local_task_queue)")}
-            for name, definition in (("status", "TEXT NOT NULL DEFAULT 'queued'"), ("started_at", "REAL")):
+            for name, definition in (
+                ("status", "TEXT NOT NULL DEFAULT 'queued'"), ("started_at", "REAL"),
+                # A finished turn's reply is stored before its send, so a failed or ambiguous
+                # delivery is retried without running the turn again; these track that one send and
+                # the terminal label to settle with it.
+                ("reply", "TEXT"), ("final_status", "TEXT"),
+                ("delivery_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("delivery_claim_at", "REAL"), ("delivery_next_at", "REAL"),
+            ):
                 if name not in queue_columns:
                     db.execute(f"ALTER TABLE local_task_queue ADD COLUMN {name} {definition}")
+            # A row the older schema settled (``processed=1``) while the added ``status`` column
+            # left it non-terminal — the defect this repairs had one Dec 17 row as
+            # ``processed=1, status='queued'`` — is reconciled to ``done`` here, and every claim
+            # below also filters ``processed=0``. Conservative: the input is never replayed, only
+            # marked settled, so a processed instruction cannot run a second time.
+            db.execute("UPDATE local_task_queue SET status='done' "
+                       "WHERE processed=1 AND status IN ('queued','started')")
             db.execute("""CREATE TABLE IF NOT EXISTS local_task_steers (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 task_id TEXT NOT NULL,
@@ -271,7 +303,27 @@ class LocalStore:
             if row is None or row["completion_sent"]:
                 db.rollback()
                 return False
-            db.execute("UPDATE local_tasks SET completion_sent=1, state='FINALIZING_LOCAL_TASK', updated_at=? WHERE task_id=?",
+            db.execute("UPDATE local_tasks SET completion_sent=1, "
+                       "completion_attempts=completion_attempts+1, "
+                       "state='FINALIZING_LOCAL_TASK', updated_at=? WHERE task_id=?",
+                       (_now(), task_id))
+        return True
+
+    def release_completion(self, task_id):
+        """Release a completion claim whose send failed, for a bounded later retry.
+
+        The task has already happened; only its final notice is owed, so releasing the claim keeps
+        the row in ``FINALIZING_LOCAL_TASK`` (a later :meth:`MercuryTaskService._finalize` re-sends
+        the same notice) until the bounded attempts are spent, after which it stays settled and
+        returns to chat. Returns False when the bound is reached (retire).
+        """
+        with self.lock, self._db() as db:
+            row = db.execute("SELECT completion_attempts FROM local_tasks WHERE task_id=?",
+                             (task_id,)).fetchone()
+            attempts = int(row["completion_attempts"] or 0) if row else 0
+            if attempts >= COMPLETION_MAX_ATTEMPTS:
+                return False
+            db.execute("UPDATE local_tasks SET completion_sent=0, updated_at=? WHERE task_id=?",
                        (_now(), task_id))
         return True
 
@@ -308,7 +360,8 @@ class LocalStore:
         """The oldest message still queued for *thread_key* (read-only; the claim follows it)."""
         with self._db() as db:
             row = db.execute(
-                "SELECT * FROM local_task_queue WHERE thread_key=? AND status='queued' ORDER BY id LIMIT 1",
+                "SELECT * FROM local_task_queue WHERE thread_key=? AND processed=0 "
+                "AND status='queued' ORDER BY id LIMIT 1",
                 (thread_key,),
             ).fetchone()
         return dict(row) if row else None
@@ -324,7 +377,8 @@ class LocalStore:
             db.execute("BEGIN IMMEDIATE")
             if queue_id is None:
                 head = db.execute(
-                    "SELECT id FROM local_task_queue WHERE thread_key=? AND status='queued' ORDER BY id LIMIT 1",
+                    "SELECT id FROM local_task_queue WHERE thread_key=? AND processed=0 "
+                    "AND status='queued' ORDER BY id LIMIT 1",
                     (thread_key,)).fetchone()
                 queue_id = head["id"] if head else None
             if queue_id is None:
@@ -332,7 +386,7 @@ class LocalStore:
                 return None
             claimed = db.execute(
                 "UPDATE local_task_queue SET status='started', started_at=? "
-                "WHERE id=? AND thread_key=? AND status='queued'",
+                "WHERE id=? AND thread_key=? AND processed=0 AND status='queued'",
                 (_now(), queue_id, thread_key)).rowcount
             if claimed != 1:
                 db.rollback()
@@ -349,10 +403,100 @@ class LocalStore:
                        (status, error, queue_id))
         self._inflight.discard(queue_id)
 
+    def record_queued_reply(self, queue_id, reply, final_status="done"):
+        """Store a finished turn's reply and hand its row to the delivery state.
+
+        The reply is persisted before any send, so a failed or ambiguous delivery is retried
+        without running the turn again. ``final_status`` is the terminal label the row settles
+        with once its reply is acknowledged (``failed`` for a turn that produced only an error
+        notice).
+        """
+        with self.lock, self._db() as db:
+            db.execute("UPDATE local_task_queue SET reply=?, status='delivery', final_status=?, "
+                       "delivery_claim_at=NULL, delivery_next_at=NULL WHERE id=? AND status='started'",
+                       (str(reply), str(final_status or "done"), queue_id))
+
+    def claim_queued_delivery(self, thread_key, queue_id=None):
+        """Claim one reply delivery for *thread_key*: the named row, or the oldest waiting.
+
+        Mirrors ``ConversationStore.claim_delivery``: a ``delivering`` row is a send a process
+        started; one THIS process still holds is left alone, one a dead process left is returned
+        with ``delivery_ambiguous`` so the caller reconciles it against the adapter's own evidence
+        before re-sending. Attempts beyond the bound settle the row as failed, keeping the reply.
+        """
+        now = _now()
+        with self.lock, self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            query = ("SELECT * FROM local_task_queue WHERE processed=0 "
+                     "AND status IN ('delivery','delivering') AND COALESCE(delivery_next_at,0) <= ? "
+                     "AND ")
+            params: list = [now]
+            if queue_id is not None:
+                query += "id=? "
+                params.append(queue_id)
+            else:
+                query += "thread_key=? "
+                params.append(thread_key)
+            query += "ORDER BY id"
+            for row in db.execute(query, params).fetchall():
+                ambiguous = row["status"] == "delivering"
+                if ambiguous and row["id"] in self._inflight:
+                    continue  # this process's own in-flight send: never re-claim it
+                attempts = int(row["delivery_attempts"] or 0) + 1
+                if attempts > DELIVERY_MAX_ATTEMPTS:
+                    db.execute("UPDATE local_task_queue SET status='failed', processed=1, "
+                               "error='Reply delivery attempts exhausted', delivery_claim_at=NULL, "
+                               "delivery_next_at=NULL WHERE id=?", (row["id"],))
+                    self._inflight.discard(row["id"])
+                    continue
+                db.execute("UPDATE local_task_queue SET status='delivering', delivery_attempts=?, "
+                           "delivery_claim_at=? WHERE id=?", (attempts, now, row["id"]))
+                self._inflight.add(row["id"])
+                claimed = db.execute("SELECT * FROM local_task_queue WHERE id=?",
+                                     (row["id"],)).fetchone()
+                result = dict(claimed)
+                result["delivery_ambiguous"] = ambiguous
+                return result
+            db.rollback()
+            return None
+
+    def ack_queued_delivery(self, queue_id):
+        """Record an adapter-confirmed send of a queued reply."""
+        with self.lock, self._db() as db:
+            db.execute("UPDATE local_task_queue SET status=COALESCE(final_status,'done'), "
+                       "processed=1, error=NULL, delivery_claim_at=NULL, delivery_next_at=NULL "
+                       "WHERE id=?", (queue_id,))
+        self._inflight.discard(queue_id)
+
+    def fail_queued_delivery(self, queue_id, error):
+        """Release a failed send for a bounded, backed-off retry, or settle it failed.
+
+        ``delivery_attempts`` was incremented by the claim. A retired row keeps its stored reply
+        and its error; nothing re-runs the turn to redeliver text.
+        """
+        now = _now()
+        with self.lock, self._db() as db:
+            row = db.execute("SELECT delivery_attempts FROM local_task_queue WHERE id=?",
+                             (queue_id,)).fetchone()
+            attempts = int(row["delivery_attempts"] or 0) if row else 0
+            retired = attempts >= DELIVERY_MAX_ATTEMPTS
+            delay = 0.0 if retired else min(
+                DELIVERY_BACKOFF_BASE_SECONDS * (2 ** max(attempts - 1, 0)),
+                DELIVERY_BACKOFF_MAX_SECONDS)
+            # A retired delivery settles as ``failed`` — not the turn's own ``final_status`` — so a
+            # reply the transport never carried is never mistaken for one the user received; the
+            # stored reply and the error stay on the row for an explicit hand recovery.
+            db.execute(
+                "UPDATE local_task_queue SET status=CASE WHEN ? THEN 'failed' ELSE 'delivery' END, "
+                "processed=?, error=?, delivery_claim_at=NULL, delivery_next_at=? WHERE id=?",
+                (1 if retired else 0, 1 if retired else 0, str(error)[:2000], now + delay, queue_id))
+        self._inflight.discard(queue_id)
+
     def started_queued(self, thread_key):
         """Messages claimed by a process that then died: started, and not claimed by this one."""
         with self._db() as db:
-            rows = db.execute("SELECT * FROM local_task_queue WHERE thread_key=? AND status='started' ORDER BY id",
+            rows = db.execute("SELECT * FROM local_task_queue WHERE thread_key=? AND processed=0 "
+                              "AND status='started' ORDER BY id",
                               (thread_key,)).fetchall()
         return [dict(row) for row in rows if row["id"] not in self._inflight]
 
@@ -598,16 +742,31 @@ class MercuryTaskService:
         task.add_done_callback(lambda _task: self.watchers.pop(task_id, None))
         return task
 
-    async def _send(self, runner, source, text):
+    async def _send(self, runner, source, text, *, reply_to=None):
+        """Send one local-task notice and report whether the adapter confirmed it.
+
+        Returns True only on an adapter-confirmed send: a raised exception or a ``SendResult`` that
+        reports a failure is a not-delivered notice, and the caller (a bounded retry, or the
+        completion claim) must keep it owed. ``metadata={'notify': True}`` marks it as the turn's
+        final reply so the adapter records it in its own recovery ledger (the evidence a later
+        ambiguous send is reconciled against).
+        """
         if not text:
-            return
+            return False
         adapter = runner._delivery_adapter_for(source)
         if adapter is None:
-            return
+            return False
         try:
-            await adapter.send(source.chat_id, text)
+            result = await adapter.send(source.chat_id, text, reply_to=reply_to,
+                                        metadata={"notify": True})
         except Exception:
             logger.exception("Mercury local task notification delivery failed")
+            return False
+        if getattr(result, "success", True) is False:
+            logger.warning("Mercury local task notification rejected: %s",
+                           getattr(result, "error", None))
+            return False
+        return True
 
     def _apply_events(self, task, events, cursor):
         task_id = task["task_id"]
@@ -1005,25 +1164,39 @@ class MercuryTaskService:
     async def recover_queued(self, runner, source, thread_key):
         """Run what the durable queue still holds for this conversation, oldest first.
 
-        A message the host died inside (claimed, never settled) is reported and retired rather than
-        re-run — it may have been partly actioned. Every message that never started runs, exactly
-        once: each row is claimed atomically before its turn, so a second pass finds nothing.
+        Three passes: a reply whose turn already ran is re-sent without re-running inference
+        (bounded, receipt-checked); a message the host died inside (claimed, never settled) is
+        reported and retired rather than re-run — it may have been partly actioned; and every
+        message that never started runs exactly once (each row is claimed atomically before its
+        turn). The replies those turns produce are delivered by the same durable path.
         """
-        from .gateway import MercuryChat
-        chat = MercuryChat()
+        if runner._delivery_adapter_for(source) is None:
+            # No transport now: nothing can be delivered, and every owed row keeps its state so a
+            # later pass (or boot) delivers it. Not a delivery attempt.
+            return
+        await self._drain_queued_deliveries(runner, source, thread_key)
         for stale in self.store.started_queued(thread_key):
             await self._send(runner, source,
                              "A message queued before the restart may have been partly actioned, so I "
                              "did not run it again. Send it again if the answer never arrived.")
             self.store.finish_queued(stale["id"], error="Host restarted during this queued message",
                                      status="interrupted")
+        from .gateway import MercuryChat
+        chat = MercuryChat()
         while True:
             queued = self.store.claim_queued(thread_key)
             if queued is None:
-                return
+                break
             await self._run_queued(runner, source, chat, queued)
+        await self._drain_queued_deliveries(runner, source, thread_key)
 
     async def _run_queued(self, runner, source, chat, queued):
+        """Run one claimed queued message's turn, then hand its reply to the delivery path.
+
+        Inference happens exactly once. The reply is STORED before it is sent
+        (:meth:`LocalStore.record_queued_reply`), so a failed or ambiguous send is retried without
+        running the turn again — the reply is the only thing re-sent.
+        """
         try:
             files = json.loads(queued.get("files_json") or "[]")
             result = await asyncio.to_thread(chat.send, queued["thread_key"], queued["text"], files)
@@ -1032,13 +1205,50 @@ class MercuryTaskService:
                 reply += "\n\n*(Note: this exchange could not be saved to memory.)*"
             if not reply.strip():
                 reply = "I couldn't produce a reply to the queued message. Nothing was claimed as saved."
-            await self._send(runner, source, reply)
         except (ControlRoomError, OSError, RuntimeError, ValueError) as error:
-            await self._send(runner, source,
-                             f"I couldn't answer the queued message; it was not saved: {error}")
-            self.store.finish_queued(queued["id"], error=str(error)[:2000], status="failed")
+            notice = f"I couldn't answer the queued message; it was not saved: {error}"
+            if runner._delivery_adapter_for(source) is None:
+                self.store.finish_queued(queued["id"], error=str(error)[:2000], status="failed")
+                return
+            self.store.record_queued_reply(queued["id"], notice, final_status="failed")
+            await self._deliver_queued_reply(runner, source, queued["id"])
             return
-        self.store.finish_queued(queued["id"])
+        self.store.record_queued_reply(queued["id"], reply)
+        if runner._delivery_adapter_for(source) is None:
+            return  # stays in 'delivery'; a later recovery sends the stored reply
+        await self._deliver_queued_reply(runner, source, queued["id"])
+
+    async def _deliver_queued_reply(self, runner, source, queue_id):
+        """Claim and deliver one stored reply; True once acknowledged, retired or owned elsewhere."""
+        claimed = self.store.claim_queued_delivery(None, queue_id)
+        if claimed is None:
+            # Already acknowledged, retired, or waiting out its backoff: nothing to send now.
+            return True
+        return await self._deliver_claimed_queued_reply(runner, source, claimed)
+
+    async def _drain_queued_deliveries(self, runner, source, thread_key):
+        """Deliver every stored reply this conversation still owes, oldest first."""
+        while True:
+            claimed = self.store.claim_queued_delivery(thread_key)
+            if claimed is None:
+                return
+            await self._deliver_claimed_queued_reply(runner, source, claimed)
+
+    async def _deliver_claimed_queued_reply(self, runner, source, claimed):
+        """Send one claimed reply, reconciling an ambiguous claim against adapter evidence."""
+        adapter = runner._delivery_adapter_for(source)
+        reply_to = claimed.get("message_id")
+        if claimed.get("delivery_ambiguous") and delivery_evidence(adapter, reply_to):
+            # A dead process claimed this send and the adapter attests the reply went out.
+            self.store.ack_queued_delivery(claimed["id"])
+            return True
+        delivered = await self._send(runner, source, str(claimed.get("reply") or ""),
+                                     reply_to=reply_to)
+        if not delivered:
+            self.store.fail_queued_delivery(claimed["id"], "the adapter reported a failed send")
+            return False
+        self.store.ack_queued_delivery(claimed["id"])
+        return True
 
     async def _finalize(self, runner, source, task_id):
         task = self.store.get_task(task_id)
@@ -1064,7 +1274,12 @@ class MercuryTaskService:
         if task.get("error"):
             lines.append("Error: " + task["error"][:2000])
         lines.append("Returned to chat.")
-        await self._send(runner, source, "\n\n".join(lines))
+        delivered = await self._send(runner, source, "\n\n".join(lines))
+        if not delivered and self.store.release_completion(task_id):
+            # The task has already happened; only its final notice is owed. Keep the row in
+            # FINALIZING_LOCAL_TASK so a later finalize re-sends the same notice (bounded by
+            # COMPLETION_MAX_ATTEMPTS) rather than returning to chat on a notice never delivered.
+            return
         updates = {"state": "CHAT", "finished_at": _now()}
         if status == "cancelled":
             # A cancelled task is terminal: no decision is pending and no checkpoint will be

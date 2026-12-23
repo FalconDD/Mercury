@@ -33,8 +33,8 @@ from pathlib import Path
 from . import terminal_outcome
 from .control_room import ControlRoomClient, ControlRoomError, turn_core_fields
 from .cores import CoreDirectory
-from .notify import (bind_dispatch_origins, claim_notify_requests, notifier_for,
-                     origin_from_source)
+from .notify import (bind_dispatch_origins, claim_notify_requests, delivery_evidence,
+                     notifier_for, origin_from_source)
 from .yolo import YoloStore, operator_key
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,14 @@ RECALL_LIMIT = 8
 CHAIN_LIMIT = 16
 PENDING_STATES = ("starting", "watching", "awaiting_decision", "awaiting_approval")
 TERMINAL_STATES = ("done", "cancelled", "failed")
+# Delivery is a bounded, receipt-checked step separate from the turn's own settlement: a
+# failed send stays owed and is retried a few times, and only an adapter-confirmed send
+# records ``delivered``. A claim held longer than the grace window was a process that died
+# mid-send, so its send is ambiguous and must be reconciled against adapter evidence.
+DELIVERY_MAX_ATTEMPTS = 5
+DELIVERY_CLAIM_GRACE_SECONDS = 300.0
+DELIVERY_RETRY_BASE_SECONDS = 5.0
+DELIVERY_RETRY_MAX_SECONDS = 300.0
 _HEX_ID = re.compile(r"[a-f0-9]{32}")
 # Control Room's live native-turn approval contract, from the host's own event log: the page
 # ``status`` is ``approval`` exactly while the host holds an approval; an ``approval`` event adds a
@@ -247,7 +255,15 @@ class ConversationStore:
                                      # The exact registry definition the turn was started with, so a
                                      # later turn or restart can re-send it verbatim rather than
                                      # re-resolve a card the registry may have since changed.
-                                     ("core_snapshot", "TEXT")):
+                                     ("core_snapshot", "TEXT"),
+                                     # Delivery is tracked apart from the turn's state: ``delivered``
+                                     # is the acknowledgement, these describe the attempt that is
+                                     # owed, in flight, or awaiting a bounded retry.
+                                     ("delivery_status", "TEXT NOT NULL DEFAULT 'pending'"),
+                                     ("delivery_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("delivery_claim_at", "REAL"),
+                                     ("delivery_next_at", "REAL"),
+                                     ("delivery_error", "TEXT")):
                 self._add_column(db, name, definition)
             db.execute("""CREATE TABLE IF NOT EXISTS conversation_queue (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -296,7 +312,9 @@ class ConversationStore:
                 "pending_approvals=NULL, announced_approvals=NULL, "
                 "message_id=excluded.message_id, "
                 "grant_workspace=excluded.grant_workspace, grant_mode=excluded.grant_mode, "
-                "state='watching', delivered=0, error=NULL, updated_at=excluded.updated_at",
+                "state='watching', delivered=0, delivery_status='pending', delivery_attempts=0, "
+                "delivery_claim_at=NULL, delivery_next_at=NULL, delivery_error=NULL, error=NULL, "
+                "updated_at=excluded.updated_at",
                 (str(thread_key), conversation_id, session_id, turn_id, core_id, core_snapshot,
                  str(question or ""), json.dumps(list(recall_ids or [])), message_id,
                  grant_workspace, grant_mode, now, now),
@@ -309,6 +327,8 @@ class ConversationStore:
             "recall_ids", "grant_workspace", "grant_mode", "pending_decision",
             "decision_notified", "event_session", "event_cursor", "pending_approvals",
             "announced_approvals", "message_id", "state", "delivered", "error",
+            "delivery_status", "delivery_attempts", "delivery_claim_at", "delivery_next_at",
+            "delivery_error",
         }
         values = {key: value for key, value in fields.items() if key in allowed}
         if not values:
@@ -320,37 +340,106 @@ class ConversationStore:
                        (*values.values(), str(thread_key)))
 
     def claim_delivery(self, thread_key):
-        """Take the row's one delivery claim. True only for the claimer that won.
+        """Claim one bounded delivery attempt and return its row, or ``None``.
 
-        Claim-before-send, so a restart that finds the row settled can never send
-        the same answer a second time. An answer whose send failed stays settled
-        rather than risking a duplicate.
+        The claim never records success: only :meth:`ack_delivery` does, after the
+        adapter confirms the send. A claim left by a live process is left alone; one
+        older than the grace window was a process that died mid-send, so the returned
+        row carries ``delivery_ambiguous`` and the caller reconciles it against the
+        adapter's own delivery evidence before resending. Attempts beyond the bound
+        retire the answer as ``failed`` while leaving it recoverable by hand.
         """
+        now = _now()
         with self.lock, self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT delivered FROM conversation_turns WHERE thread_key=?",
-                             (str(thread_key),)).fetchone()
+            row = db.execute(
+                "SELECT delivered, delivery_status, delivery_attempts, delivery_claim_at, "
+                "delivery_next_at FROM conversation_turns WHERE thread_key=?",
+                (str(thread_key),)).fetchone()
             if row is None or row["delivered"]:
                 db.rollback()
-                return False
-            db.execute("UPDATE conversation_turns SET delivered=1, state='done', updated_at=? "
-                       "WHERE thread_key=?", (_now(), str(thread_key)))
-        return True
+                return None
+            status = str(row["delivery_status"] or "pending")
+            if status == "failed":
+                db.rollback()
+                return None
+            claimed_at = float(row["delivery_claim_at"] or 0)
+            ambiguous = status == "claimed" and now - claimed_at >= DELIVERY_CLAIM_GRACE_SECONDS
+            if status == "claimed" and not ambiguous:
+                db.rollback()
+                return None
+            if float(row["delivery_next_at"] or 0) > now:
+                db.rollback()
+                return None
+            attempts = int(row["delivery_attempts"] or 0) + 1
+            if attempts > DELIVERY_MAX_ATTEMPTS:
+                db.execute(
+                    "UPDATE conversation_turns SET delivery_status='failed', delivery_claim_at=NULL, "
+                    "delivery_next_at=NULL, updated_at=? WHERE thread_key=?",
+                    (now, str(thread_key)))
+                db.rollback()
+                return None
+            db.execute(
+                "UPDATE conversation_turns SET delivery_status='claimed', delivery_attempts=?, "
+                "delivery_claim_at=?, delivery_error=NULL, updated_at=? WHERE thread_key=?",
+                (attempts, now, now, str(thread_key)))
+            claimed = db.execute("SELECT * FROM conversation_turns WHERE thread_key=?",
+                                 (str(thread_key),)).fetchone()
+        result = dict(claimed)
+        result["delivery_ambiguous"] = ambiguous
+        return result
+
+    def ack_delivery(self, thread_key):
+        """Record an adapter-confirmed send: the answer is delivered exactly once."""
+        with self.lock, self._db() as db:
+            db.execute(
+                "UPDATE conversation_turns SET delivered=1, delivery_status='sent', "
+                "delivery_claim_at=NULL, delivery_next_at=NULL, delivery_error=NULL, updated_at=? "
+                "WHERE thread_key=?", (_now(), str(thread_key)))
+
+    def fail_delivery(self, thread_key, error):
+        """Release a failed attempt for a bounded later retry, or retire it.
+
+        ``delivery_attempts`` was incremented by the claim. Retries back off and stop
+        at the bound; the answer stays stored and undelivered either way, so nothing
+        re-runs inference to redeliver it and a retired row can be recovered explicitly.
+        """
+        now = _now()
+        with self.lock, self._db() as db:
+            row = db.execute("SELECT delivery_attempts FROM conversation_turns WHERE thread_key=?",
+                             (str(thread_key),)).fetchone()
+            attempts = int(row["delivery_attempts"] or 0) if row else 0
+            retired = attempts >= DELIVERY_MAX_ATTEMPTS
+            delay = 0.0 if retired else min(
+                DELIVERY_RETRY_BASE_SECONDS * (2 ** max(attempts - 1, 0)),
+                DELIVERY_RETRY_MAX_SECONDS)
+            db.execute(
+                "UPDATE conversation_turns SET delivery_status=?, delivery_claim_at=NULL, "
+                "delivery_next_at=?, delivery_error=?, updated_at=? WHERE thread_key=?",
+                ("failed" if retired else "pending", now + delay, str(error)[:2000], now,
+                 str(thread_key)))
 
     def pending_thread_keys(self):
         """Conversations whose answer is still owed (the restart recovery reads this)."""
         with self._db() as db:
-            placeholders = ",".join("?" for _ in PENDING_STATES)
             rows = db.execute(
-                f"SELECT thread_key FROM conversation_turns WHERE delivered=0 "
-                f"AND state IN ({placeholders}) ORDER BY updated_at",
-                (*PENDING_STATES,)).fetchall()
+                "SELECT thread_key FROM conversation_turns WHERE delivered=0 "
+                "AND COALESCE(delivery_status,'pending') IN ('pending','claimed') "
+                "ORDER BY updated_at").fetchall()
         return [row["thread_key"] for row in rows]
 
     def busy(self, thread_key):
-        """A turn whose answer is still owed: a new message must queue behind it."""
+        """A turn whose answer is still owed: a new message must queue behind it.
+
+        A finished turn whose answer has not been acknowledged keeps the conversation
+        busy too, so the next message cannot overwrite an answer that is still owed.
+        """
         row = self.get(thread_key)
-        return bool(row and not row["delivered"] and row["state"] in PENDING_STATES)
+        if row is None or row["delivered"]:
+            return False
+        if row["state"] in PENDING_STATES:
+            return True
+        return str(row.get("delivery_status") or "pending") != "failed"
 
     # -- durable ingress behind the live turn ------------------------------------
     def enqueue(self, thread_key, text, message_id=None):
@@ -830,12 +919,62 @@ class ConversationService:
             logger.exception("Mercury conversation acceptance receipt delivery failed")
 
     async def _send(self, runner, source, text, *, reply_to=None):
+        """Send one outbound reply and report whether the adapter confirmed it.
+
+        A ``SendResult`` that reports a failure is a not-delivered reply: the caller must keep it
+        owed rather than record a success the platform never gave (the Discord adapter returns a
+        failed, retryable result when its transport is down).
+        """
         if not text:
             return False
         adapter = runner._delivery_adapter_for(source)
         if adapter is None:
             return False
-        await adapter.send(source.chat_id, text, reply_to=reply_to)
+        result = await adapter.send(source.chat_id, text, reply_to=reply_to,
+                                    metadata={"notify": True})
+        if getattr(result, "success", True) is False:
+            logger.warning("Mercury conversation reply rejected: %s",
+                           getattr(result, "error", None))
+            return False
+        return True
+
+    async def _deliver_answer(self, runner, source, thread_key):
+        """Deliver one settled answer exactly once, with a bounded, receipt-checked retry.
+
+        The claim is taken before the send but records no success; only an adapter-confirmed send
+        (or, for a send a dead process left ambiguous, the adapter's own recovery evidence) records
+        ``delivered``. A failure is released for a backed-off retry, and the STORED answer is what
+        is re-sent, so inference never runs again to redeliver it. Returning True means nothing more
+        will be sent (delivered, retired, or already claimed); False keeps the answer owed.
+        """
+        adapter = runner._delivery_adapter_for(source)
+        if adapter is None:
+            # No transport answers this conversation: nothing to attempt, and the answer stays
+            # owed so a later boot that can reach the bot delivers it. This is not an attempt.
+            return False
+        claimed = self.store.claim_delivery(thread_key)
+        if claimed is None:
+            row = self.store.get(thread_key)
+            if row is None or row.get("delivered"):
+                return True
+            # A retired answer is settled; anything else (a live claim, or one waiting out its
+            # backoff) is still owed, so the caller keeps polling.
+            return str(row.get("delivery_status") or "pending") == "failed"
+        if claimed.get("delivery_ambiguous") and delivery_evidence(adapter, claimed.get("message_id")):
+            # A previous process died mid-send and the adapter itself attests the reply went out.
+            self.store.ack_delivery(thread_key)
+            return True
+        try:
+            delivered = await self._send(runner, source, str(claimed.get("answer") or ""),
+                                         reply_to=claimed.get("message_id"))
+        except Exception as error:
+            logger.exception("Mercury conversation answer delivery failed")
+            self.store.fail_delivery(thread_key, error)
+            return False
+        if not delivered:
+            self.store.fail_delivery(thread_key, "the adapter reported a failed send")
+            return False
+        self.store.ack_delivery(thread_key)
         return True
 
     async def poll_once(self, runner, source, thread_key):
@@ -847,8 +986,13 @@ class ConversationService:
         # the notification and dispatch-origin rows it recorded (a request made and honoured within
         # the same turn, or a first-turn race), and binding is idempotent.
         await self._bind_turn_requests(runner, source, thread_key, row)
-        if row.get("state") in TERMINAL_STATES or row.get("delivered"):
+        if row.get("delivered"):
             return True
+        if row.get("state") in TERMINAL_STATES:
+            # The turn already settled; only its acknowledgement is still owed. Delivering the
+            # stored answer never re-runs inference, so a restart, a late transport or a backed-off
+            # retry lands here rather than through the chain read below.
+            return await self._deliver_answer(runner, source, thread_key)
         if not row.get("conversation_id") or not row.get("turn_id"):
             return False
         mind_id = self._mind_id()
@@ -885,18 +1029,7 @@ class ConversationService:
                            row.get("turn_id"), outcome.diagnostic())
             answer = outcome.text
         self.store.update(thread_key, state="done", answer=answer, pending_approvals=None)
-        if not self.store.claim_delivery(thread_key):
-            return True
-        try:
-            delivered = await self._send(runner, source, answer, reply_to=row.get("message_id"))
-        except Exception:
-            logger.exception("Mercury conversation answer delivery failed")
-            return True
-        if not delivered:
-            # No transport: restore the claim so a later boot still delivers it.
-            self.store.update(thread_key, delivered=0, state="watching")
-            return False
-        return True
+        return await self._deliver_answer(runner, source, thread_key)
 
     async def _poll_approvals(self, runner, source, thread_key, row):
         """Surface the native approvals a live turn is holding, and clear them when it stops.
