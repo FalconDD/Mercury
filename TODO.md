@@ -253,6 +253,14 @@ audit-driven work list and is independent of Control Room's TODO.
       JST, `code_sha` `cf022d8d68c`); Vesta's host MainPID 1442306 (05:51:24 JST) running
       Control-Room-stable `f7528a20de`. Published to `origin/main` 2026-12-24 JST. Evidence:
       [STATUS.md](STATUS.md).
+- [ ] **Vesta's workshop note deployed.** `mercury/workshop.py` and the `_chat_turn`
+      composition are committed locally (`scripts/run_tests.sh
+      tests/test_mercury_workshop.py -q` → 9 passed), reading `GET /api/workshop` from
+      Mercury's personal Control Room. Deployment needs Control Room's route to exist
+      first, so it is a paired restart: Vesta's host (`mercury-mycelium`, which runs
+      Control-Room-stable's `host.py`) serves the route, and `mercury-gateway` carries
+      the composition. No `TMPDIR` relocation (the sandbox's own `TMPDIR` stays put).
+      Evidence: [STATUS.md](STATUS.md).
 - [ ] Restart twice and confirm a queued input executes exactly once across both boots.
 - [ ] After authorization: one controlled live check of Discord delivery with a synthetic
       send — transport down leaves the reply owed, transport back delivers the STORED reply;

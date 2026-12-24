@@ -491,6 +491,40 @@ then returned to conversational mode on its own.
 | Vesta's host | `mercury-mycelium.service`, MainPID 1442306, started 2026-12-24 05:51:24 JST — `/home/aomukai/Control-Room-stable/personal/host.py` at Control-Room-stable `f7528a20de`, whose native launch carries the account's session runtime (`XDG_RUNTIME_DIR` and the session bus), so `systemctl --user` answers from the agent |
 | Return to conversational mode | recorded by the operator — the task settled and the mind answered normally afterwards |
 
+## Vesta's workshop note — read from her own Control Room, 2026-12-24 JST
+
+Control Room owns the workshop location, so Mercury keeps no second configuration:
+`mercury/workshop.py` reads `GET /api/workshop` from Mercury's **personal** Control Room
+(`MERCURY_PERSONAL_ROOT` / `MERCURY_PERSONAL_PORT`, default
+`~/.local/share/mercury/mycelium` and port 8877 — the host whose active mind is Vesta,
+running Control-Room-stable's `host.py`). The cached answer (300 s) is appended to the
+turn's system prompt beside `MERCURY_PROMPT` in `mercury/proxy.py::_chat_turn`: the
+first system message gains it, and a turn with no system message gets a new one
+carrying both.
+
+Every failure is a silent absence — a host too old to have the route (404), an
+unreachable or misconfigured host, an unreadable body, a non-v1 or incomplete payload —
+because the note is housekeeping guidance, not an execution contract: a turn must not
+break because a scratch directory could not be named. The client validates only the
+payload's shape (version 1, a non-empty `workshop` and `mind.name`, a non-empty
+`instruction`) and deliberately does **not** cross-check the instruction text against the
+path, so Control Room's wording stays Control Room's alone.
+
+No `TMPDIR` relocation: the sandbox sets its `TMPDIR` inside itself
+(`personal/agent_sandbox.py`), so pointing it at a workshop would break sandboxed turns;
+the bootstrap note is the only channel. See `STATUS.md` → *Per-mind workshop directories*
+in Control Room.
+
+**Verified (2026-12-24), in this checkout:**
+- `scripts/run_tests.sh tests/test_mercury_workshop.py -q` → **9 passed** (strict v1
+  payload; absent route; malformed bodies; a misconfigured binding; a closed port; the
+  one-read-then-held cache; and the note reaching both `_chat_turn` composition
+  branches beside `MERCURY_PROMPT`).
+
+Committed locally; **not deployed**. Vesta's host still runs the pre-route `host.py`, so
+`/api/workshop` answers 404 and the note is absent until that host (and Mercury's
+gateway, for `proxy.py`) restarts in an authorized window.
+
 ## Limits
 
 A1/A2 do not repair A3–A8, S1–S5 or D1–D2. A3's cutover is deployed and

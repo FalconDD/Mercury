@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
-from . import core_routes, identity
+from . import core_routes, identity, workshop
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, CoreSelectionStore
 from .dispatch_view import (MAX_RESULT_PAGE, TERMINAL_STATES, _dispatch_brief,
@@ -2154,10 +2154,11 @@ def _chat_turn(payload, scope):
     if _is_auxiliary_completion(payload, messages):
         return _upstream({**payload, "stream": False})
     first_system = next((m for m in messages if m.get("role") == "system"), None)
+    surface_prompt = MERCURY_PROMPT + workshop.note()
     if first_system is not None:
-        first_system["content"] = str(first_system.get("content") or "") + MERCURY_PROMPT
+        first_system["content"] = str(first_system.get("content") or "") + surface_prompt
     else:
-        messages.insert(0, {"role": "system", "content": MERCURY_PROMPT.strip()})
+        messages.insert(0, {"role": "system", "content": surface_prompt.strip()})
     request_key = _request_key(messages)
     resumed = STATE.take_turn(request_key, scope)
     if resumed is not None:
