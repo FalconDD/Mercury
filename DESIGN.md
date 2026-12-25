@@ -32,8 +32,9 @@ mercury-next/
     source.py             # NEW native: SessionSource (replaces gateway.session.SessionSource)
     display.py            # EXTRACTED: tool emoji/verb/preview (replaces agent.display.*)
     ...                   # ported integration core (see table)
-    transport/            # TO BUILD: delivery, attachments, inbound/outbound, reconnect
-    platforms/            # TO BUILD: messenger adapters (Discord first) + registry
+    __main__.py           # the entry point: config → host → adapters → notifier → serve
+    transport/            # BUILT: base (send/ledger/turn loop), delivery, attachments, events, inbound
+    platforms/            # BUILT: registry + discord/ (more adapters to be ported)
     skills/               # TO BUILD/EXTRACT: procedural skill learning + maintenance
   tests/
 ```
@@ -69,15 +70,19 @@ import sites needed changing (see Compatibility). Roles:
 1. **Scaffold + port the integration core** (this session) — done: the 23 `mercury/*.py` modules
    are ported, the three donor import sites are redirected to `platform.py` / `source.py` /
    `display.py`, and `pytest` passes (all modules import; no donor-tree import remains).
-2. **Transport** — extract delivery ledger, attachments, inbound/outbound, reconnect from
-   `donor/gateway/` into `mercury/transport/`; define Mercury's host/runner interface (the donor
-   passed a gateway `runner` object into `mercury.gateway`; Mercury defines its own protocol).
-3. **Messenger adapters** — port `donor/plugins/platforms/<name>/` into `mercury/platforms/<name>/`
-   with a Mercury-native adapter base and registry; Discord first, then the other supported set.
-4. **Skills** — extract procedural skill learning + maintenance from
-   `donor/agent/curator*.py` + `donor/agent/skill*.py`, without external marketplaces/databases.
-5. **Entry point** — `mercury/__main__.py` host that wires transport + adapters + Control Room
-   bridge + notifier.
+2. **Transport** — done: `mercury/transport/` (delivery ledger, attachments, events, inbound
+   pump, adapter base) and `mercury/host.py` (Mercury's own `MercuryHost` runner protocol,
+   replacing the donor's gateway `runner`).
+3. **Messenger adapters** — Discord done (`mercury/platforms/discord/` on the Mercury-native base
+   + static registry); the rest of the supported set remains.
+4. **Skills** — done by the ported `mercury/skills.py`: the procedural skill library
+   (list/resolve/view, create/update/patch/write_file/remove_file with rationale+evidence+
+   authorization, versioned before/after snapshots, revisions and rollback, and a `main()` CLI).
+   The donor's curator/background auto-mutation (`agent/curator*.py`, the usage counter and nudge
+   hooks) is **deliberately not carried**: Mercury's library states in its own docstring that
+   nothing runs on a successful use or a chat turn, so creation and updates stay exceptional and
+   operator-authorised. No external marketplaces or databases, as the authority table requires.
+5. **Entry point** — done: `mercury/__main__.py` wires config + host + adapters + notifier.
 6. **Verify** — reuse donor tests that verify Mercury behaviour. Done for the core: 23 of the 25
    `donor/tests/test_mercury_*.py` files are ported with only the `gateway.config.Platform` /
    `gateway.session.SessionSource` imports redirected to `mercury.platform` / `mercury.source`
@@ -185,5 +190,21 @@ So the transport slice is:
   (dead-client, empty, chunking, thread target, refusal, reply reference, allowed_mentions),
   edit/delete/typing, and the registry. discord.py is not installed, so connection paths run only
   against the stub.
-  Next: `mercury/__main__.py` (build config, `MercuryHost`, create/connect/register the adapter,
-  spawn the notifier, serve until stopped). `test_mercury_isolation.py` stays deferred.
+- 2026-12-25: the entry point written. `mercury/__main__.py` is what the `mercury` console script
+  runs: `load_config()` (the core's normalized keys via `cores.load_core_config`, plus the raw
+  `platforms` map read from the same `~/.local/share/mercury/config.json` / `MERCURY_CONFIG`),
+  `build_adapters()` (one adapter per enabled platform entry — each entry is that adapter's own
+  keyword arguments, `enabled` gates it; an entry naming an unregistered platform is skipped with
+  an error), `connect_adapters()` (connect each, register only the ones that came up), then
+  `_serve`: set `host._running`, `spawn_mercury_notifier` (the notification sweep plus the
+  durable-queue replay), and block on SIGINT/SIGTERM before `host.stop()`. A boot with no
+  connected platform logs and exits 1 rather than idling. The `platforms` config key is the
+  surface: `{"discord": {"enabled": true, "allowed_users": [...], "allowed_roles": [...]}}`,
+  the bot token staying in `DISCORD_BOT_TOKEN`. `tests/test_mercury_main.py` (11) locks the
+  config merge and env override, adapter construction/gating, the connect→register rows, and both
+  exit codes; the CLI reports `--version` and the no-platform path was smoke-run for real.
+  Mercury is assembled end to end: core + transport + host + Discord adapter + entry point, and
+  the procedural-skill library was already carried by the core port (`skills.py`; the donor
+  curator is excluded by design — see extraction order step 4). Remaining: the other messenger
+  adapters (step 3) and `test_mercury_isolation.py` (deferred — imports donor `gateway.run` /
+  `hermes_cli`).
