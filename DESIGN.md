@@ -169,4 +169,21 @@ So the transport slice is:
   now binds the adapter back to the host and `stop()` cancels its turns before disconnecting.
   `tests/test_messenger_runner.py` (6) locks the reply shape, the queueing/ordering rows, the
   durable-record-before-ack ordering, error and refusal paths, and cancellation.
-  Next: the Discord adapter package plus `mercury/__main__.py`.
+- 2026-12-25: the Discord adapter ported. `mercury/platforms/discord/` carries `DiscordAdapter`
+  (`BaseAdapter` subclass) and its registry registration: lazy `require_discord` (no discord.py at
+  import), `Intents`/`discord.Client` connect with an on_ready/on_message wiring that fast-fails a
+  dead or timed-out login, `_normalize_message` (pure, duck-typed: DM/thread/group chat types,
+  `SessionSource` + `MessageEvent` fields, self-mention stripped, attachments downloaded to local
+  paths), `_authorized`/`_role_authorized` (user-ID allowlist with `"*"` wildcard + guild-role
+  allowlist; roles never admit DMs; no allowlist denies once), `_send_impl` (chunked to 2000 via
+  `transport.chunk_message`, thread routing, `allowed_mentions` override, first-chunk reply
+  reference, degraded when offline), `edit_message`, `delete_message`, `send_typing`, and
+  `_resolve_channel` (cache then fetch). `transport.chunk_message` was added to `base.py` and
+  exported from `transport/__init__.py`. `tests/test_discord_adapter.py` (43) locks the chunker,
+  the normalizer shapes, the allowlist rows, the on_message gate, connect (ready / login-failure /
+  timeout / missing-library, via a stub `discord` module injected into `sys.modules`), send
+  (dead-client, empty, chunking, thread target, refusal, reply reference, allowed_mentions),
+  edit/delete/typing, and the registry. discord.py is not installed, so connection paths run only
+  against the stub.
+  Next: `mercury/__main__.py` (build config, `MercuryHost`, create/connect/register the adapter,
+  spawn the notifier, serve until stopped). `test_mercury_isolation.py` stays deferred.

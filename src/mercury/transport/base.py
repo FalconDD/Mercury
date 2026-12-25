@@ -49,6 +49,37 @@ logger = logging.getLogger(__name__)
 BUSY_ACK_TEXT = "Queued for the next turn. I'll respond once the current task finishes."
 
 
+def chunk_message(content: str, limit: int) -> list[str]:
+    """Split *content* into chunks of at most *limit* characters.
+
+    A platform's hard content cap (Discord's 2,000 chars) is the adapter's to enforce;
+    this is the shared splitter. It prefers to break on a newline, then a space, inside
+    the window and consumes the boundary (it is not duplicated into the next chunk), so
+    the reassembled chunks differ only by the whitespace that became a split point. A
+    window with no boundary is cut at the cap, so a run of unbroken text always makes
+    progress. Empty input yields no chunks (the caller sends nothing, not an empty message).
+    """
+    text = str(content or "")
+    if not text:
+        return []
+    limit = max(1, int(limit))
+    chunks: list[str] = []
+    while len(text) > limit:
+        window = text[:limit]
+        cut = window.rfind("\n")
+        if cut <= 0:
+            cut = window.rfind(" ")
+        if cut <= 0:  # no usable boundary: hard cut at the cap
+            chunks.append(window)
+            text = text[limit:]
+            continue
+        chunks.append(window[:cut])
+        text = text[cut + 1:]
+    if text:
+        chunks.append(text)
+    return chunks
+
+
 @dataclass
 class SendResult:
     """The outcome of one ``send``/``edit_message``.

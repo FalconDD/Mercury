@@ -4,7 +4,8 @@ The seam the ported integration core is written against, in one small package:
 
 - ``base``        — ``SendResult`` and ``BaseAdapter``, the ABC every messenger
                     adapter implements (send / edit / typing / evidence), with the
-                    delivery ledger wired into ``send`` for a turn's final reply.
+                    delivery ledger wired into ``send`` for a turn's final reply, plus
+                    the shared ``chunk_message`` splitter for a platform's content cap.
 - ``delivery``    — the durable delivery ledger: record the obligation before a
                     notify send, settle it from the result, so a reply lost to a
                     dead process is retried and a delivered one is not re-sent.
@@ -23,7 +24,7 @@ from __future__ import annotations
 from .attachments import (MAX_ATTACHMENT_BYTES, DownloadedAttachment, classify_attachment,
                           download_attachment, guess_mime, is_image_mime, is_text_like,
                           sanitize_filename)
-from .base import BaseAdapter, SendResult
+from .base import BaseAdapter, SendResult, chunk_message
 from .delivery import DeliveryLedger
 from .events import MessageEvent, MessageType
 from .inbound import InboundPump
@@ -31,6 +32,7 @@ from .inbound import InboundPump
 __all__ = [
     "BaseAdapter",
     "SendResult",
+    "chunk_message",
     "DeliveryLedger",
     "MessageEvent",
     "MessageType",

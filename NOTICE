@@ -14,6 +14,9 @@ Reused / adapted Hermes modules, with the nature of the reuse:
 | src/mercury/source.py              | gateway/session.py (`SessionSource`)   | Rewritten native: the field subset Mercury reads. |
 | src/mercury/display.py             | agent/display.py, agent/redact_approval_display.py | Extracted closure (tool emoji/verb/preview plus `sanitize_command_for_display`) with inherited deps replaced natively. |
 | tests/test_mercury_*.py, tests/waiting.py | tests/test_mercury_*.py, tests/waiting.py | Verbatim port; only `gateway.config.Platform` / `gateway.session.SessionSource` imports redirected to `mercury.platform` / `mercury.source`. |
+| src/mercury/transport/base.py, delivery.py, attachments.py, events.py, inbound.py | gateway/platforms/base*.py, gateway/platforms/attachments.py, gateway/session.py (`MessageEvent`/`MessageType`) | Rewritten native: Mercury's small adapter base + delivery ledger + attachment helpers + normalized inbound shape, trimmed to the messenger subset Mercury carries (streaming, TTS, exec-approval, kanban media dropped). |
+| src/mercury/platforms/discord/* | plugins/platforms/discord/* | Ported messenger subset onto Mercury's `transport.BaseAdapter`: connect/teardown, inbound authorisation + normalization, send/edit/delete/typing. Hermes-only surface (streaming drafts, TTS, exec-approval prompts, slash-confirm) dropped. |
+| src/mercury/host.py | gateway/run.py (runner surface reached by `mercury.gateway`) | Rewritten native: `MercuryHost` — the adapter lookup, supervised-task spawner, busy-path overflow queue and service slots the ported core reaches for. |
 
 Every Mercury module that carries extracted code keeps a module docstring naming
 its Hermes origin and the change made.
