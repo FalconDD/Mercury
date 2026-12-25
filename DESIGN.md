@@ -147,5 +147,14 @@ So the transport slice is:
   `test_mercury_review.py` is now ported (its three donor imports redirected to
   `mercury.platform`/`mercury.transport.events`/`mercury.source`); a new
   `tests/test_transport_contract.py` locks the seam. Only `test_mercury_isolation.py` remains
-  deferred (it needs donor `gateway.run`/`hermes_cli`). Next: the Discord adapter package plus
-  `mercury/host.py` and `mercury/__main__.py`.
+  deferred (it needs donor `gateway.run`/`hermes_cli`).
+- 2026-12-25: the runner object written. `mercury/host.py` defines `MercuryHost`, the fraction of
+  the donor gateway runner the ported core reaches for: the adapter lookup
+  (`_delivery_adapter_for`, fail-closed — a platform with no adapter, or one that is not connected,
+  delivers nothing), the supervised-task spawner (`_spawn_supervised`: tracked task, crash logged,
+  respawned on capped backoff, `_MAX_SUPERVISED_RESTARTS=5` rapid failures then `on_give_up`, a
+  healthy run resetting the count), the busy-path overflow queue (`_overflow_queue` /
+  `_stage_next_queued_event`, promoting the FIFO head into the adapter's single pending slot), the
+  `_running` flag and the three lazy service slots the core memoises. `tests/test_host.py` (15)
+  locks the lookup's fail-closed rows, the queue ordering, and the supervision lifecycle.
+  Next: the Discord adapter package plus `mercury/__main__.py`.
