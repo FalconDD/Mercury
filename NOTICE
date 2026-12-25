@@ -12,7 +12,8 @@ Reused / adapted Hermes modules, with the nature of the reuse:
 | src/mercury/*.py (integration core)| mercury/*.py                           | Verbatim port; three donor imports (`gateway.config.Platform`, `gateway.session.SessionSource`, `agent.display.*`) replaced by Mercury-native modules (`mercury/platform.py`, `mercury/source.py`, `mercury/display.py`). |
 | src/mercury/platform.py            | gateway/config.py (`Platform`)         | Rewritten native: static enum, no plugin-registry `_missing_`. |
 | src/mercury/source.py              | gateway/session.py (`SessionSource`)   | Rewritten native: the field subset Mercury reads. |
-| src/mercury/display.py             | agent/display.py                       | Extracted closure (tool emoji/verb/preview) with inherited deps replaced natively. |
+| src/mercury/display.py             | agent/display.py, agent/redact_approval_display.py | Extracted closure (tool emoji/verb/preview plus `sanitize_command_for_display`) with inherited deps replaced natively. |
+| tests/test_mercury_*.py, tests/waiting.py | tests/test_mercury_*.py, tests/waiting.py | Verbatim port; only `gateway.config.Platform` / `gateway.session.SessionSource` imports redirected to `mercury.platform` / `mercury.source`. |
 
 Every Mercury module that carries extracted code keeps a module docstring naming
 its Hermes origin and the change made.

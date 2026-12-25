@@ -78,8 +78,17 @@ import sites needed changing (see Compatibility). Roles:
    `donor/agent/curator*.py` + `donor/agent/skill*.py`, without external marketplaces/databases.
 5. **Entry point** — `mercury/__main__.py` host that wires transport + adapters + Control Room
    bridge + notifier.
-6. **Verify** — reuse donor tests that verify Mercury behaviour (adapters, delivery, attachments,
-   skills, the `tests/test_mercury_*` set); add coverage where extraction changed behaviour.
+6. **Verify** — reuse donor tests that verify Mercury behaviour. Done for the core: 23 of the 25
+   `donor/tests/test_mercury_*.py` files are ported with only the `gateway.config.Platform` /
+   `gateway.session.SessionSource` imports redirected to `mercury.platform` / `mercury.source`
+   (**469 passed**). `donor/tests/waiting.py` (`wait_until`) is copied as the shared poll helper.
+   Two files are deferred: `test_mercury_isolation.py` (imports `gateway.run` / `hermes_cli.*`) and
+   `test_mercury_review.py` (imports `gateway.platforms.event.MessageEvent`/`MessageType`, a
+   transport type Mercury has yet to define). Add coverage where a later extraction changes
+   behaviour.
+
+   The donor conftest's Hermes-hermetic fixtures are not needed: the Mercury tests use `tmp_path`
+   and `monkeypatch` only.
 
 ## Transport design (next slice)
 
@@ -113,9 +122,11 @@ So the transport slice is:
 
 ## Verification
 
-- Static: `python -m pytest` in `mercury-next/` (pythonpath=src).
-- The ported core is verified by importing every module and by the donor's own Mercury tests,
-  copied with imports redirected from `mercury.*` (unchanged) and donor-only deps removed.
+- Static: `python3 -m pytest` in `mercury-next/` (pythonpath=src).
+- The ported core is verified by importing every module and by the donor's own Mercury tests
+  (`tests/test_mercury_*.py`), copied with the two donor imports redirected and the donor-only
+  files deferred. 469 tests pass; the suite takes ~4.5 min (it exercises real HTTP servers and
+  polling waits).
 - Behaviour is checked against Mercury's intended functionality, not Hermes feature parity.
 
 ## Status
