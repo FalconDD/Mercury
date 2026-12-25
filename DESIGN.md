@@ -1,0 +1,127 @@
+# Mercury — design and extraction record
+
+Mercury is assembled from (a) the Mercury-specific integration code already written in the
+Hermes donor at `/home/aomukai/mercury/mercury/`, and (b) the components genuinely needed from
+Hermes. It is **not** a pruned Hermes. The donor is a donor and a working reference; it stays
+intact until the operator replaces the running installation.
+
+## Authority split
+
+| Concern | Authority |
+|---|---|
+| Core configuration, providers, inference, agentic execution, tool execution, delegation, context management, Ripcord, checkpoints, steering | **Control Room** |
+| Memory | **Mycelium** |
+| Messenger adapters + transport (delivery, attachments, reconnect) | **Mercury** |
+| Control Room / Vesta bridge (stateless chat, task orchestration, cancellation, async completion) | **Mercury** |
+| Procedural skill learning and maintenance | **Mercury** (no external marketplaces/databases) |
+| Compact tool/skill activity display | **Mercury** |
+
+Mercury must not duplicate Control Room or Mycelium responsibilities.
+
+## Target tree
+
+```
+mercury-next/
+  pyproject.toml          # package "mercury", src layout, stdlib-only core
+  LICENSE                 # MIT (Nous Research) — retained for attribution
+  NOTICE                  # module-by-module attribution
+  DESIGN.md               # this file
+  src/mercury/
+    __init__.py           # package docstring + version
+    platform.py           # NEW native: the Platform enum (replaces gateway.config.Platform)
+    source.py             # NEW native: SessionSource (replaces gateway.session.SessionSource)
+    display.py            # EXTRACTED: tool emoji/verb/preview (replaces agent.display.*)
+    ...                   # ported integration core (see table)
+    transport/            # TO BUILD: delivery, attachments, inbound/outbound, reconnect
+    platforms/            # TO BUILD: messenger adapters (Discord first) + registry
+    skills/               # TO BUILD/EXTRACT: procedural skill learning + maintenance
+  tests/
+```
+
+## Module disposition — ported integration core
+
+Verbatim port of `donor/mercury/*.py` (23 modules, ~10.9k LOC) into `src/mercury/`. Only four
+import sites needed changing (see Compatibility). Roles:
+
+| Module | Role |
+|---|---|
+| `gateway.py` | Mercury inbound entry, durable busy queue, chat-turn handling, slash commands |
+| `proxy.py` | Loopback OpenAI-compatible tool layer for Control Room's simple-chat card |
+| `local_tasks.py` | Local agentic task lifecycle (start/steer/cancel/ripcord/approve) |
+| `cores.py`, `core_routes.py`, `control_room.py`, `settings.py` | Control Room core directory, selection, HTTP client, settings |
+| `notify.py` | Completion-notification sweep and delivery |
+| `dispatch_events.py`, `dispatch_view.py` | Worker dispatch records and status rendering |
+| `activity.py` | Compact tool/skill activity display |
+| `skills.py` | Procedural skill library |
+| `commands.py` | Mercury's native slash-command specs |
+| `storage.py`, `identity.py`, `history.py`, `provenance.py`, `review.py`, `consumers.py`, `terminal_outcome.py`, `tool_surface.py`, `workshop.py` | supporting stores and helpers |
+
+## Compatibility decisions (donor deps replaced)
+
+| Donor import | Where | Replacement |
+|---|---|---|
+| `gateway.config.Platform` | `gateway.py:69`, `notify.py:792` | `mercury.platform.Platform` — static enum, no plugin-registry `_missing_` |
+| `gateway.session.SessionSource` | `gateway.py:70`, `notify.py:793` | `mercury.source.SessionSource` — the field subset Mercury reads |
+| `agent.display.{get_tool_emoji,get_tool_verb,prepare_tool_preview,tool_verb_connector,verb_drops_preview}` | `activity.py:18` | `mercury.display` — extracted closure, inherited deps (`utils.safe_json_loads`, `agent.i18n.t`, `agent.redact.*`, `tools.results.*`) replaced natively |
+
+## Extraction order
+
+1. **Scaffold + port the integration core** (this session) — done: the 23 `mercury/*.py` modules
+   are ported, the three donor import sites are redirected to `platform.py` / `source.py` /
+   `display.py`, and `pytest` passes (all modules import; no donor-tree import remains).
+2. **Transport** — extract delivery ledger, attachments, inbound/outbound, reconnect from
+   `donor/gateway/` into `mercury/transport/`; define Mercury's host/runner interface (the donor
+   passed a gateway `runner` object into `mercury.gateway`; Mercury defines its own protocol).
+3. **Messenger adapters** — port `donor/plugins/platforms/<name>/` into `mercury/platforms/<name>/`
+   with a Mercury-native adapter base and registry; Discord first, then the other supported set.
+4. **Skills** — extract procedural skill learning + maintenance from
+   `donor/agent/curator*.py` + `donor/agent/skill*.py`, without external marketplaces/databases.
+5. **Entry point** — `mercury/__main__.py` host that wires transport + adapters + Control Room
+   bridge + notifier.
+6. **Verify** — reuse donor tests that verify Mercury behaviour (adapters, delivery, attachments,
+   skills, the `tests/test_mercury_*` set); add coverage where extraction changed behaviour.
+
+## Transport design (next slice)
+
+The donor's adapter layer is `donor/gateway/platforms/base*.py` — 5,605 LOC of base plus 20 adapter
+packages (62,316 LOC). Most of the base serves features Mercury does not carry (TTS, streaming
+drafts, exec-approval prompts, clarify, kanban media, slash-confirm). Mercury writes its own small
+adapter base and ports the messenger subset of each adapter onto it.
+
+Mercury's own code already fixes the contract it needs from an adapter:
+
+| Call (from the ported core) | Meaning |
+|---|---|
+| `await adapter.send(chat_id, content, reply_to=...) -> SendResult` | deliver a message |
+| `await adapter.edit_message(chat_id, message_id, content)` | update a sent message (activity rail) |
+| `adapter.name` | platform label for logs |
+| `delivery_evidence(adapter, message_id)` / `mention_for` / `origin_from_source` | `mercury/notify.py` helpers over the adapter |
+
+So the transport slice is:
+
+1. `mercury/transport/base.py` — a Mercury-native `BaseAdapter` ABC providing send / edit_message /
+   typing / attachments / a delivery ledger, and a `SendResult`.
+2. `mercury/transport/delivery.py` + `attachments.py` — reliable delivery (retry, dedup, evidence)
+   and media download/upload, extracted from `donor/gateway/platforms/base_delivery_ledger.py` and
+   the attachment paths, trimmed to what Mercury uses.
+3. `mercury/transport/inbound.py` — the pump that turns a platform event into a `SessionSource` and
+   hands it to `mercury.gateway.handle_mercury_inbound(runner, event, source)`.
+4. `mercury/platforms/<name>/` — adapters ported from `donor/plugins/platforms/<name>/` (Discord
+   first) onto the Mercury base, registered in a static registry.
+5. `mercury/host.py` — the runner object Mercury's `gateway.py` expects (the donor passed the
+   gateway `runner`; Mercury defines a narrow protocol: supervised-task spawner, config, adapters).
+
+## Verification
+
+- Static: `python -m pytest` in `mercury-next/` (pythonpath=src).
+- The ported core is verified by importing every module and by the donor's own Mercury tests,
+  copied with imports redirected from `mercury.*` (unchanged) and donor-only deps removed.
+- Behaviour is checked against Mercury's intended functionality, not Hermes feature parity.
+
+## Status
+
+- 2026-12-25: skeleton created; integration core copied; `platform.py`, `source.py` written and the
+  four import sites redirected; `display.py` extracted (activity rail formats emoji/verb/preview
+  exactly as the donor — verified by a differential run against the donor for the rail's inputs,
+  the only difference being the donor's runtime emoji registry being empty in a bare harness).
+  `pytest` green. Next: the transport slice.

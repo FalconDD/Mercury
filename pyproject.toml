@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mercury"
+version = "0.1.0"
+description = "Mercury — the messenger bridge for Control Room and Mycelium"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Mercury" }]
+# Runtime dependencies are added only when a component genuinely needs one.
+# The ported integration core is stdlib-only on purpose.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9"]
+
+[project.scripts]
+mercury = "mercury.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mercury"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

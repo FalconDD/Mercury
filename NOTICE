@@ -1,0 +1,18 @@
+Mercury
+Copyright (c) 2025 Mercury contributors
+
+This product includes software extracted from the Hermes agent
+(https://github.com/NousResearch/hermes-agent), licensed under the MIT License,
+Copyright (c) 2025 Nous Research. The MIT licence text is reproduced in LICENSE.
+
+Reused / adapted Hermes modules, with the nature of the reuse:
+
+| Mercury module                     | Hermes source                          | Reuse |
+|------------------------------------|----------------------------------------|-------|
+| src/mercury/*.py (integration core)| mercury/*.py                           | Verbatim port; three donor imports (`gateway.config.Platform`, `gateway.session.SessionSource`, `agent.display.*`) replaced by Mercury-native modules (`mercury/platform.py`, `mercury/source.py`, `mercury/display.py`). |
+| src/mercury/platform.py            | gateway/config.py (`Platform`)         | Rewritten native: static enum, no plugin-registry `_missing_`. |
+| src/mercury/source.py              | gateway/session.py (`SessionSource`)   | Rewritten native: the field subset Mercury reads. |
+| src/mercury/display.py             | agent/display.py                       | Extracted closure (tool emoji/verb/preview) with inherited deps replaced natively. |
+
+Every Mercury module that carries extracted code keeps a module docstring naming
+its Hermes origin and the change made.
