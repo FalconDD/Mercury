@@ -63,8 +63,9 @@ class MercuryHost:
 
     # -- adapters -----------------------------------------------------------
     def register_adapter(self, adapter: BaseAdapter) -> None:
-        """Adopt one connected adapter as the answer for its platform."""
+        """Adopt one connected adapter as the answer for its platform, bound back to this host."""
         self._adapters[str(adapter.platform)] = adapter
+        adapter.bind_runner(self)
 
     def adapters(self) -> tuple[BaseAdapter, ...]:
         return tuple(self._adapters.values())
@@ -146,6 +147,7 @@ class MercuryHost:
         self._background_tasks.clear()
         for adapter in self._adapters.values():
             try:
+                await adapter.cancel_session_turns()
                 await adapter.disconnect()
             except Exception:
                 logger.exception("Mercury adapter %s failed to disconnect", adapter.name)

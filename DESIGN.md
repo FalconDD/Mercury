@@ -157,4 +157,16 @@ So the transport slice is:
   `_stage_next_queued_event`, promoting the FIFO head into the adapter's single pending slot), the
   `_running` flag and the three lazy service slots the core memoises. `tests/test_host.py` (15)
   locks the lookup's fail-closed rows, the queue ordering, and the supervision lifecycle.
+- 2026-12-25: the adapter's turn loop written (`BaseAdapter.handle_message`), so the transport
+  slice is end to end without a platform: one inbound message runs one turn through Mercury's
+  dispatcher (`InboundPump` → `handle_mercury_inbound`) and its answer goes back as the ledgered
+  final reply (`metadata={'notify': True}`, anchored to the inbound message id); a message arriving
+  while a turn holds the conversation is parked — first follow-up in the adapter's single pending
+  slot, later ones in the host's overflow FIFO — recorded durably (`persist_busy_input`) and
+  acknowledged, then run in arrival order as each turn ends. A turn that raises still answers
+  (`_chat_error_reply`); a refused send is logged, not raised; `cancel_session_turns` ends in-flight
+  turns at stop/disconnect (the message is in the durable queue). `MercuryHost.register_adapter`
+  now binds the adapter back to the host and `stop()` cancels its turns before disconnecting.
+  `tests/test_messenger_runner.py` (6) locks the reply shape, the queueing/ordering rows, the
+  durable-record-before-ack ordering, error and refusal paths, and cancellation.
   Next: the Discord adapter package plus `mercury/__main__.py`.

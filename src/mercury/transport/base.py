@@ -16,6 +16,13 @@ Mercury's ported core fixes this seam by what it actually calls:
 - ``adapter._event_session_key(event)`` — the conversation a busy follow-up
   belongs to (the queueing machinery keys its pending slots on it).
 
+The base also runs the turn: :meth:`handle_message` is the platform callback's one
+entry point — it delivers the message to Mercury's dispatcher
+(``mercury.transport.inbound.InboundPump``), sends the answer back as the ledgered
+final reply, and, while a turn holds a conversation, parks follow-ups (first in the
+single pending slot, later ones in the host's overflow FIFO) with a durable queue row
+and a truthful acknowledgement.
+
 Hermes' own adapter base (``gateway/platforms/base.py``, ~4.6k lines) carries TTS,
 streaming drafts, exec-approval cards, clarify and kanban media, none of which
 Mercury's core uses. Mercury ships this small base instead: the messenger subset,
@@ -25,6 +32,8 @@ ledger bracket can never be omitted by an adapter.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -34,6 +43,10 @@ from ..platform import Platform
 from .delivery import DeliveryLedger
 
 logger = logging.getLogger(__name__)
+
+# What a follow-up that arrived mid-turn is told. The durable queue row recorded
+# before the wait is what makes this promise hold across a restart.
+BUSY_ACK_TEXT = "Queued for the next turn. I'll respond once the current task finishes."
 
 
 @dataclass
@@ -72,6 +85,10 @@ class BaseAdapter(ABC):
         # ``_event_session_key``; the host's busy queue fills its single slot here.
         self._pending_messages: dict[str, Any] = {}
         self._connected = False
+        # The host the turn loop delivers through (``bind_runner``), and the live turn
+        # per conversation key — the single-flight that makes a follow-up wait.
+        self._runner: Any = None
+        self._session_tasks: dict[str, asyncio.Task] = {}
 
     # -- lifecycle ----------------------------------------------------------
     @abstractmethod
@@ -89,6 +106,135 @@ class BaseAdapter(ABC):
     @property
     def connected(self) -> bool:
         return self._connected
+
+    # -- turn lifecycle -----------------------------------------------------
+    def bind_runner(self, runner: Any) -> None:
+        """Attach the host this adapter delivers through (``MercuryHost.register_adapter``).
+
+        One host per adapter: it is what the turn loop hands inbound messages to, so an
+        adapter without one can send but cannot answer.
+        """
+        self._runner = runner
+
+    async def handle_message(self, event: Any) -> None:
+        """Take one inbound message: run a turn now, or queue it behind the running one.
+
+        The platform callback's only entry point. A message for a conversation with a
+        live turn is parked (first follow-up in the single pending slot, later ones in
+        the host's FIFO overflow), recorded durably and acknowledged; everything else
+        starts a turn. Returns as soon as the turn has started or the follow-up is
+        parked, so the platform's reader loop keeps draining.
+        """
+        if self._runner is None:
+            logger.error("[%s] Dropping an inbound message: no host is bound to this adapter",
+                         self.name)
+            return
+        session_key = self._event_session_key(event)
+        if self._turn_is_running(session_key):
+            await self._queue_behind_turn(event, session_key)
+            return
+        self._start_turn(event, session_key)
+
+    def _turn_is_running(self, session_key: str) -> bool:
+        task = self._session_tasks.get(session_key)
+        return task is not None and not task.done()
+
+    async def _queue_behind_turn(self, event: Any, session_key: str) -> None:
+        """Park a busy follow-up, durably, then say so.
+
+        The pending slot holds the next turn already; only further follow-ups go to the
+        host's overflow FIFO, which the host promotes back into the slot as each turn
+        ends (``_stage_next_queued_event``).
+        """
+        if session_key in self._pending_messages:
+            self._runner._overflow_queue(session_key).append(event)
+        else:
+            self._pending_messages[session_key] = event
+        self._record_durably(event)
+        try:
+            await self.send(str(event.source.chat_id), BUSY_ACK_TEXT,
+                            reply_to=getattr(event, "message_id", None))
+        except Exception:  # a failed ack must not drop the follow-up it acknowledges
+            logger.exception("[%s] could not send the busy acknowledgement for %s",
+                             self.name, getattr(event, "message_id", None))
+
+    def _record_durably(self, event: Any) -> None:
+        from ..gateway import persist_busy_input
+        persist_busy_input(self._runner, event)
+
+    def _start_turn(self, event: Any, session_key: str) -> None:
+        task = asyncio.create_task(self._run_turn(event, session_key),
+                                   name=f"{self.name}:turn:{session_key or 'default'}")
+        self._session_tasks[session_key] = task
+
+    async def _run_turn(self, event: Any, session_key: str) -> None:
+        """Deliver the message to Mercury's one dispatcher, send its answer, free the slot.
+
+        The conversation stays single-flight until the answer is on the wire, so the
+        follow-up that waited behind this turn answers after it, never interleaved.
+        """
+        cancelled = False
+        try:
+            reply = await self._deliver(event)
+            if reply:
+                await self._send_reply(event, reply)
+        except asyncio.CancelledError:
+            # Shutdown: the accepted message is in the durable queue and is replayed there.
+            cancelled = True
+            raise
+        finally:
+            if self._session_tasks.get(session_key) is asyncio.current_task():
+                self._session_tasks.pop(session_key, None)
+            if not cancelled:
+                # The next turn: the slot if one waited there, otherwise the overflow head —
+                # the host stages that head into the slot only while the slot is free.
+                self._runner._stage_next_queued_event(session_key, self)
+                pending = self._pending_messages.pop(session_key, None)
+                if pending is not None:
+                    self._start_turn(pending, session_key)
+
+    async def _deliver(self, event: Any) -> str:
+        from ..gateway import _chat_error_reply
+        from .inbound import InboundPump
+        source = getattr(event, "source", None)
+        if source is None:
+            logger.error("[%s] inbound event carried no source; nothing to answer", self.name)
+            return ""
+        try:
+            return await InboundPump(self._runner).deliver(event, source) or ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # never leave the operator without an answer
+            logger.exception("[%s] the Mercury turn for %s raised", self.name,
+                             getattr(event, "message_id", None))
+            return _chat_error_reply(error)
+
+    async def _send_reply(self, event: Any, reply: str) -> None:
+        """Send one turn's answer as the ledgered final reply owed to the inbound message."""
+        message_id = str(getattr(event, "message_id", "") or "")
+        try:
+            result = await self.send(str(event.source.chat_id), reply,
+                                     reply_to=message_id or None, metadata={"notify": True})
+        except Exception:
+            logger.exception("[%s] could not send the reply for %s", self.name, message_id)
+            return
+        if not result.success:
+            logger.error("[%s] the platform refused the reply for %s: %s", self.name, message_id,
+                         result.error or "unknown")
+
+    async def cancel_session_turns(self) -> None:
+        """Cancel in-flight turns; a stop or disconnect must not leave one sending.
+
+        Every accepted message is already in the durable queue, so a cancelled turn is
+        replayed by the next boot rather than lost.
+        """
+        tasks = [task for task in self._session_tasks.values() if not task.done()]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._session_tasks.clear()
 
     # -- outbound -----------------------------------------------------------
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
