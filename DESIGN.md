@@ -136,3 +136,16 @@ So the transport slice is:
   exactly as the donor — verified by a differential run against the donor for the rail's inputs,
   the only difference being the donor's runtime emoji registry being empty in a bare harness).
   `pytest` green. Next: the transport slice.
+- 2026-12-25: transport seam built. `mercury/transport/` carries `base.py` (`SendResult` +
+  `BaseAdapter` ABC: send/edit/typing/evidence, with the delivery ledger bracketing `send`),
+  `delivery.py` (the durable delivery ledger: record-attempt → settle, so
+  `delivery_evidence(reply_to)` attests a delivered final reply across a restart and reads False on
+  an ambiguous crash), `attachments.py` (size cap, filename normalisation, mime/classification,
+  bounded url download), `events.py` (`MessageEvent`/`MessageType`, the normalized inbound shape),
+  and `inbound.py` (`InboundPump` → `handle_mercury_inbound`). `mercury/platforms/__init__.py` is
+  the static adapter registry the Discord package will register into. The deferred
+  `test_mercury_review.py` is now ported (its three donor imports redirected to
+  `mercury.platform`/`mercury.transport.events`/`mercury.source`); a new
+  `tests/test_transport_contract.py` locks the seam. Only `test_mercury_isolation.py` remains
+  deferred (it needs donor `gateway.run`/`hermes_cli`). Next: the Discord adapter package plus
+  `mercury/host.py` and `mercury/__main__.py`.
