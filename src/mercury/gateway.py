@@ -19,8 +19,9 @@ from . import terminal_outcome
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, format_cores
 from .history import ArchiveError
-from .notify import (bind_dispatch_origins, claim_notify_requests, notifier_for,
-                     origin_from_source)
+from .notify import (RESTART_NOTICE_ONLINE, bind_dispatch_origins, claim_notify_requests,
+                     notifier_for, origin_from_source, send_lifecycle_notice)
+from .platform import Platform
 from .proxy import DISPATCHES, dispatch_status_text
 from .skills import SkillError, SkillLibrary
 
@@ -157,6 +158,9 @@ def spawn_mercury_notifier(runner):
     notifier = notifier_for(runner)
     runner._spawn_supervised(lambda: notifier.watch(runner), "mercury_notify_watcher")
     runner._spawn_supervised(lambda: _replay_queued_input(runner), "mercury_queue_replay")
+    # The restart notice is spawned last so the ingress-recovery replay path has started before it
+    # runs; its own claim and bounded READY wait keep it exactly once per startup.
+    runner._spawn_supervised(lambda: announce_online_when_ready(runner), "mercury_online_notice")
 
 
 QUEUE_REPLAY_STARTUP_DELAY = 5.0
@@ -243,6 +247,36 @@ async def _replay_queued_input(runner):
         if not unresolved:
             return
         await asyncio.sleep(QUEUE_REPLAY_RETRY_DELAY)
+
+
+ONLINE_NOTICE_READY_TIMEOUT = 60.0
+
+
+async def announce_online_when_ready(runner):
+    """Post the online notice once per startup, after Discord is READY and replay has started.
+
+    The claim is taken BEFORE any wait: a failed or slow READY spends this process's only notice,
+    so neither a supervised respawn nor a duplicate spawn can post a second one. The READY wait is
+    bounded — a gateway that never comes up stays silent instead of holding a loop slot open.
+    """
+    if getattr(runner, "_mercury_online_noticed", False):
+        return
+    runner._mercury_online_noticed = True
+    adapter = runner.adapter_for_platform(Platform.DISCORD)
+    if adapter is None:
+        logger.warning("Mercury online notice skipped: this host has no Discord adapter")
+        return
+    ready_event = getattr(adapter, "_ready", None)
+    if ready_event is not None and not ready_event.is_set():
+        try:
+            await asyncio.wait_for(ready_event.wait(), ONLINE_NOTICE_READY_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning("Mercury online notice skipped: Discord was not READY within %.0fs",
+                           ONLINE_NOTICE_READY_TIMEOUT)
+            return
+    if not getattr(runner, "_running", True):
+        return  # the gateway stopped while waiting; the next startup owes its own notice
+    await send_lifecycle_notice(runner, RESTART_NOTICE_ONLINE)
 
 
 def _recover_review_job(runner):

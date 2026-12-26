@@ -140,7 +140,12 @@ class MercuryHost:
         return task
 
     async def stop(self) -> None:
-        """Stop the host: cancel supervised tasks and disconnect every adapter."""
+        """Stop the host: announce the restart, cancel supervised tasks, disconnect every adapter."""
+        from .notify import RESTART_NOTICE_SHUTDOWN, send_lifecycle_notice
+        # The restart notice rides the notify sink while every adapter is still connected; it is
+        # bounded and best-effort — a failed or wedged send only logs, and the stop proceeds to
+        # cancelling turns and closing connections in the existing order.
+        await send_lifecycle_notice(self, RESTART_NOTICE_SHUTDOWN)
         self._running = False
         for task in list(self._background_tasks):
             task.cancel()

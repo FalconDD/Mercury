@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from datetime import UTC, datetime
@@ -68,6 +69,12 @@ SINCE_MARGIN_SECONDS = 5.0
 # A host that answered 404 for the lifecycle-events route is not asked again for this long; after
 # that a host upgrade is allowed to be discovered.
 CAPABILITY_RECHECK_SECONDS = 3600.0
+
+# The two lifecycle notices a Mercury gateway posts to its home channel on stop and start.
+RESTART_NOTICE_SHUTDOWN = "🔄 Restarting Mercury…"
+RESTART_NOTICE_ONLINE = "🟢 Mercury is back online."
+# A lifecycle notice is bounded: a wedged send must never hold the stop or the start open.
+LIFECYCLE_NOTICE_TIMEOUT_SECONDS = 10.0
 
 
 def notice_text(payload):
@@ -755,6 +762,44 @@ async def deliver_notice(runner, watch, text):
     if getattr(receipt, "success", True) is False:
         raise RuntimeError(f"the adapter reported a failed send: "
                            f"{getattr(receipt, 'error', None) or 'unknown'}")
+
+
+def lifecycle_target():
+    """The watch for Mercury's lifecycle notices: the operator home channel, or None.
+
+    Reads the environment surface the service already supplies to every platform (the Discord
+    adapter falls back to ``DISCORD_BOT_TOKEN`` the same way): ``DISCORD_HOME_CHANNEL`` and its
+    optional thread — no new config key — so a host without a home channel stays silent instead
+    of guessing a destination. No user_id is carried: ``mention_for`` degrades the notice to plain
+    text with the mention restriction intact, and never pings anyone.
+    """
+    chat_id = str(os.environ.get("DISCORD_HOME_CHANNEL") or "").strip()
+    if not chat_id:
+        return None
+    thread_id = str(os.environ.get("DISCORD_HOME_CHANNEL_THREAD_ID") or "").strip() or None
+    return {"platform": _DISCORD_PLATFORM, "chat_id": chat_id, "thread_id": thread_id}
+
+
+async def send_lifecycle_notice(runner, text):
+    """Post one lifecycle notice to the home channel — bounded, best-effort, never fatal.
+
+    True once posted; a missing destination, a failed send or a wedged transport is logged and
+    swallowed so the stop or start that owes this notice completes regardless.
+    """
+    target = lifecycle_target()
+    if target is None:
+        logger.debug("Mercury lifecycle notice skipped: no Discord home channel configured")
+        return False
+    try:
+        await asyncio.wait_for(deliver_notice(runner, target, text),
+                               LIFECYCLE_NOTICE_TIMEOUT_SECONDS)
+    except Exception as error:
+        logger.warning("Mercury lifecycle notice to %s/%s failed: %r",
+                       target.get("platform"), target.get("chat_id"), error)
+        return False
+    logger.info("Mercury lifecycle notice delivered to %s/%s",
+                target.get("platform"), target.get("chat_id"))
+    return True
 
 
 def delivery_evidence(adapter, message_id):
