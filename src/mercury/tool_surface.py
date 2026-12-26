@@ -12,7 +12,10 @@ MERCURY_PROMPT = (
     "\n\nMercury conversational tools are available: skills_list and skill_view for discovering and "
     "reading procedural skills; skill_manage to create or deliberately improve a skill; cores_list "
     "for Control Room core cards and explicit selections; worker_memory_read for Ninereeds' project "
-    "memories; lantern_worker_surfaces for what each worker surface can actually do and which "
+    "memories; worker_activity for what Ninereeds is working on right now, read live from Control "
+    "Room whatever surface started the turn — it is THE source for any status question (what he is "
+    "doing, progress, blocked, needs input, finished) and starts, resumes and restarts nothing; "
+    "lantern_worker_surfaces for what each worker surface can actually do and which "
     "workspaces Control Room granted; lantern_worker_start, lantern_worker_dispatches, "
     "lantern_worker_status, lantern_worker_result, lantern_worker_notify, lantern_worker_cancel, "
     "lantern_worker_steer and lantern_worker_answer_decision for an agreed Control "
@@ -47,7 +50,10 @@ MERCURY_PROMPT = (
     "historical review of the sealed pre-cutover archive; it is a request only — the host runs the "
     "whole review as a durable background job outside this conversation, so never attempt the review "
     "inline. Use worker/local-task tools only for a commissioned task: an explicit, unambiguous "
-    "commission is authorization, and discussion alone is not. request_local_task is a request only; "
+    "commission is authorization, and discussion alone is not. A status question — what Ninereeds is "
+    "doing now, how it is progressing, whether it is blocked or needs input, or whether it has "
+    "finished — is never a commission: answer it from worker_activity alone and NEVER start, "
+    "restart, resume or dispatch work to answer it. request_local_task is a request only; "
     "the host validates "
     "and switches after the turn. Worker/self tasks own execution; check status only on demand — "
     "when Andi wants to be told a dispatch is finished, register it once with "
@@ -132,6 +138,14 @@ TOOLS = [
                 "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 12}},
                 "additionalProperties": False,
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "worker_activity",
+            "description": "What Ninereeds is working on RIGHT NOW, read live from Control Room's own activity feed: it merges the mind's live runtime sessions with its durable unfinished turns, whatever surface started the turn (IDE, workbench, a dispatched worker task, or Andi's chat), and reports each task's question, state, core, workspace, origin and update time. Read-only: it commissions, resumes, steers and restarts NOTHING. This is the ONLY source for a status question — what is he doing now, how is it progressing, is he blocked, does he need input, has it finished. lantern_worker_dispatches and lantern_worker_status report Mercury's own past assignments, and worker_memory_read reports past memories; neither shows current activity.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
         },
     },
     {

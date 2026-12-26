@@ -384,6 +384,15 @@ class FakeWorker:
                     self._send(200, {"presets": [CARD]})
                 elif path.endswith("/memories"):
                     self._send(200, {"memories": [{"id": "m1", "text": "a memory", "source": "test"}]})
+                elif path.endswith("/active-tasks"):
+                    self._send(200, {"count": 1, "tasks": [{
+                        "id": "act-1", "turnId": "turn-1", "conversationId": "conv-1",
+                        "title": "Do the thing", "question": "Resume from your verified checkpoint.",
+                        "core": "OpenRouter · test/model", "runtimeId": "omp-card-x", "presetId": CARD,
+                        "workspaceId": WORKSPACE, "workspaceName": "mercury",
+                        "origin": "ide", "states": ["running"],
+                        "created": "2026-12-26T13:59:29.311786+00:00",
+                        "updated": "2026-12-26T14:03:00.000000+00:00"}]})
                 elif "/conversations/" in path:
                     self._send(200, {"turns": [{"id": "turn-1", "terminal": True}]})
                 else:
@@ -841,6 +850,47 @@ class LocalTaskCommissionTest(_ProxyStackTestCase):
         self.assertIn("fills any scope or completion criteria you leave out", description)
         # Listing cores is not the switch, and the result says so.
         self.assertIn("call request_local_task", proxy.cores_list().get("note", ""))
+
+
+class WorkerActivityTest(_ProxyStackTestCase):
+    """A current-status question reads Control Room's live feed and starts nothing."""
+
+    def _ask(self):
+        self.provider.calls.clear()
+        self.provider.script = [
+            _tool_calls(_call("worker_activity", {}, "a-1")),
+            _final("He is working on the checkpoint."),
+        ]
+        status, _ = self.proxy_server.post("/v1/chat/completions", {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "What is Ninereeds doing right now?"}],
+            "tools": []})
+        self.assertEqual(status, 200)
+        return json.loads(self.provider.calls[1]["messages"][-1]["content"])
+
+    def test_the_feed_reports_current_work_without_starting_any(self):
+        payload = self._ask()
+        self.assertEqual(payload["count"], 1)
+        task = payload["tasks"][0]
+        # The live facts a status answer needs, whatever surface started the turn.
+        self.assertEqual(task["question"], "Resume from your verified checkpoint.")
+        self.assertEqual(task["states"], ["running"])
+        self.assertEqual(task["origin"], "ide")
+        self.assertEqual(task["core"], "OpenRouter · test/model")
+        self.assertEqual(task["workspaceName"], "mercury")
+        self.assertEqual(task["updated_jst"], "2026-12-26 23:03 JST")
+        # The question commissioned nothing: no worker dispatch, no local turn was started.
+        self.assertEqual(self.worker.starts, [])
+        self.assertEqual(self.worker.chats, [])
+
+    def test_the_surface_names_the_live_feed_and_forbids_dispatching_for_status(self):
+        names = [t["function"]["name"] for t in proxy.TOOLS]
+        self.assertIn("worker_activity", names)
+        schema = next(t for t in proxy.TOOLS if t["function"]["name"] == "worker_activity")
+        self.assertEqual(schema["function"]["parameters"]["properties"], {})
+        prompt = proxy.MERCURY_PROMPT
+        self.assertIn("worker_activity", prompt)
+        self.assertIn("NEVER start, restart, resume or dispatch work to answer it", prompt)
 
 
 if __name__ == "__main__":

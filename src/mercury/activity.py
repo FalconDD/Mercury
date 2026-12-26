@@ -13,22 +13,27 @@ place.
 """
 from __future__ import annotations
 
+import json
 import re
 
 from .display import (get_tool_emoji, get_tool_verb, prepare_tool_preview,
-                      tool_verb_connector, verb_drops_preview)
+                      tool_verb_connector)
 
-# Host display name (Control Room native_runtime TOOL_NAMES) -> the curated tool name whose emoji,
-# verb and preview builder the rail already formats. A name with no entry keeps the
-# host's own label and a generic emoji, so an unmapped tool still renders (never dropped).
+# Native display labels and ACP titles take precedence over coarse ACP categories.
 HOST_TOOL_NAMES = {
-    "Command": "terminal",
-    "File changes": "write_file",
-    "Web search": "web_search",
+    "command": "terminal", "bash": "terminal", "shell": "terminal", "execute": "terminal",
+    "file changes": "write_file", "write": "write_file", "edit": "patch", "apply_patch": "patch",
+    "read": "read_file", "search": "search_files", "grep": "search_files", "glob": "search_files",
+    "skill": "skill_view", "view_skill": "skill_view", "worker_memory_read": "recall",
+    "fetch": "web_extract", "web_fetch": "web_extract",
+    "readfile": "read_file", "writefile": "write_file", "edit_file": "patch",
+    "exec_command": "terminal", "run": "terminal", "load_skill": "skill_view",
 }
-# The single primary argument each mapped tool's preview is built from; the host's ``detail`` is
-# that argument's value (a command, a path, a query).
-_PRIMARY_ARG = {"terminal": "command", "write_file": "path", "web_search": "query"}
+_CATEGORIES = {"read": "read_file", "edit": "patch", "run": "terminal",
+               "search": "search_files", "memory": "recall"}
+_PRIMARY_ARG = {"terminal": "command", "write_file": "path", "web_search": "query",
+                "read_file": "path", "patch": "path", "search_files": "pattern",
+                "skill_view": "name", "skill_manage": "name", "web_extract": "urls"}
 ACTIVITY_PREVIEW_LEN = 80
 # Genuinely terminal tool statuses; a repeated id still carrying one of these earns a failure line.
 FAILED_TOOL_STATES = frozenset({"failed", "declined", "interrupted"})
@@ -58,28 +63,63 @@ def phase_line(phase):
     return PHASE_LABELS.get(str(phase or "").strip().lower(), "")
 
 
-def tool_line(name, detail=""):
-    """One activity line for a host ``tool`` event.
+def _arguments(detail):
+    """ACP supplies location lines followed by possibly truncated JSON. Never print that blob."""
+    if isinstance(detail, dict):
+        return detail, ""
+    raw = str(detail or "").strip()
+    if not raw or raw.startswith("["):
+        return {}, ""
+    # A command or query may contain literal braces. Only a line starting with
+    # an object is ACP input, preceded by zero or more location lines.
+    lines = raw.splitlines()
+    payload = next((line for line in lines if line.startswith("{")), None)
+    if payload is None:
+        return {}, lines[0]
+    try:
+        args = json.loads(payload)
+    except (ValueError, RecursionError):
+        args = {}
+    return args, "" if lines[0] == payload else lines[0]
 
-    A host name the inherited rail curates (``Command``/``File changes``/``Web search``) renders
-    exactly as a Hermes tool call does — emoji, verb, connector, preview — so Mercury's chat shows
-    the same rail the screenshot shows. Any other host tool keeps its own label with a generic
-    emoji and the host's detail.
-    """
-    host = str(name or "").strip() or "Tool"
-    hermes = HOST_TOOL_NAMES.get(host)
-    clean = _oneline(detail)
-    if hermes is None:
-        emoji = get_tool_emoji(host, default="⚙️")
-        return f"{emoji} {host}" + (f": {_clip(clean)}" if clean else "")
-    emoji = get_tool_emoji(hermes, default="⚙️")
-    args = {_PRIMARY_ARG[hermes]: clean} if clean else {}
-    preview = (prepare_tool_preview(hermes, args, fallback=clean, max_len=ACTIVITY_PREVIEW_LEN).text
-               if clean else "")
-    verb = get_tool_verb(hermes)
-    if verb and not verb_drops_preview(hermes):
-        return f"{emoji} {verb}{tool_verb_connector(hermes)}{preview}" if preview else f"{emoji} {verb}"
-    return f"{emoji} {host}" + (f": {preview}" if preview else "")
+
+def tool_line(name, detail="", category=None):
+    """Render only the tool's display argument, never its result or execution metadata."""
+    host = _clip(name) or "Tool"
+    key = host.lower().replace(" ", "_")
+    tool = HOST_TOOL_NAMES.get(host.lower(), key)
+    args, plain = _arguments(detail)
+    if not get_tool_verb(tool):
+        tool = _CATEGORIES.get(category, tool)
+    if not get_tool_verb(tool):
+        # An unknown ACP title may itself be a full command or a description.
+        return f"⚙️ {host}" + (f": {_clip(plain)}" if plain and not category else "")
+    field = _PRIMARY_ARG.get(tool)
+    preview = ""
+    if field:
+        value = args.get(field)
+        if not value:
+            alias = {"path": "file_path", "command": "cmd", "pattern": "query",
+                     "name": "skill", "urls": "url"}.get(field)
+            value = args.get(alias) or plain
+            if not value and tool == "read_file":
+                value = args.get("file") or args.get("filepath")
+        if not value and category and key not in _CATEGORIES and not get_tool_verb(key):
+            value = host.partition(" ")[2]
+        if tool == "web_extract" and isinstance(value, list) and value:
+            value = value[0]
+        if isinstance(value, str) and value:
+            if tool == "read_file" and value.lower().endswith("/skill.md"):
+                tool, field, value = "skill_view", "name", value.split("/")[-2]
+            preview = prepare_tool_preview(tool, {**args, field: value}, fallback="",
+                                           max_len=ACTIVITY_PREVIEW_LEN).text
+    text = f"{get_tool_emoji(tool)} {get_tool_verb(tool)}"
+    return text + tool_verb_connector(tool) + _oneline(preview) if preview else text
+
+
+def compact(text):
+    """Keep the most recent complete lines in a single Discord message."""
+    return "\n".join(_clip(line, 180) for line in text.splitlines()[-10:])
 
 
 def append_line(text, line):

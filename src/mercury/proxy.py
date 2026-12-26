@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
-from . import core_routes, identity, workshop
+from . import chat_activity, core_routes, identity, workshop
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, CoreSelectionStore
 from .dispatch_view import (MAX_RESULT_PAGE, TERMINAL_STATES, _dispatch_brief,
@@ -827,6 +827,35 @@ def worker_memory_read(query="", limit=6):
         return {"count": len(entries), "memories": entries}
     except ControlRoomError as error:
         return {"error": str(error)}
+
+
+def worker_activity():
+    """What the worker mind is working on RIGHT NOW, from Control Room's live activity feed.
+
+    The host merges the mind's live runtime sessions with its durable non-terminal turns, so this
+    is current work whatever surface started it — an IDE turn, the workbench, a dispatched worker
+    task, or Andi's own chat. It is read-only: it commissions, resumes, steers or restarts
+    nothing, and it is the only Mercury source for current activity. The operational dispatch
+    registry (lantern_worker_dispatches / lantern_worker_status) reports Mercury's own past
+    assignments and the memory store (worker_memory_read) reports past memories; neither shows
+    what the mind is doing now.
+    """
+    try:
+        result = WORKER.active_tasks(WORKER_MIND)
+    except ControlRoomError as error:
+        return {"error": str(error)}
+    tasks = result.get("tasks", []) if isinstance(result, dict) else []
+    entries = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        entry = {key: task.get(key) for key in (
+            "id", "turnId", "conversationId", "title", "question", "core", "runtimeId", "presetId",
+            "workspaceId", "workspaceName", "origin", "states", "created", "updated")}
+        entry["created_jst"] = format_jst(task.get("created"))
+        entry["updated_jst"] = format_jst(task.get("updated"))
+        entries.append(entry)
+    return {"count": len(entries), "tasks": entries}
 
 
 def _worker_question(message):
@@ -1899,6 +1928,7 @@ def lantern_worker_notify(dispatch_id, origin_question, events=None, admission=N
 def _run_internal_tool(name, arguments):
     try:
         args = arguments if isinstance(arguments, dict) else {}
+        chat_activity.tool_started(current_admission(), name, args)
         if name == "skills_list":
             result = skills_list(args.get("category", ""))
         elif name == "skill_view":
@@ -1918,6 +1948,8 @@ def _run_internal_tool(name, arguments):
                                   authorization_reference=args.get("authorization_reference", ""))
         elif name == "worker_memory_read":
             result = worker_memory_read(args.get("query", ""), args.get("limit", 6))
+        elif name == "worker_activity":
+            result = worker_activity()
         elif name == "cores_list":
             result = cores_list()
         elif name == "lantern_worker_surfaces":
@@ -1999,7 +2031,7 @@ def _upstream(payload, admission=None):
         headers=headers, method="POST",
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=90) as response:
+    with opener.open(request, timeout=600) as response:
         raw = response.read(8_000_001)
     if len(raw) > 8_000_000:
         raise RuntimeError("The upstream response exceeded the limit.")

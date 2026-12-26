@@ -41,7 +41,7 @@ import re
 import time
 from datetime import UTC, datetime
 
-from . import proxy
+from . import activity, proxy
 from .history import parse_timestamp
 
 logger = logging.getLogger(__name__)
@@ -722,7 +722,15 @@ class MercuryNotifier:
             return  # another pass owns this notice
         attempts = int(watch.get("attempts") or 0) + 1
         try:
-            await deliver_notice(runner, watch, notice_text(payload))
+            if watch.get("platform") == _DISCORD_PLATFORM:
+                # Execution can complete without the worker reporting success.
+                assignment = payload.get("assignment")
+                if assignment not in ("succeeded", "failed", "partial", "blocked"):
+                    assignment = "unreported"
+                text = f"Worker dispatch {payload['status']}. Assignment: {assignment}."
+            else:
+                text = notice_text(payload)
+            await deliver_notice(runner, watch, text)
         except Exception as error:
             if attempts >= MAX_DELIVERY_ATTEMPTS:
                 proxy.DISPATCHES.close_watch(dispatch_id, thread_key,
@@ -737,6 +745,27 @@ class MercuryNotifier:
         proxy.DISPATCHES.mark_delivered(dispatch_id, thread_key)
         logger.info("Mercury completion notification for %s delivered to %s/%s", dispatch_id,
                     watch.get("platform"), watch.get("chat_id"))
+
+
+async def publish_activity(runner, source, text, message_id=""):
+    """Best-effort presentation, separate from the delivery ledger for the actual reply."""
+    if not text:
+        return message_id
+    try:
+        adapter = runner._delivery_adapter_for(source)
+        if not callable(getattr(adapter, "edit_message", None)):
+            return message_id
+        text = _neutralize_mentions(activity.compact(text))
+        if message_id:
+            if message_id.isdigit():
+                await adapter.edit_message(source.chat_id, message_id, text)
+        else:
+            result = await adapter.send(source.chat_id, text)
+            if getattr(result, "success", True):
+                return str(getattr(result, "message_id", "") or "uneditable")
+    except Exception:
+        logger.exception("Mercury activity delivery failed")
+    return message_id
 
 
 async def deliver_notice(runner, watch, text):

@@ -125,6 +125,17 @@ So the transport slice is:
 5. `mercury/host.py` — the runner object Mercury's `gateway.py` expects (the donor passed the
    gateway `runner`; Mercury defines a narrow protocol: supervised-task spawner, config, adapters).
 
+## Outstanding work (not yet built)
+
+- **Autonomous skill learning / maintenance.** Mercury owns procedural skills
+  (`src/mercury/skills.py`: list/resolve/view, plus operator-authorised create/update/
+  patch/remove with rationale, evidence, revisions and rollback), but nothing runs on a
+  successful use or a chat turn — the donor's curator (`donor/agent/curator*.py`, the usage
+  counter and nudge hooks) was deliberately not carried. The authority table puts procedural
+  skill learning and maintenance on Mercury, so the missing piece is a consolidator that
+  distils repeated successful turns into new or updated skills and prunes stale ones, with no
+  external marketplace or database. This is later work, not part of the current cutover.
+
 ## Verification
 
 - Static: `python3 -m pytest` in `mercury-next/` (pythonpath=src).

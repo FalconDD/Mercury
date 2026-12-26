@@ -251,10 +251,10 @@ class DeliveryTests(_NotifierTestCase):
         self.assertEqual(len(self.adapter.sent), 1)
         chat_id, text = self.adapter.sent[0]
         self.assertEqual(chat_id, "chan-1")
-        self.assertIn("a" * 32, text)
+        self.assertNotIn("a" * 32, text)
         self.assertIn("Worker dispatch completed", text)
         self.assertIn("succeeded", text)
-        self.assertIn("lantern_worker_result", text)
+        self.assertNotIn("lantern_worker_result", text)
         self.assertEqual(self.registry.pending_watches(), [])
         self.assertEqual(self._requests(), [])
         source = self.runner.sources[0]
@@ -275,7 +275,7 @@ class DeliveryTests(_NotifierTestCase):
         self.assertEqual([chat for chat, _ in self.adapter.sent], ["chan-1", "chan-1"])
         failed, cancelled = self.adapter.sent[0][1], self.adapter.sent[1][1]
         self.assertIn("Worker dispatch failed", failed)
-        self.assertIn("the worker host refused the turn", failed)
+        self.assertNotIn("the worker host refused the turn", failed)
         self.assertIn("Assignment: unreported", failed)
         self.assertIn("Worker dispatch cancelled", cancelled)
         # A turn that ran and reported a failed assignment is not reported as success.
@@ -452,7 +452,7 @@ class AcceptanceReceiptTests(_NotifierTestCase):
         """The proxy recorded the origin while the model ran the turn; the host binds it."""
         _insert(self.db_path, dispatch_id, status="running")
         self.registry.record_dispatch_origin(dispatch_id, question)
-        return notify.bind_dispatch_origins(THREAD_KEY, ORIGIN, question=question)
+        return notify.bind_dispatch_origins("slack|chan-1||u-1", {**ORIGIN, "platform": "slack"}, question=question)
 
     @staticmethod
     def _receipts(adapter):
@@ -481,10 +481,7 @@ class AcceptanceReceiptTests(_NotifierTestCase):
         self.assertEqual(len(self._receipts(self.adapter)), 1)
         self.assertEqual(self.registry.pending_watches(), [])
 
-    async def test_an_admitted_dispatch_with_no_origin_text_still_receipts_and_mentions(self):
-        # The native conversation runtime's user turn is content parts, so the proxy records no
-        # origin text; the verified identity alone stamps the row, and the receipt reaches the
-        # admitted conversation with the one mention its verified user id allows.
+    async def test_discord_keeps_the_admitted_origin_without_an_administrative_receipt(self):
         _insert(self.db_path, "f" * 32, status="running")
         admitted = identity.Admission("mys-1", "conv-a", "turn-a", str(int(time.time())), "0" * 64)
         self.registry.record_dispatch_origin("f" * 32, "", admission=admitted)
@@ -496,10 +493,8 @@ class AcceptanceReceiptTests(_NotifierTestCase):
         await self.notifier.deliver_receipts(self.runner, bound)
         await self.notifier.reconcile(self.runner)  # the rescue sweep never posts it twice
 
-        receipts = self._receipts(self.adapter)
-        self.assertEqual(len(receipts), 1)
-        self.assertTrue(receipts[0].startswith(f"<@{TRUSTED_ID}>\n"))
-        self.assertEqual(self.adapter.sent[0][0], "chan-1")
+        self.assertEqual(self.adapter.sent, [])
+        self.assertEqual(self.registry.pending_decision_targets()[0]["dispatch_id"], "f" * 32)
 
     async def test_a_failed_receipt_send_is_recovered_by_the_sweep_exactly_once(self):
         bound = self._accept("c" * 32)
@@ -612,12 +607,8 @@ class MentionTests(_NotifierTestCase):
         # The one live ping is the host's, from the verified origin — never the id in the text.
         self.assertTrue(text.startswith(f"<@{TRUSTED_ID}>\n"))
         self.assertEqual(text.count(f"<@{TRUSTED_ID}>"), 1)
-        # Worker/model-authored mention syntax is neutralised, not deleted.
-        self.assertNotIn("<@999999999999999999>", text)
+        self.assertNotIn("ping", text)
         self.assertNotIn("@everyone", text)
-        self.assertNotIn("<@&555>", text)
-        self.assertIn("<@\u200b999999999999999999>", text)
-        self.assertIn("@\u200beveryone", text)
 
     async def test_the_send_is_restricted_to_that_one_recipient(self):
         _insert(self.db_path, "b" * 32, status="running")
@@ -656,7 +647,7 @@ class MentionTests(_NotifierTestCase):
         self.assertTrue(self.adapter.sent[0][1].startswith(f"<@{TRUSTED_ID}>"))
         self.assertEqual(self.registry.pending_watches(), [])
 
-    async def test_the_acceptance_receipt_mentions_once(self):
+    async def test_discord_acceptance_is_silent(self):
         _insert(self.db_path, "e" * 32, status="running")
         self.registry.record_dispatch_origin("e" * 32, QUESTION)
         bound = notify.bind_dispatch_origins(THREAD_KEY, MENTION_ORIGIN, question=QUESTION)
@@ -664,10 +655,7 @@ class MentionTests(_NotifierTestCase):
         await self.notifier.deliver_receipts(self.runner, bound)
         await self.notifier.deliver_receipts(self.runner, bound)
 
-        receipts = [text for _chat, text in self.adapter.sent if "was accepted and started" in text]
-        self.assertEqual(len(receipts), 1)
-        self.assertTrue(receipts[0].startswith(f"<@{TRUSTED_ID}>\n"))
-        self.assertEqual(self.adapter.metadata[-1]["allowed_mentions"]["users"], [TRUSTED_ID])
+        self.assertEqual(self.adapter.sent, [])
 
     async def test_a_still_running_dispatch_is_never_announced(self):
         _insert(self.db_path, "f" * 32, status="running")

@@ -2,8 +2,8 @@
 
 Extracted from the Hermes donor ``agent/display.py`` (MIT, (c) 2025 Nous Research), together
 with ``agent/redact_approval_display.sanitize_command_for_display``. Only the closed set of
-helpers ``mercury/activity.py`` needs is kept: it maps a Control Room tool event onto the three
-curated tool names ``terminal`` / ``write_file`` / ``web_search`` and renders one line.
+helpers ``mercury/activity.py`` needs is kept: it maps a Control Room tool event onto the
+curated tool names and renders one line.
 
 The donor's skin engine, tool registry, i18n catalog, browser/TTS/diff renderers, bridge labels
 and remote-device prefix have no Mercury caller and are replaced here by the small native tables
@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
@@ -30,9 +31,18 @@ __all__ = [
 
 # ── Emoji ────────────────────────────────────────────────────────────────
 # The donor read its emoji from the tool registry (one registration per tool) with a skin
-# override. Mercury carries the curated emojis for the three tools its rail renders.
+# override. Mercury carries the curated emojis for the tools its rail renders.
 
 _TOOL_EMOJIS = {
+    "recall": "🧠",
+    "memory": "🧠",
+    "web_extract": "📄",
+    "skill_manage": "📝",
+    "skills_list": "📚",
+    "skill_view": "📚",
+    "search_files": "🔎",
+    "patch": "🔧",
+    "read_file": "📖",
     "terminal": "💻",
     "write_file": "✍️",
     "web_search": "🔍",
@@ -254,6 +264,26 @@ _PRIMARY_ARGS = {
 _FALLBACK_PREVIEW_KEYS = ("query", "text", "command", "path", "name", "prompt", "code", "goal")
 
 
+def _read_file_line_label(args: dict) -> str:
+    offset, limit = args.get("offset"), args.get("limit")
+    if not isinstance(offset, int) or offset <= 0:
+        return ""
+    return f"L{offset}-{offset + limit - 1}" if isinstance(limit, int) and limit > 1 else f"L{offset}"
+
+
+def _preview_read_file(args: dict, max_len: int) -> str | None:
+    path = args.get("path") or args.get("file") or args.get("filepath")
+    label = (Path(str(path).replace("\\", "/")).name or str(path)) if path is not None else None
+    return None if label is None else _tail_trunc(f"{label} {_read_file_line_label(args)}".strip(), max_len) or None
+
+
+def _preview_skill_view(args: dict, max_len: int) -> str | None:
+    name = _oneline(str(args.get("name") or ""))
+    file_path = args.get("file_path")
+    label = (f"{name} → {_oneline(str(file_path))}" if name else _oneline(str(file_path))) if file_path else name
+    return _tail_trunc(label, max_len) or None
+
+
 def _preview_shell(key: str):
     def _build(args: dict, max_len: int) -> str | None:
         command = args.get(key)
@@ -265,7 +295,11 @@ def _preview_shell(key: str):
 
 # Tool-specific preview builders: f(args, max_len) -> preview. Tools not listed fall through to
 # the primary-argument lookup in build_tool_preview.
-_PREVIEW_BUILDERS = {"terminal": _preview_shell("command")}
+_PREVIEW_BUILDERS = {
+    "terminal": _preview_shell("command"),
+    "read_file": _preview_read_file,
+    "skill_view": _preview_skill_view,
+}
 
 
 def build_tool_preview(tool_name: str, args: dict, max_len: int = 0) -> str | None:
@@ -300,6 +334,15 @@ def prepare_tool_preview(tool_name: str, args: dict | None, *, fallback: str, ma
 # custom/host tool) yields no verb, and the rail falls back to the host's own label.
 
 _TOOL_VERBS = {
+    "recall": "Recalling memory",
+    "memory": "Updating memory",
+    "web_extract": "Reading",
+    "skill_manage": "Updating skill",
+    "skills_list": "Listing skills",
+    "skill_view": "Reading skill",
+    "search_files": "Searching files",
+    "patch": "Editing",
+    "read_file": "Reading",
     "web_search": "Searching the web",
     "write_file": "Writing",
     "terminal": "Running",

@@ -616,11 +616,7 @@ class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _notices(adapter):
-        """The decision announcements among the sends.
-
-        An accepted dispatch also owes its conversation one acceptance receipt, swept after the
-        decision notices; this class is about the notices, so the receipt is counted apart.
-        """
+        """The decision announcements among the sends."""
         return [(chat_id, text) for chat_id, text in adapter.sent if "requested a decision" in text]
 
     async def test_a_paused_dispatch_is_announced_with_no_subscription_at_all(self):
@@ -638,14 +634,10 @@ class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
             chat_id, text = notices[0]
             self.assertEqual(chat_id, "chan-1")
             self.assert_actionable(text, dispatch_id, DECISION, MULTILINE_QUESTION)
-            # The dispatch was admitted, so the same sweep owes its one acceptance receipt too.
-            self.assertEqual(len(adapter.sent), 2)
-
-            # A second sweep re-reads the same live pause but the decision's claim is spent, and
-            # the receipt is announced, so neither is posted twice.
+            # No administrative receipt accompanies the decision, even on replay.
+            self.assertEqual(adapter.sent, notices)
             await notifier.reconcile(_SubRunner(adapter))
-            self.assertEqual(self._notices(adapter), notices)
-            self.assertEqual(len(adapter.sent), 2)
+            self.assertEqual(adapter.sent, notices)
 
     async def test_a_completion_only_subscription_still_gets_the_decision_notice(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -747,10 +739,7 @@ class MandatoryDecisionNoticeTests(unittest.IsolatedAsyncioTestCase):
                     dispatch_id = self._dispatch(registry)
                     self._pause(registry, dispatch_id, state=state)
                     await notifier.reconcile(_SubRunner(adapter))
-            # A resolved pause is never announced; each dispatch was still accepted, so its one
-            # acceptance receipt stands regardless of how the pause ended.
-            self.assertEqual(self._notices(adapter), [])
-            self.assertEqual(len(adapter.sent), 2)
+            self.assertEqual(adapter.sent, [])
 
 
 class NativeDecideBodyTests(unittest.TestCase):

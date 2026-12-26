@@ -19,12 +19,13 @@ import threading
 import time
 from pathlib import Path
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from . import activity, proxy
 from .control_room import (KIND_DRAINING, KIND_TIMEOUT, KIND_UNAVAILABLE, ControlRoomClient,
                            ControlRoomError, turn_core_fields)
 from .cores import CoreDirectory
-from .notify import delivery_evidence, mention_for, origin_from_source
+from .notify import delivery_evidence, mention_for, origin_from_source, publish_activity
 
 logger = logging.getLogger(__name__)
 HOME = Path.home()
@@ -625,6 +626,7 @@ class MercuryTaskService:
         self.client = client or ControlRoomClient(self.config["personal_root"], port=self.config["personal_port"])
         self.cores = cores or CoreDirectory(config=self.config, personal=self.client)
         self.watchers = {}
+        self._activity_locks = WeakValueDictionary()
         self._mind_cache = {}
 
     def _mind(self):
@@ -869,7 +871,7 @@ class MercuryTaskService:
             "cursor": cursor,
         }
         activity_text = str(task.get("activity_text") or "")
-        activity_ids = set(json.loads(task.get("activity_ids") or "[]") or [])
+        activity_ids = dict.fromkeys(json.loads(task.get("activity_ids") or "[]") or [])
         activity_changed = False
         for event in events:
             event_type = event.get("type")
@@ -900,7 +902,7 @@ class MercuryTaskService:
                     activity_text = seed
             elif event_type == "tool":
                 tool_id = str(event.get("id") or "")
-                line = activity.tool_line(event.get("name"), event.get("detail"))
+                line = activity.tool_line(event.get("name"), event.get("detail"), event.get("category"))
                 if tool_id and tool_id in activity_ids:
                     if str(event.get("status") or "") in activity.FAILED_TOOL_STATES:
                         marked = f"{line} ({event.get('status')})"
@@ -910,12 +912,12 @@ class MercuryTaskService:
                             activity_changed = True
                 else:
                     if tool_id:
-                        activity_ids.add(tool_id)
+                        activity_ids[tool_id] = None
                     activity_text = activity.append_line(activity_text, line)
                     activity_changed = True
             state["cursor"] = max(state["cursor"], int(event.get("cursor") or 0))
         if activity_text:
-            state["activity_text"] = activity_text
+            state["activity_text"] = activity.compact(activity_text)
             state["activity_ids"] = json.dumps(activity.prune_ids(activity_ids))
         if answer_addition:
             self.store.append_answer(task_id, "".join(answer_addition), state["cursor"])
@@ -934,52 +936,22 @@ class MercuryTaskService:
         a chat surface whose adapter cannot edit messages is skipped silently, so a surface with
         no activity rail never gets one message per tool instead.
         """
-        task = self.store.get_task(task_id)
-        if task is None:
-            return
-        text = str(task.get("activity_text") or "").strip()
-        if not text:
-            return
-        adapter = runner._delivery_adapter_for(source)
-        if adapter is None or not hasattr(adapter, "edit_message"):
-            return
-        message_id = str(task.get("activity_message_id") or "")
-        if not message_id:
-            try:
-                result = await adapter.send(source.chat_id, text)
-            except Exception:
-                logger.exception("Mercury local task activity send failed")
+        # A /status refresh and the watcher may both reach the first send before it returns.
+        async with self._activity_locks.setdefault(task_id, asyncio.Lock()):
+            task = self.store.get_task(task_id)
+            if not task or task["state"] != "LOCAL_TASK_ACTIVE":
                 return
-            if getattr(result, "success", True) is False:
-                logger.warning("Mercury local task activity rejected: %s",
-                               getattr(result, "error", None))
-                return
-            sent_id = str(getattr(result, "message_id", "") or "")
-            if sent_id:
+            message_id = str(task.get("activity_message_id") or "")
+            sent_id = await publish_activity(runner, source, task.get("activity_text"), message_id)
+            if sent_id and not message_id:
                 self.store.update(task_id, activity_message_id=sent_id)
-            return
-        if not message_id.isdigit():
-            return  # sent, but the adapter named the bubble uneditable: never send a second one
-        try:
-            await adapter.edit_message(source.chat_id, message_id, text)
-        except Exception:
-            logger.exception("Mercury local task activity edit failed")
 
     async def _finalize_activity(self, runner, source, task_id, status):
-        """Edit the task's activity bubble into its terminal marker, if it ever published one."""
-        task = self.store.get_task(task_id)
-        if task is None:
-            return
-        message_id = str(task.get("activity_message_id") or "")
-        if not message_id.isdigit():
-            return
-        adapter = runner._delivery_adapter_for(source)
-        if adapter is None or not hasattr(adapter, "edit_message"):
-            return
-        try:
-            await adapter.edit_message(source.chat_id, message_id, activity.final_line(status))
-        except Exception:
-            logger.exception("Mercury local task activity finalize failed")
+        """Edit only an existing bubble once the host settles the task."""
+        async with self._activity_locks.setdefault(task_id, asyncio.Lock()):
+            task = self.store.get_task(task_id)
+            if task and task.get("activity_message_id"):
+                await publish_activity(runner, source, activity.final_line(status), task["activity_message_id"])
 
     async def _maybe_rollover(self, runner, source, task):
         turn_id = task.get("checkpoint_turn_id")

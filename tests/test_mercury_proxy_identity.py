@@ -619,8 +619,7 @@ class RecipientRoutingTest(unittest.TestCase):
             "thread-1", {"platform": "discord", "chat_id": "chan-1", "user_id": "123"},
             question="", conversation_id=CONVERSATION)
         self.assertEqual(bound, [dispatch_id])
-        self.assertEqual([t["dispatch_id"] for t in self.registry.receipt_targets()],
-                         [dispatch_id])
+        self.assertEqual(self.registry.receipt_targets(), [])
 
     def test_the_legacy_route_still_needs_the_originating_text(self):
         with self.assertRaises(ValueError):
@@ -741,11 +740,10 @@ class ConversationTurnBindingTest(_IdentityStackTestCase):
         self.assertEqual(set(targets), {started})
         self.assertEqual(targets[started]["chat_id"], "chan-1")
 
-    def test_a_part_shaped_user_turn_still_stamps_binds_and_receipts_the_rows(self):
+    def test_a_part_shaped_user_turn_binds_without_posting_a_discord_receipt(self):
         # The native conversation runtime sends the user turn as an array of content parts, so the
         # proxy sees no origin text at all; the verified identity alone must stamp both rows, the
-        # host turn must bind them by its admitted conversation, and the acceptance receipt must
-        # reach that conversation rather than being silently dropped.
+        # host turn must bind them by its admitted conversation, and the receipt stays internal.
         seed = self._admitted_turn([{"type": "text", "text": self.QUESTION}])
 
         notify_rows = self.registry.identity_notify_requests(CONVERSATION)
@@ -764,8 +762,7 @@ class ConversationTurnBindingTest(_IdentityStackTestCase):
         self.assertEqual([t["dispatch_id"] for t in self.registry.pending_decision_targets()],
                          [started])
         receipts = [text for _chat, text in adapter.sent if "was accepted and started" in text]
-        self.assertEqual(len(receipts), 1)
-        self.assertIn(started, receipts[0])
+        self.assertEqual(receipts, [])
 
 
 if __name__ == "__main__":

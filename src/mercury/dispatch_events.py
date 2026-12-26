@@ -409,7 +409,9 @@ class EventSubscriptions:
             dispatch_ids = [str(dispatch_id) for dispatch_id in dispatch_ids]
             if not dispatch_ids:
                 return []
-        where = "o.consumed=1 AND o.receipt_announced IS NULL AND o.receipt_closed=0"
+        # Discord shows tool activity and the outcome. Keep its administrative receipt internal.
+        where = ("o.consumed=1 AND o.receipt_announced IS NULL AND o.receipt_closed=0 "
+                 "AND o.platform != 'discord'")
         params = []
         if dispatch_ids is not None:
             where += " AND o.dispatch_id IN (" + ",".join("?" for _ in dispatch_ids) + ")"

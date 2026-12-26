@@ -92,6 +92,8 @@ def classify(*, answer: str = "", status: int = 0,
         if status == 400:
             return TurnOutcome(REJECTED, f"I can't run this chat turn: {error_text}",
                                detail)
+        if status == 503 and "completion provider request timed out" in error_text.lower():
+            return TurnOutcome(TIMED_OUT, "The model provider timed out before I received an answer.", detail)
         if status in (408, 504):
             return TurnOutcome(
                 TIMED_OUT,

@@ -284,6 +284,22 @@ class ActivityLineTests(unittest.TestCase):
         self.assertIn("zvec_grep_search", unmapped)
         self.assertIn("activity rail", unmapped)
 
+    def test_acp_previews_use_only_display_arguments(self):
+        cases = [
+            ("skill_view", '{"name":"release","file_path":"notes.md"}', "other",
+             "📚 Reading skill release → notes.md"),
+            ("Read", '/tmp/main.py\n{"offset":3,"limit":5}', "read", "📖 Reading main.py L3-7"),
+            ("Read", "/skills/release/SKILL.md", "read", "📚 Reading skill release"),
+            ("Edit", '{"file_path":"main.py","new_string":"private"}', "edit", "🔧 Editing main.py"),
+            ("Write", 'new.py\n{"content":"truncated', "edit", "✍️ Writing new.py"),
+            ("zvec_grep_search", '{"pattern":"answer"}', "search", "🔎 Searching files for answer"),
+            ("Bash", '{"command":"ls","id":"internal"}', "run", "💻 Running ls"),
+            ("Other", '{"sessionId":"internal"}', "other", "⚙️ Other"),
+        ]
+        for name, detail, category, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(activity.tool_line(name, detail, category), expected)
+
     def test_consecutive_repeats_collapse_and_a_different_line_resets_the_run(self):
         text = activity.append_line("", "Running ls")
         text = activity.append_line(text, "Running ls")
@@ -582,6 +598,48 @@ class LifecycleRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(_host_is_away(error), error)
 
     # -- P1: the activity rail; P3: the host's own answer ------------------------
+    async def test_activity_keeps_recent_lines_in_one_message_during_overlapping_publish(self):
+        service, _ = self.make_service()
+        task = self._active_task(service)
+        adapter = ActivityAdapter()
+        runner = QueueRunner(adapter, service)
+        events = [dict(type="tool", category="read", name="Read", id=str(i),
+                       detail=f"/tmp/{i}.txt", cursor=i) for i in range(1, 101)]
+        service._apply_events(task, events, 100)
+        send = adapter.send
+
+        async def slow_send(*args, **kwargs):
+            await asyncio.sleep(0)
+            return await send(*args, **kwargs)
+
+        adapter.send = slow_send
+        await asyncio.gather(*(service._publish_activity(runner, self._source(), task["task_id"])
+                               for _ in range(2)))
+        self.assertEqual(len(adapter.sent), 1)
+        text = adapter.sent[0][1]
+        self.assertLess(len(text), 2000)
+        self.assertNotIn("Reading 1.txt", text)
+        self.assertTrue(text.endswith("📖 Reading 100.txt"))
+
+    async def test_skill_and_web_activity_share_one_bubble_outside_the_answer(self):
+        service, _ = self.make_service()
+        adapter = ActivityAdapter()
+        runner = QueueRunner(adapter, service)
+        chat = RecordingChat()
+        event = SimpleNamespace(text="/skill release", media_urls=[], media_types=[], media_filenames=[])
+        lookup = {"kind": "search", "label": "release notes", "id": "internal"}
+        with patch.object(gateway, "MercuryChat", return_value=chat), \
+             patch.object(gateway, "_skill_command", return_value="private instructions"), \
+             patch.object(gateway, "_notify_turn_claim", return_value="the answer"), \
+             patch.object(chat, "send", return_value={"reply": "the answer",
+                          "webActivity": [lookup, lookup]}) as send:
+            reply = await gateway._chat_command(runner, event, self._source(), "skill", "release")
+        send.assert_called_once()
+        self.assertEqual(reply, "the answer")
+        self.assertEqual(adapter.sent, [("c", "📚 Reading skill release", None)])
+        self.assertEqual(adapter.edited, [("c", "1", "📚 Reading skill release\n"
+                                          "🔍 Searching the web for release notes (x2)")])
+
     async def test_tool_events_drive_one_activity_bubble_edited_in_place(self):
         """P1: host ``phase``/``tool`` events accumulate into one bubble that is edited, not
         re-sent; a repeated tool id renders once; the settled bubble carries the terminal marker."""

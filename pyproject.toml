@@ -16,6 +16,8 @@ authors = [{ name = "Mercury" }]
 dependencies = []
 
 [project.optional-dependencies]
+# The Discord adapter imports discord.py lazily; the extra installs it for a real deployment.
+discord = ["discord.py>=2.7,<3"]
 dev = ["pytest>=8,<9"]
 
 [project.scripts]

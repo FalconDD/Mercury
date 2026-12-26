@@ -15,6 +15,8 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
+from . import chat_activity
+
 PAIRING_APP_ID = 0x43525031
 # The immutable per-turn view of a card the personal host resolves against. A
 # worker card carries none: the worker host resolves its own registry, and the
@@ -316,7 +318,7 @@ class ControlRoomClient:
             "presetId": preset_id,
             "question": question,
             "remember": bool(remember),
-            "requestId": str(uuid4()),
+            "requestId": chat_activity.request_id.get() or str(uuid4()),
         }
         body.update(turn_core_fields(core))
         if new_conversation:
@@ -411,3 +413,15 @@ class ControlRoomClient:
 
     def worker_memories_route(self, mind_id: str, query: str = ""):
         return f"/api/mycelia/{mind_id}/memories?q={query}"
+
+    def active_tasks(self, mind_id: str, *, timeout: int = 15):
+        """The mind's live activity feed (``GET /api/mycelia/<id>/active-tasks``).
+
+        Control Room merges the mind's live runtime sessions with its durable
+        non-terminal turns, so this is what the mind is working on *right now*
+        whatever surface started it — an IDE turn, the workbench, a dispatched
+        worker task, or a chat. It is a read of the host's own state: it starts,
+        resumes, steers and restarts nothing. The host supplies the origin and
+        the task's ``states``; Mercury renders them as they come.
+        """
+        return self.request("GET", f"/api/mycelia/{mind_id}/active-tasks", timeout=timeout)

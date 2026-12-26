@@ -344,7 +344,7 @@ class ChainNoticeTests(_RegistryCase):
         self.assertEqual(len(self.adapter.sent), 1)
         text = self.adapter.sent[0][1]
         self.assertIn("Worker dispatch failed", text)
-        self.assertIn("The host restarted before the continuation started.", text)
+        self.assertNotIn("The host restarted before the continuation started.", text)
         self.assertNotIn("succeeded", text)
 
 

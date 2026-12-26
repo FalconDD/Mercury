@@ -15,12 +15,12 @@ import logging
 import os
 from pathlib import Path
 
-from . import terminal_outcome
+from . import activity, chat_activity, terminal_outcome
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, format_cores
 from .history import ArchiveError
 from .notify import (RESTART_NOTICE_ONLINE, bind_dispatch_origins, claim_notify_requests,
-                     notifier_for, origin_from_source, send_lifecycle_notice)
+                     notifier_for, origin_from_source, publish_activity, send_lifecycle_notice)
 from .platform import Platform
 from .proxy import DISPATCHES, dispatch_status_text
 from .skills import SkillError, SkillLibrary
@@ -418,7 +418,7 @@ def _skill_command(args):
 class MercuryChat:
     def __init__(self, config=None, cores=None):
         self.config = config or _config()
-        self.client = ControlRoomClient(self.config["personal_root"], port=self.config["personal_port"])
+        self.client = ControlRoomClient(self.config["personal_root"], port=self.config["personal_port"], timeout=600)
         self.cores = cores or CoreDirectory(config=self.config, personal=self.client)
         # Recorded on the last send() so the diagnostics journal can attribute THIS turn's reply.
         self.last_core = None
@@ -662,7 +662,7 @@ async def _chat_command(runner, event, source, command, args):
             return prompt
         invoked = copy.copy(event)
         invoked.text = prompt
-        return await handle_mercury_event(runner, invoked, source)
+        return await handle_mercury_event(runner, invoked, source, skill=args.split()[0])
     if command == "status":
         review = _review_service(runner).status_text()
         # P5: the completion notice is one sentence and points here; the last task's full report is
@@ -694,30 +694,9 @@ def _chat_error_reply(error):
     return terminal_outcome.for_error(error).text
 
 
-_ACTIVITY_VERBS = {"search": "Searched", "fetch": "Read", "check": "Checked"}
-
-
-def _activity_block(result):
-    """Render the host's web lookups (``webActivity``/``sources``) as a short trailing block.
-
-    A conversational turn may run bounded web tools; the host returns the lookup trail, which
-    Mercury otherwise drops. Post-hoc and compact: one line per lookup, then the sources behind
-    them. Internal ids never appear — only the query, the page and its title.
-    """
-    if not isinstance(result, dict):
-        return ""
+def _sources(result):
+    """Retain citations with the answer, independently of the activity message."""
     lines = []
-    for entry in result.get("webActivity") or []:
-        if not isinstance(entry, dict):
-            continue
-        verb = _ACTIVITY_VERBS.get(str(entry.get("kind") or ""), "Looked up")
-        line = f"- {verb}"
-        label = str(entry.get("label") or "").strip()
-        if label:
-            line += f": {label}"
-        if str(entry.get("status") or "") == "failed":
-            line += " (unavailable)"
-        lines.append(line)
     seen = set()
     for source in result.get("sources") or []:
         if not isinstance(source, dict):
@@ -730,17 +709,22 @@ def _activity_block(result):
         lines.append(f"- {title} — {url}" if title and title != url else f"- {url}")
     if not lines:
         return ""
-    return "\n\nLooked up:\n" + "\n".join(lines)
+    return "\n\nSources:\n" + "\n".join(lines)
 
 
-async def handle_mercury_event(runner, event, source):
+async def handle_mercury_event(runner, event, source, *, skill=None):
     """Run one Discord chat turn, then honour a validated local-task request."""
     thread_key = _thread_key(source)
     text = str(event.text or "")
     try:
         chat = MercuryChat()
         files = _attachment_entries(event)
-        result = await asyncio.to_thread(chat.send, thread_key, text, files)
+        lines = activity.tool_line("skill_view", skill) if skill else ""
+        result = await chat_activity.run(
+            lambda: chat.send(thread_key, text, files),
+            lambda body, mid: publish_activity(runner, source, body, mid),
+            initial=lines,
+        )
         reply = str(result.get("reply") or "")
         # The host records this exact answer text, and the provenance lookup matches on it,
         # so keep it before Mercury's own notes are appended to what the user receives.
@@ -787,8 +771,6 @@ async def handle_mercury_event(runner, event, source):
     except Exception:
         logger.exception("Mercury local-task request handling failed after chat turn")
     reply = await _notify_turn_claim(runner, reply, text, thread_key, source, result)
-    activity = _activity_block(result)
-    if activity:
-        reply += activity
+    reply += _sources(result)
     chat.record_provenance(host_answer)
     return reply
