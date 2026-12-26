@@ -55,6 +55,23 @@ _DM_CHANNEL_TYPES = frozenset({1, 3})
 _THREAD_CHANNEL_TYPES = frozenset({10, 11, 12})
 
 
+def _channel_type_id(channel: Any) -> int:
+    """A channel's type as a plain int.
+
+    discord.py hands ``channel.type`` as a ``ChannelType`` member, not an ``int``:
+    ``int(member)`` raises ``TypeError`` (the member is a tuple-backed enum value). The
+    member carries its numeric payload as ``.value``, while a duck-typed double carries the
+    number itself — read ``.value`` when present and fall back to the value. An unknown or
+    absent type resolves to 0 so it is never mistaken for a DM or a thread.
+    """
+    raw = getattr(channel, "type", None)
+    number = getattr(raw, "value", raw)
+    try:
+        return int(number)
+    except (TypeError, ValueError):
+        return 0
+
+
 def require_discord() -> Any:
     """Import discord.py on demand; raise a clear error when it is not installed."""
     try:
@@ -184,7 +201,7 @@ class DiscordAdapter(BaseAdapter):
         author = getattr(message, "author", None)
         channel = getattr(message, "channel", None)
         channel_id = str(getattr(channel, "id", "") or "")
-        channel_type = int(getattr(channel, "type", 0) or 0)
+        channel_type = _channel_type_id(channel)
         is_thread = channel_type in _THREAD_CHANNEL_TYPES
         is_dm = not is_thread and channel_type in _DM_CHANNEL_TYPES
         guild = getattr(message, "guild", None)
@@ -430,15 +447,18 @@ class DiscordAdapter(BaseAdapter):
     def _allowed_mentions(metadata: Optional[dict[str, Any]]) -> Any:
         """A host notice's per-send mention restriction (``metadata['allowed_mentions']``).
 
-        Mercury's notices carry ``{"users": [id], "roles": [...], "everyone": False}`` so the
-        reply may ping exactly that one recipient and nothing else; any other send keeps
-        Discord's client default.
+        Mercury's notices carry ``{"users": [id], "roles": [...], "everyone": False,
+        "replied_user": False}`` so the reply may ping exactly that one recipient and nothing else;
+        any other send keeps Discord's client default.
         """
         spec = (metadata or {}).get("allowed_mentions")
         if not isinstance(spec, dict):
             return None
         discord = require_discord()
-        users = [int(u) for u in spec.get("users") or () if str(u).isdigit()]
-        roles = [int(r) for r in spec.get("roles") or () if str(r).isdigit()]
+        # discord.py serializes each entry through ``.id``, so a bare int cannot be sent; an empty
+        # list still restricts senders (it forbids every user ping), unlike ``None``.
+        users = [discord.Object(id=int(u)) for u in spec.get("users") or () if str(u).isdigit()]
+        roles = [discord.Object(id=int(r)) for r in spec.get("roles") or () if str(r).isdigit()]
         return discord.AllowedMentions(users=users, roles=roles,
-                                       everyone=bool(spec.get("everyone")))
+                                       everyone=bool(spec.get("everyone")),
+                                       replied_user=bool(spec.get("replied_user")))

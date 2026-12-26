@@ -41,11 +41,26 @@ def build_stub_discord(*, start_raises: bool = False, reach_ready: bool = True) 
         def default(cls) -> "Intents":
             return cls()
 
+    class Object:
+        def __init__(self, *, id: int) -> None:
+            self.id = id
+
     class AllowedMentions:
-        def __init__(self, *, users=None, roles=None, everyone: bool = False) -> None:
+        def __init__(self, *, users=None, roles=None, everyone: bool = False,
+                     replied_user: bool = True) -> None:
             self.users = list(users or [])
             self.roles = list(roles or [])
             self.everyone = everyone
+            self.replied_user = replied_user
+
+        def to_dict(self) -> dict:
+            """Serialize as discord.py does: every entry is read through its ``.id``."""
+            return {
+                "users": [x.id for x in self.users],
+                "roles": [x.id for x in self.roles],
+                "replied_user": self.replied_user,
+                "parse": [],
+            }
 
     class MessageReference:
         def __init__(self, *, message_id, channel_id=None, guild_id=None,
@@ -82,6 +97,7 @@ def build_stub_discord(*, start_raises: bool = False, reach_ready: bool = True) 
 
     module.Intents = Intents
     module.Client = Client
+    module.Object = Object
     module.AllowedMentions = AllowedMentions
     module.MessageReference = MessageReference
     module._instances = instances
@@ -226,6 +242,22 @@ class NormalizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(source.chat_type, "thread")
         self.assertEqual(source.thread_id, "777")
         self.assertEqual(source.chat_id, "777")
+
+    async def test_channel_type_member_is_read_through_value(self):
+        """discord.py hands ``channel.type`` as a value-carrying member, not an int.
+
+        ``int(member)`` raises ``TypeError``, which killed every real inbound message; the
+        numeric payload is ``member.value``. Both a DM and a thread must classify.
+        """
+        adapter = self.adapter()
+        dm = message(guild_id=None)
+        dm.channel.type = SimpleNamespace(value=1)  # a ChannelType.dm-like member
+        _event, source = await adapter._normalize_message(dm)
+        self.assertEqual(source.chat_type, "dm")
+        thread = message(channel_id=777, channel_name="a topic")
+        thread.channel.type = SimpleNamespace(value=11)  # a ChannelType.public_thread-like member
+        _event, source = await adapter._normalize_message(thread)
+        self.assertEqual(source.chat_type, "thread")
 
     async def test_self_mention_is_stripped(self):
         adapter = self.adapter()
@@ -441,13 +473,20 @@ class SendTests(unittest.IsolatedAsyncioTestCase):
         stub = build_stub_discord()
         with unittest.mock.patch.dict(sys.modules, {"discord": stub}):
             result = await self.adapter._send_impl(
-                "100", "ping", metadata={"allowed_mentions": {"users": ["5"], "roles": [],
-                                                              "everyone": False}})
+                "100", "ping", metadata={"allowed_mentions": {"users": ["5"], "roles": ["7"],
+                                                              "everyone": False,
+                                                              "replied_user": False}})
         self.assertTrue(result.success)
         mentions = self.channel.sent[0]["allowed_mentions"]
-        self.assertEqual(mentions.users, [5])
-        self.assertEqual(mentions.roles, [])
+        # A notice pings exactly the ids the host listed, and nothing else. discord.py serializes
+        # each entry through its ``.id``, so the entries must be snowflakes, never bare ints.
+        self.assertEqual([u.id for u in mentions.users], [5])
+        self.assertEqual([r.id for r in mentions.roles], [7])
+        self.assertIsInstance(mentions.users[0], stub.Object)
         self.assertFalse(mentions.everyone)
+        self.assertFalse(mentions.replied_user)
+        self.assertEqual(mentions.to_dict(),
+                         {"users": [5], "roles": [7], "replied_user": False, "parse": []})
 
 
 class EditDeleteTypingTests(unittest.IsolatedAsyncioTestCase):
