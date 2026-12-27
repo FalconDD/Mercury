@@ -1,5 +1,7 @@
 # Mercury
 
+For an agent-assisted install, point your CLI at [AGENTS.md](AGENTS.md).
+
 **Bring your own CLI.** Connect an MCP client or messenger to Control Room.
 Vesta provides browser chat and an IDE. Mercury lets you recall Mycelium
 memories, use reusable procedures and delegate work from another client.
@@ -9,7 +11,7 @@ Mercury is derived from [Hermes Agent](https://github.com/NousResearch/hermes-ag
 under MIT. See [NOTICE](NOTICE) for attribution and [DESIGN.md](DESIGN.md)
 for the integration boundaries.
 
-## Public preview · 0.1.0
+## Public preview · 0.1.1
 
 Use Linux (on Windows see [WSL2 setup](WINDOWS.md)), Python 3.11 or newer and a working Control Room personal host
 with Mycelium and Mercury core selections. Verify browser chat in Vesta

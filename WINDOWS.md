@@ -17,7 +17,7 @@ mkdir -p ~/apps
 cd ~/apps
 downloads=/mnt/c/Users/YOUR_NAME/Downloads
 tar xzf "$downloads/control-room-v0.7.0.tar.gz"
-cp -r "$downloads/mercury-v0.1.0-windows-wsl2/mercury" ./mercury
+cp -r "$downloads/mercury-v0.1.1-windows-wsl2/mercury" ./mercury
 cd control-room
 ./setup.sh
 ./run.sh
