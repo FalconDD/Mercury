@@ -1,5 +1,5 @@
 Mercury
-Copyright (c) 2025 Mercury contributors
+Copyright (c) 2026 Mercury contributors
 
 This product includes software extracted from the Hermes agent
 (https://github.com/NousResearch/hermes-agent), licensed under the MIT License,
@@ -16,6 +16,7 @@ Reused / adapted Hermes modules, with the nature of the reuse:
 | tests/test_mercury_*.py, tests/waiting.py | tests/test_mercury_*.py, tests/waiting.py | Verbatim port; only `gateway.config.Platform` / `gateway.session.SessionSource` imports redirected to `mercury.platform` / `mercury.source`. |
 | src/mercury/transport/base.py, delivery.py, attachments.py, events.py, inbound.py | gateway/platforms/base*.py, gateway/platforms/attachments.py, gateway/session.py (`MessageEvent`/`MessageType`) | Rewritten native: Mercury's small adapter base + delivery ledger + attachment helpers + normalized inbound shape, trimmed to the messenger subset Mercury carries (streaming, TTS, exec-approval, kanban media dropped). |
 | src/mercury/platforms/discord/* | plugins/platforms/discord/* | Ported messenger subset onto Mercury's `transport.BaseAdapter`: connect/teardown, inbound authorisation + normalization, send/edit/delete/typing. Hermes-only surface (streaming drafts, TTS, exec-approval prompts, slash-confirm) dropped. |
+| src/mercury/platforms/messaging.py | plugins/platforms/{telegram,slack,mattermost,matrix} | Adapted text transport patterns, Telegram numeric reply anchors, Slack event filters, Mattermost authentication and mention suppression, Matrix text event selection and send path. Uses Mercury dispatch and aiohttp. |
 | src/mercury/host.py | gateway/run.py (runner surface reached by `mercury.gateway`) | Rewritten native: `MercuryHost` — the adapter lookup, supervised-task spawner, busy-path overflow queue and service slots the ported core reaches for. |
 
 Every Mercury module that carries extracted code keeps a module docstring naming

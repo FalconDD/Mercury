@@ -333,6 +333,24 @@ class AuthorizationTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class OnMessageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_defers_then_dispatches_only_for_authorized_user(self):
+        adapter = DiscordAdapter(allowed_users=["7"])
+        msg = message(author_id=7, channel_type=11)
+        interaction = SimpleNamespace(data={"name": "cancel"}, user=msg.author, id=123,
+                                      channel=msg.channel, guild=msg.guild, response=AsyncMock(),
+                                      edit_original_response=AsyncMock())
+        with patch("mercury.gateway.dispatch_mercury_input") as dispatch:
+            dispatch.return_value = "Cancelled"
+            await adapter._on_command(interaction)
+            interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+            interaction.edit_original_response.assert_awaited_once_with(content="Cancelled")
+            self.assertEqual(dispatch.await_args.args[1].text, "/cancel")
+            self.assertEqual(dispatch.await_args.args[2].thread_id, "100")
+            interaction.user = message(author_id=9).author
+            await adapter._on_command(interaction)
+            interaction.response.send_message.assert_awaited_once()
+            dispatch.assert_awaited_once()
+
     async def test_bot_author_is_refused(self):
         adapter = DiscordAdapter(Platform.DISCORD, allowed_users=["*"])
         adapter.handle_message = AsyncMock()

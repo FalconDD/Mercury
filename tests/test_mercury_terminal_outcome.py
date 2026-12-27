@@ -79,6 +79,7 @@ class ClassifierTests(unittest.TestCase):
             outcome.MEMORY_FAILED: {"memory_failed": True},
             outcome.TIMED_OUT: {"status": 504, "message": "timed out"},
             outcome.RECORDING_FAILED: {"status": 502, "message": "no conversation"},
+            outcome.PROVIDER_FAILED: {"status": 503, "message": "The completion provider request failed (HTTP 403)."},
             outcome.UNAVAILABLE: {"status": 503, "message": "connection refused"},
             outcome.REJECTED: {"status": 400, "message": "no such core"},
         }.items():
@@ -170,6 +171,13 @@ class GatewayEmptyReplyTests(unittest.IsolatedAsyncioTestCase):
         # A routine memory warning is logged, never appended to the answer.
         self.assertNotIn("could not be saved to memory", reply)
         self.assertEqual(reply, "Host answer.")
+
+    def test_provider_http_failure_is_not_a_mind_outage(self):
+        reply = _chat_error_reply(ControlRoomError(
+            503, "The completion provider request failed (HTTP 403)."))
+        self.assertIn("HTTP 403", reply)
+        self.assertIn("provider", reply)
+        self.assertNotIn("Mycelium", reply)
 
     def test_a_failed_chat_turn_keeps_its_own_reason(self):
         self.assertIn("did not answer this turn in time",

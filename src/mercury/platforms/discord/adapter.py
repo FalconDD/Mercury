@@ -19,10 +19,10 @@ subset only:
 - ``edit_message`` / ``delete_message`` / ``send_typing`` are the activity-rail surface.
 
 Not carried, because they are Hermes-gateway concerns rather than messenger ones: slash
-commands, components/buttons, voice, reactions, auto-threading, mention gating, history
+command registration, components/buttons, voice, reactions, auto-threading, mention gating, history
 backfill and text batching. The operator's allowlist is the routing policy.
 
-``discord`` (discord.py) is an optional dependency, imported lazily, so this package imports
+``discord`` (discord.py) is imported lazily, so this package imports
 and registers even when the library is absent; ``connect`` then fails loudly. The normalizer
 reads the payload duck-typed (including Discord's numeric channel types), so it needs no
 discord.py at all and can be exercised against plain test doubles.
@@ -33,6 +33,7 @@ import asyncio
 import contextlib
 import logging
 import os
+from types import SimpleNamespace
 from typing import Any, Iterable, Optional
 
 from ...platform import Platform
@@ -75,7 +76,7 @@ def _channel_type_id(channel: Any) -> int:
 def require_discord() -> Any:
     """Import discord.py on demand; raise a clear error when it is not installed."""
     try:
-        import discord  # noqa: PLC0415 - optional dependency, resolved lazily
+        import discord  # noqa: PLC0415 - resolved lazily
     except ImportError as error:
         raise RuntimeError(
             "discord.py is not installed; install it to use the Discord adapter") from error
@@ -90,6 +91,7 @@ class DiscordAdapter(BaseAdapter):
     def __init__(self, platform: Platform = Platform.DISCORD, *, token: Optional[str] = None,
                  allowed_users: Optional[Iterable[str]] = None,
                  allowed_roles: Optional[Iterable[str]] = None,
+                 servers=(), channels=(), allow_dms=True, all_servers=True,
                  connect_timeout: Optional[float] = None,
                  name: Optional[str] = None, ledger: Optional[DeliveryLedger] = None) -> None:
         super().__init__(platform, name=name or "discord", ledger=ledger)
@@ -100,6 +102,10 @@ class DiscordAdapter(BaseAdapter):
             str(u).strip() for u in (allowed_users or ()) if str(u).strip())
         self._allowed_roles = frozenset(
             str(r).strip() for r in (allowed_roles or ()) if str(r).strip())
+        self.all_servers = all_servers
+        self.servers = set(servers)
+        self.channels = set(channels)
+        self.allow_dms = allow_dms
         self._connect_timeout = float(connect_timeout) if connect_timeout else _DEFAULT_CONNECT_TIMEOUT
         self._client: Any = None
         self._bot_task: Optional[asyncio.Task] = None
@@ -136,13 +142,34 @@ class DiscordAdapter(BaseAdapter):
             self._bot_user_id = str(getattr(client.user, "id", "") or "") or None
             logger.info("[%s] connected as %s", self.name,
                         getattr(client.user, "name", client.user))
+            self._connected = True
             self._ready.set()
+
+        @client.event
+        async def on_disconnect():
+            self._connected = False
+
+        @client.event
+        async def on_resumed():
+            self._connected = True
 
         @client.event
         async def on_message(message: Any) -> None:  # noqa: ANN202 - discord.py event callback
             await self._on_message(message)
 
+        @client.event
+        async def on_interaction(interaction: Any) -> None:
+            if interaction.type == discord.InteractionType.application_command:
+                await self._on_command(interaction)
+
         self._bot_task = asyncio.create_task(client.start(self.token), name=f"{self.name}:gateway")
+        def finished(task):
+            if task is self._bot_task:
+                self._connected = False
+            if not task.cancelled():
+                task.exception()
+
+        self._bot_task.add_done_callback(finished)
         ready = asyncio.create_task(self._ready.wait(), name=f"{self.name}:ready")
         done, _ = await asyncio.wait({self._bot_task, ready}, timeout=self._connect_timeout,
                                      return_when=asyncio.FIRST_COMPLETED)
@@ -155,7 +182,7 @@ class DiscordAdapter(BaseAdapter):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 error = self._bot_task.exception()
         logger.error("[%s] Discord connection failed: %s", self.name,
-                     error or "timed out waiting for READY")
+                     type(error).__name__ if error else "timed out waiting for READY")
         await self._teardown(client)
         return False
 
@@ -182,6 +209,25 @@ class DiscordAdapter(BaseAdapter):
             self._client = None
 
     # -- inbound ------------------------------------------------------------
+    async def _on_command(self, interaction: Any) -> None:
+        """Handle the registered cancel command without queueing behind a turn."""
+        if (interaction.data or {}).get("name") != "cancel":
+            return
+        message = SimpleNamespace(author=interaction.user, channel=interaction.channel,
+                                  guild=interaction.guild, id=interaction.id, content="/cancel")
+        if not message.channel or not self._authorized(message, str(message.author.id)):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            from ...gateway import dispatch_mercury_input
+            event, source = await self._normalize_message(message)
+            reply = await dispatch_mercury_input(self._runner, event, source, {"id": None})
+        except Exception:
+            logger.exception("Discord /cancel failed")
+            reply = "I couldn't confirm cancellation. Check the task status."
+        await interaction.edit_original_response(content=reply)
+
     async def _on_message(self, message: Any) -> None:
         """The platform callback: gate the author, normalize, dispatch."""
         author = getattr(message, "author", None)
@@ -256,7 +302,7 @@ class DiscordAdapter(BaseAdapter):
                     filename=filename, declared_mime=getattr(attachment, "content_type", None))
             except OSError as error:
                 logger.warning("[%s] skipping attachment %s: %s", self.name,
-                               filename or url, error)
+                               filename or "unnamed file", type(error).__name__)
                 continue
             downloaded.append({"path": str(saved.path), "name": saved.name, "mime": saved.mime})
         return downloaded
@@ -302,6 +348,31 @@ class DiscordAdapter(BaseAdapter):
         return reply_to_id, reply_to_text
 
     # -- authorization ------------------------------------------------------
+    def permits_source(self, source: SessionSource) -> bool:
+        """Recheck queued input and notices after a policy change."""
+        user = str(getattr(source, "user_id", "") or "")
+        if not user:
+            # Host lifecycle messages have no author and use the explicit home target.
+            return str(source.chat_id) == os.environ.get("DISCORD_HOME_CHANNEL")
+        channel_id = str(source.chat_id)
+        guild_id = getattr(source, "scope_id", None)
+        channel = None
+        if self._client and channel_id.isdigit():
+            channel = self._client.get_channel(int(channel_id))
+        guild = getattr(channel, "guild", None)
+        if guild is None and guild_id and self._client:
+            guild = self._client.get_guild(int(guild_id))
+        if guild is None and guild_id:
+            return False
+        if channel is None and guild is None and (
+                self.servers or self.channels or not self.all_servers):
+            # A queued key can lack its original guild. Never presume an
+            # uncached conversation was a DM to bypass a server restriction.
+            return False
+        if channel is None:
+            channel = SimpleNamespace(id=channel_id)
+        return self._authorized(SimpleNamespace(guild=guild, channel=channel), user)
+
     def _authorized(self, message: Any, user_id: str) -> bool:
         """Whether *user_id* may drive the bot — Mercury's inbound authorization gate.
 
@@ -310,6 +381,15 @@ class DiscordAdapter(BaseAdapter):
         ``"*"`` for open access) or a guild role allowlist admits; nothing configured denies,
         once, with a warning rather than silently answering everyone.
         """
+        guild = getattr(message, "guild", None)
+        channel = getattr(message, "channel", None)
+        if guild is None:
+            if not self.allow_dms:
+                return False
+        elif ((not self.all_servers and not self.servers and not self.channels)
+              or (self.servers and str(guild.id) not in self.servers)
+              or (self.channels and str(channel.id) not in self.channels)):
+            return False
         if "*" in self._allowed_users or user_id in self._allowed_users:
             return True
         if self._allowed_roles and self._role_authorized(message, user_id):
@@ -370,9 +450,8 @@ class DiscordAdapter(BaseAdapter):
             try:
                 sent = await channel.send(**send_kwargs)
             except Exception as error:  # noqa: BLE001 - surface any platform failure to the caller
-                logger.error("[%s] failed to send to %s: %s", self.name, target_id, error,
-                             exc_info=True)
-                return SendResult(success=False, error=str(error))
+                logger.error("[%s] failed to send to %s: %s", self.name, target_id, type(error).__name__)
+                return SendResult(success=False, error=str(error).replace(self.token or "\0", "[redacted]"))
             message_ids.append(str(getattr(sent, "id", "") or ""))
         return SendResult(success=True, message_id=message_ids[0] if message_ids else None,
                           raw_response={"message_ids": message_ids})
@@ -390,8 +469,8 @@ class DiscordAdapter(BaseAdapter):
             message = await channel.fetch_message(int(message_id))
             await message.edit(content=text)
         except Exception as error:  # noqa: BLE001 - a failed edit is not fatal to the rail
-            logger.debug("[%s] edit_message failed for %s: %s", self.name, message_id, error)
-            return SendResult(success=False, error=str(error))
+            logger.debug("[%s] edit_message failed for %s: %s", self.name, message_id, type(error).__name__)
+            return SendResult(success=False, error=str(error).replace(self.token or "\0", "[redacted]"))
         return SendResult(success=True, message_id=str(message_id))
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
@@ -402,7 +481,7 @@ class DiscordAdapter(BaseAdapter):
             message = await channel.fetch_message(int(message_id))
             await message.delete()
         except Exception:  # noqa: BLE001 - a failed delete is reported, not raised
-            logger.debug("[%s] delete_message failed for %s", self.name, message_id, exc_info=True)
+            logger.debug("[%s] delete_message failed for %s", self.name, message_id)
             return False
         return True
 
@@ -414,7 +493,7 @@ class DiscordAdapter(BaseAdapter):
             async with channel.typing():
                 pass
         except Exception:  # noqa: BLE001 - a missing indicator must never break a turn
-            logger.debug("[%s] send_typing failed for %s", self.name, chat_id, exc_info=True)
+            logger.debug("[%s] send_typing failed for %s", self.name, chat_id)
 
     async def _resolve_channel(self, channel_id: str) -> Any:
         """The channel object for *channel_id*: from cache, else fetched; None on failure."""

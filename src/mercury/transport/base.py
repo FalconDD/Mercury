@@ -245,7 +245,9 @@ class BaseAdapter(ABC):
         message_id = str(getattr(event, "message_id", "") or "")
         try:
             result = await self.send(str(event.source.chat_id), reply,
-                                     reply_to=message_id or None, metadata={"notify": True})
+                                     reply_to=message_id or None,
+                                     metadata={"notify": True, **({"thread_id": event.source.thread_id}
+                                               if getattr(event.source, "thread_id", None) else {})})
         except Exception:
             logger.exception("[%s] could not send the reply for %s", self.name, message_id)
             return

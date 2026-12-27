@@ -30,8 +30,9 @@ TIMED_OUT = "timed_out"                  # the host or the provider did not answ
 RECORDING_FAILED = "recording_failed"    # the host answered but returned no conversation to record
 UNAVAILABLE = "unavailable"              # the personal Mycelium could not be reached
 REJECTED = "rejected"                    # the host refused the request
+PROVIDER_FAILED = "provider_failed"
 KINDS = (COMPLETE, MISSING_ANSWER, MEMORY_FAILED, TIMED_OUT, RECORDING_FAILED,
-         UNAVAILABLE, REJECTED)
+         UNAVAILABLE, REJECTED, PROVIDER_FAILED)
 
 _MISSING_ANSWER_TEXT = (
     "I couldn't produce a reply this turn: the turn settled without any answer text. "
@@ -89,11 +90,15 @@ def classify(*, answer: str = "", status: int = 0,
     # failure it was, and none of them is the same as another.
     if status:
         detail = f"status {status}"
+        if "completion provider" in error_text.lower():
+            if "timed out" in error_text.lower():
+                return TurnOutcome(TIMED_OUT, "The model provider timed out before I received an answer.", detail)
+            return TurnOutcome(PROVIDER_FAILED,
+                               f"The model provider failed. {error_text} Nothing was confirmed saved.",
+                               detail)
         if status == 400:
             return TurnOutcome(REJECTED, f"I can't run this chat turn: {error_text}",
                                detail)
-        if status == 503 and "completion provider request timed out" in error_text.lower():
-            return TurnOutcome(TIMED_OUT, "The model provider timed out before I received an answer.", detail)
         if status in (408, 504):
             return TurnOutcome(
                 TIMED_OUT,

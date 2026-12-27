@@ -1,6 +1,6 @@
 """Host-side completion notifications for Mercury worker dispatches.
 
-Registration ("tell me when Ninereeds is done") is durable operational state, and the wait and the
+Registration ("tell me when the worker is done") is durable operational state, and the wait and the
 delivery belong to the host: no polling, no second inference, no in-flight turn held open. These
 tests cover registration, origin provenance, terminal-state honesty, exactly-once delivery,
 restart and historical-replay guards, and coexistence with a busy conversation and its queue.
@@ -20,7 +20,7 @@ from unittest.mock import patch
 from mercury.platform import Platform
 from mercury import identity, notify, proxy
 
-QUESTION = "tell me when Ninereeds is done"
+QUESTION = "tell me when the worker is done"
 THREAD_KEY = "discord|chan-1||u-1"
 ORIGIN = {"platform": "discord", "chat_id": "chan-1", "thread_id": None, "user_id": "u-1",
           "scope_id": None, "profile": None}

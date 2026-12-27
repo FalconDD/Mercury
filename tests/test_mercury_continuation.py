@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from mercury import local_tasks, notify, proxy
 
-QUESTION = "tell me when Ninereeds is done"
+QUESTION = "tell me when the worker is done"
 THREAD_KEY = "discord|chan-1||u-1"
 ORIGIN = {"platform": "discord", "chat_id": "chan-1", "thread_id": None, "user_id": "u-1",
           "scope_id": None, "profile": None}

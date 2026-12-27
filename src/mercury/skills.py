@@ -464,5 +464,22 @@ def main(argv=None):
     return 0
 
 
+def install_starters(library):
+    """Install missing procedures once, preserving local edits and categories."""
+    existing = set()
+    for path in library._active_skill_files():
+        existing.update((path.parent.name.casefold(), library._meta(path)["name"].casefold()))
+    installed = []
+    for source in sorted(Path(__file__).with_name("starters").glob("*.md")):
+        if source.stem in existing:
+            continue
+        fields, body, _ = parse_skill_text(source.read_text(encoding="utf-8"))
+        library.create(source.stem, fields["description"], body,
+                       rationale="Install bundled Mercury procedures",
+                       evidence=source.name, authorization_reference="mercury --install-skills")
+        installed.append(source.stem)
+    return installed
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

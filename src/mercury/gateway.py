@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import activity, chat_activity, terminal_outcome
 from .control_room import ControlRoomClient, ControlRoomError
-from .cores import CoreDirectory, format_cores
+from .cores import CoreDirectory, format_cores, load_core_config
 from .history import ArchiveError
 from .notify import (RESTART_NOTICE_ONLINE, bind_dispatch_origins, claim_notify_requests,
                      notifier_for, origin_from_source, publish_activity, send_lifecycle_notice)
@@ -30,14 +30,14 @@ HOME = Path.home()
 DEFAULT_CONFIG = HOME / ".local/share/mercury/config.json"
 # The personal Control Room's own dashboard, where core selections are edited.
 # /settings (and its /options alias) replies with exactly this link.
-MERCURY_DASHBOARD_URL = "http://127.0.0.1:8877"
+MERCURY_DASHBOARD_URL = f"http://127.0.0.1:{load_core_config()['personal_port']}"
 MERCURY_DASHBOARD_REPLY = f"Mercury dashboard: {MERCURY_DASHBOARD_URL}"
 
 
 def _config():
     data = {}
     try:
-        data = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+        data = json.loads(Path(os.environ.get("MERCURY_CONFIG", DEFAULT_CONFIG)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         pass
     return {

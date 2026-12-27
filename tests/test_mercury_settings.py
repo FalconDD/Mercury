@@ -112,6 +112,17 @@ class SettingsRouteTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def test_bridges_require_operator_and_forward_only_after_auth(self):
+        with patch("mercury.bridges.request", return_value={"bridges": {}}) as request:
+            for method in ("GET", "POST"):
+                status, _ = self.client.request(method, "/settings/bridges", {"action": "list"})
+                self.assertEqual(status, 401)
+            request.assert_not_called()
+            status, result = self.client.request("POST", "/settings/bridges", {"action": "list"},
+                                                  headers={"Cookie": self.cookie})
+            self.assertEqual((status, result), (200, {"bridges": {}}))
+            request.assert_called_once_with({"action": "list"})
+
     def test_a_valid_browser_session_cookie_authorises(self):
         status, body = self.client.request("GET", "/settings/cores", headers={"Cookie": self.cookie})
         self.assertEqual(status, 200)

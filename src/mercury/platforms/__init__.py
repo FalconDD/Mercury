@@ -63,7 +63,7 @@ def build_adapter(platform: Platform | str, **kwargs: Any) -> BaseAdapter:
 # is guarded to its own package; a missing optional dependency in one adapter must
 # not take the others down, but it is logged so the gap is visible.
 def _load_builtin_adapters() -> None:
-    for module in ("mercury.platforms.discord",):
+    for module in ("mercury.platforms.discord", "mercury.platforms.messaging"):
         try:
             __import__(module)
         except ImportError:

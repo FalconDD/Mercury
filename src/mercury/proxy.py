@@ -43,7 +43,7 @@ PERSONAL_ROOT = Path(os.environ.get("MERCURY_PERSONAL_ROOT", HOME / ".local/shar
 WORKER_ROOT = Path(os.environ.get("MERCURY_WORKER_ROOT", HOME / ".local/share/control-room/personal"))
 WORKER_PORT = int(os.environ.get("MERCURY_WORKER_PORT", "8765"))
 PERSONAL_PORT = int(os.environ.get("MERCURY_PERSONAL_PORT", "8877"))
-WORKER_MIND = os.environ.get("MERCURY_WORKER_MIND", "2369150e28ed41c6b5573cfcf77e6896")
+WORKER_MIND = os.environ.get("MERCURY_WORKER_MIND") or identity.config().get("worker_mind", "")
 # The workspace a dispatch runs in when the caller names none: the surface binding's own
 # implicit default. A dispatch may name another workspace Control Room granted, and then that
 # explicit choice — not this default — is what runs and what the registry records. This is
@@ -834,7 +834,7 @@ def worker_activity():
 
     The host merges the mind's live runtime sessions with its durable non-terminal turns, so this
     is current work whatever surface started it — an IDE turn, the workbench, a dispatched worker
-    task, or Andi's own chat. It is read-only: it commissions, resumes, steers or restarts
+    task, or the user's own chat. It is read-only: it commissions, resumes, steers or restarts
     nothing, and it is the only Mercury source for current activity. The operational dispatch
     registry (lantern_worker_dispatches / lantern_worker_status) reports Mercury's own past
     assignments and the memory store (worker_memory_read) reports past memories; neither shows
@@ -844,18 +844,80 @@ def worker_activity():
         result = WORKER.active_tasks(WORKER_MIND)
     except ControlRoomError as error:
         return {"error": str(error)}
-    tasks = result.get("tasks", []) if isinstance(result, dict) else []
-    entries = []
+    if not isinstance(result, dict) or not isinstance(result.get("tasks"), list):
+        return {"error": "Control Room did not return a valid active task list."}
+    tasks = result["tasks"]
+    if any(not isinstance(task, dict) for task in tasks):
+        return {"error": "Control Room returned an invalid active task."}
+    report = {"count": len(tasks), "tasks": [], "recent_terminal_turns": []}
+    conversations = {}
+
+    def read(chat, turn_id):
+        if not chat or not turn_id:
+            return None
+        if chat not in conversations:
+            try:
+                rows = WORKER.conversation(WORKER_MIND, chat, timeout=4).get("turns") or []
+            except ControlRoomError:
+                rows = []
+            conversations[chat] = {row["id"]: row for row in rows if isinstance(row, dict) and row.get("id")}
+        return conversations[chat].get(turn_id)
+
+    def details(turn):
+        decision = turn.get("pendingDecision") or {}
+        continuation = turn.get("continuation") or {}
+        return {
+            "state": turn.get("state"), "terminal": turn.get("terminal"),
+            "activity": _short_question(turn.get("activity")),
+            "latest_reply_excerpt": str(turn.get("answer") or "")[-1000:],
+            "error": _short_question(turn.get("error"), 400),
+            "continuation": continuation.get("state"),
+            "continuation_error": _short_question(continuation.get("message")),
+            "decision_question": _short_question(decision.get("question"), 500),
+        }
+
+    active = set()
     for task in tasks:
-        if not isinstance(task, dict):
-            continue
+        active.add(task.get("turnId"))
         entry = {key: task.get(key) for key in (
             "id", "turnId", "conversationId", "title", "question", "core", "runtimeId", "presetId",
             "workspaceId", "workspaceName", "origin", "states", "created", "updated")}
         entry["created_jst"] = format_jst(task.get("created"))
         entry["updated_jst"] = format_jst(task.get("updated"))
-        entries.append(entry)
-    return {"count": len(entries), "tasks": entries}
+        turn = read(entry["conversationId"], entry["turnId"])
+        if turn:
+            entry.update(details(turn))
+        else:
+            entry["details_unavailable"] = True
+        report["tasks"].append(entry)
+
+    try:
+        recent = WORKER.recent_worker_turns(WORKER_MIND)
+    except sqlite3.Error:
+        report["recent_unavailable"] = True
+        return report
+    for chat, turn_id in recent:
+        if turn_id in active:
+            continue
+        turn = read(chat, turn_id)
+        if not turn:
+            report["recent_incomplete"] = True
+            continue
+        if turn.get("terminal") is not True or (turn.get("continuation") or {}).get("sessionId"):
+            continue
+        provenance = turn.get("provenance") or {}
+        # Match the active feed's origin convention for native conversations.
+        mercury = (provenance.get("profile") == "conversation"
+                   or (turn.get("continuation") or {}).get("owner") == "caller")
+        report["recent_terminal_turns"].append({
+            "turnId": turn_id, "conversationId": chat,
+            "origin": "mercury" if mercury else "ide", "created_jst": format_jst(turn.get("created")),
+            "completed_jst": format_jst(provenance.get("completedAt")),
+            "question": _short_question(turn.get("question"), 300), **details(turn),
+        })
+        if len(report["recent_terminal_turns"]) == 3:
+            break
+    return report
 
 
 def _worker_question(message):
@@ -873,7 +935,7 @@ def cores_list():
     # Listing is not escalation: say so in the result itself, because a model that reaches for the
     # core list while the operator wants agentic work has mistaken the listing for the switch.
     summary["note"] = ("Listing cores switches nothing. To enter your own agentic mode for a task "
-                       "Andi has commissioned, call request_local_task.")
+                       "the user has commissioned, call request_local_task.")
     return summary
 
 
@@ -2338,7 +2400,33 @@ class Handler(BaseHTTPRequestHandler):
         self._json(error.status, {"error": {"message": error.message,
                                             "type": "mercury_proxy_error"}})
 
+    def _bridges(self):
+        if not self._settings_authorized():
+            return
+        from .bridges import request
+        body = {"action": "list"}
+        if self.command == "POST":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if (not 0 < length <= 32768 or self.headers.get("Origin")
+                        or self.headers.get_content_type() != "application/json"):
+                    raise ValueError()
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict) or body.get("action") in ("mcp_list","mcp_call"):
+                    raise ValueError()
+            except (ValueError, RecursionError):
+                self._json(400, {"error": "Invalid bridge request."})
+                return
+        try:
+            result = request(body)
+        except (OSError, ValueError):
+            self._json(503, {"error": "Mercury gateway unavailable. Check that it is running."})
+            return
+        self._json(400 if "error" in result else 200, result)
+
     def do_GET(self):
+        if self.path == "/settings/bridges":
+            return self._bridges()
         if self.path.rstrip("/") in ("/v1/models", "/models"):
             try:
                 self._json(200, _upstream_models())
@@ -2373,6 +2461,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "Not found."})
 
     def do_POST(self):
+        if self.path == "/settings/bridges":
+            return self._bridges()
         if self.path.rstrip("/") == "/settings/select":
             # The operator session is checked before a byte of the body is read.
             if not self._settings_authorized():

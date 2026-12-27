@@ -73,7 +73,7 @@ def _now():
 def load_config():
     data = {}
     try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        data = json.loads(Path(os.environ.get("MERCURY_CONFIG", CONFIG_PATH)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         pass
     return {
@@ -771,7 +771,7 @@ class MercuryTaskService:
         scope_id = await self._mind_scope()
         core_fields = turn_core_fields(card)
         auth = request.get("authorization_reference") or (
-            f"discord message {getattr(source, 'message_id', '') or ''} by {source.user_id} in {source.chat_id}")
+            f"{getattr(source, 'platform', 'local')} message {getattr(source, 'message_id', '') or ''} by {source.user_id} in {source.chat_id}")
         task = self.store.create_task(
             thread_key=thread_key, objective=objective, agreed_scope=scope,
             completion_criteria=criteria, originating_conversation_id=originating_conversation_id,
@@ -842,6 +842,8 @@ class MercuryTaskService:
         if adapter is None:
             return False
         send_metadata = {"notify": True}
+        if getattr(source, "thread_id", None):
+            send_metadata["thread_id"] = source.thread_id
         if metadata:
             send_metadata.update(metadata)
         try:

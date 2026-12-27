@@ -6,7 +6,7 @@ generic ``hermes gateway run`` command line therefore misidentifies Mercury's
 own gateway as old Hermes. Consumers are classified instead by:
 
 1. systemd cgroup/unit membership from ``/proc/<pid>/cgroup`` (authoritative);
-2. the checkout entrypoint token in argv (``/home/aomukai/mercury/hermes`` vs
+2. the checkout entrypoint token in argv (``~/mercury/hermes`` vs
    the preserved Hermes launcher/checkout), never the interpreter path;
 3. the process environment (``HERMES_HOME`` and ``MERCURY_CHAT_ENABLED``),
    used for processes outside a known service cgroup.
@@ -23,9 +23,9 @@ KNOWN_UNITS = {
     "hermes-gateway.service": "hermes",
     "mercury-gateway.service": "mercury",
 }
-MERCURY_CHECKOUT = "/home/aomukai/mercury"
-MERCURY_HOME = "/home/aomukai/.local/share/mercury/hermes-home"
-HERMES_HOME = "/home/aomukai/.hermes"
+MERCURY_CHECKOUT = str(Path.home() / "mercury")
+MERCURY_HOME = str(Path.home() / ".local/share/mercury/hermes-home")
+HERMES_HOME = str(Path.home() / ".hermes")
 
 
 @dataclass(frozen=True)
@@ -81,7 +81,7 @@ def _checkout_signals(argv, env):
                 signals.add("hermes")
                 checkout = "hermes"
     # A Python interpreter path alone is never a checkout signal. For argv
-    # like [venv/bin/python, -B, /home/aomukai/mercury/hermes, gateway, run],
+    # like [venv/bin/python, -B, ~/mercury/hermes, gateway, run],
     # the Mercury script token above wins; for the old Hermes main process
     # [tools/python3, -I, -c, <bootstrap>, gateway, run], env decides.
     hermes_home = str((env or {}).get("HERMES_HOME") or "")

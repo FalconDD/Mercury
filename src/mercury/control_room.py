@@ -414,6 +414,24 @@ class ControlRoomClient:
     def worker_memories_route(self, mind_id: str, query: str = ""):
         return f"/api/mycelia/{mind_id}/memories?q={query}"
 
+    def recent_worker_turns(self, mind_id):
+        """Locate recent native turns, including new work in old IDE conversations.
+
+        The conversation listing sorts by chat creation, and lifecycle events
+        omit ordinary completions. Read only identifiers from the local index.
+        The host's conversation API remains authoritative for all turn facts.
+        """
+        path = self.data_root / f"chat-{mind_id}.sqlite3"
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+        try:
+            return db.execute("""
+                SELECT t.chat, t.id FROM turns t JOIN chat_kinds k ON k.id=t.chat
+                WHERE k.kind='native' AND t.continued_into IS NULL
+                ORDER BY t.rowid DESC LIMIT 6
+            """).fetchall()
+        finally:
+            db.close()
+
     def active_tasks(self, mind_id: str, *, timeout: int = 15):
         """The mind's live activity feed (``GET /api/mycelia/<id>/active-tasks``).
 

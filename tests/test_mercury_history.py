@@ -15,9 +15,9 @@ def make_archive(root: Path):
     (root / "memories").mkdir(parents=True)
     (root / "pending" / "memory").mkdir(parents=True)
     (root / "memories" / "MEMORY.md").write_text(
-        "Memory note: Andi prefers Noda, Japan and JST.\nSecret: OPENROUTER_API_KEY=sk-abcdefghijklmnop1234567890\n",
+        "Memory note: Alex prefers Tokyo, Japan and JST.\nSecret: OPENROUTER_API_KEY=sk-abcdefghijklmnop1234567890\n",
         encoding="utf-8")
-    (root / "memories" / "USER.md").write_text("User lives in Noda, Japan (JST).\n", encoding="utf-8")
+    (root / "memories" / "USER.md").write_text("User lives in Tokyo, Japan (JST).\n", encoding="utf-8")
     (root / "SOUL.md").write_text("Historical persona note.\n", encoding="utf-8")
     (root / "pending" / "memory" / "11111111.json").write_text(json.dumps({
         "id": "11111111", "subsystem": "memory", "action": "batch",

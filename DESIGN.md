@@ -1,7 +1,7 @@
 # Mercury — design and extraction record
 
 Mercury is assembled from (a) the Mercury-specific integration code already written in the
-Hermes donor at `/home/aomukai/mercury/mercury/`, and (b) the components genuinely needed from
+Hermes donor at `<hermes-checkout>/mercury/`, and (b) the components genuinely needed from
 Hermes. It is **not** a pruned Hermes. The donor is a donor and a working reference; it stays
 intact until the operator replaces the running installation.
 

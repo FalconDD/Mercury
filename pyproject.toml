@@ -9,19 +9,20 @@ description = "Mercury — the messenger bridge for Control Room and Mycelium"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Mercury" }]
 # Runtime dependencies are added only when a component genuinely needs one.
 # The ported integration core is stdlib-only on purpose.
-dependencies = []
+dependencies = ["mcp>=1.20,<2", "aiohttp>=3.10,<4", "discord.py>=2.7,<3"]
 
 [project.optional-dependencies]
-# The Discord adapter imports discord.py lazily; the extra installs it for a real deployment.
-discord = ["discord.py>=2.7,<3"]
+# Keep the legacy install extra valid. Discord is included by default.
+discord = []
 dev = ["pytest>=8,<9"]
 
 [project.scripts]
 mercury = "mercury.__main__:main"
+mercury-mcp = "mercury.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mercury"]

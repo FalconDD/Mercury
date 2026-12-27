@@ -598,7 +598,7 @@ class SkillManageGateTest(_ProxyStackTestCase):
         base = {"action": "create", "name": "demo", "description": "A demo skill.",
                 "instructions": "# Demo\n\nDo the thing.",
                 "evidence": "an observed procedural defect",
-                "authorization_reference": "ANDI-1"}
+                "authorization_reference": "USER-1"}
         # A model-supplied _origin_question is never one of skill_manage's arguments.
         self.assertIn("rationale",
                       self._manage({**base, "rationale": "", "_origin_question": "x" * 30})["error"])
@@ -863,7 +863,7 @@ class WorkerActivityTest(_ProxyStackTestCase):
         ]
         status, _ = self.proxy_server.post("/v1/chat/completions", {
             "model": MODEL,
-            "messages": [{"role": "user", "content": "What is Ninereeds doing right now?"}],
+            "messages": [{"role": "user", "content": "What is the worker doing right now?"}],
             "tools": []})
         self.assertEqual(status, 200)
         return json.loads(self.provider.calls[1]["messages"][-1]["content"])
@@ -882,6 +882,39 @@ class WorkerActivityTest(_ProxyStackTestCase):
         # The question commissioned nothing: no worker dispatch, no local turn was started.
         self.assertEqual(self.worker.starts, [])
         self.assertEqual(self.worker.chats, [])
+
+    def test_live_decision_and_recent_terminal_evidence(self):
+        path = proxy.WORKER.data_root / f"chat-{MIND}.sqlite3"
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+                CREATE TABLE chat_kinds(id, kind);
+                CREATE TABLE turns(chat, id, continued_into);
+                INSERT INTO chat_kinds VALUES ('conv-1','native'), ('other','direct');
+                INSERT INTO turns VALUES ('conv-1','failed',NULL), ('conv-1','paused',NULL),
+                    ('conv-1','old','turn-1'), ('conv-1','turn-1',NULL), ('other','secret',NULL);
+            """)
+        rows = [
+            {"id": "turn-1", "answer": "Found a conflict.", "terminal": False,
+             "pendingDecision": {"question": "Keep the edits?", "id": "private"}},
+            {"id": "failed", "terminal": True, "state": "failed", "error": "Build failed",
+             "continuation": {"owner": "caller"}},
+            {"id": "paused", "terminal": False, "state": "complete"},
+            {"id": "old", "terminal": True},
+        ]
+        with patch.object(proxy.WORKER, "conversation", return_value={"turns": rows}) as read:
+            report = self._ask()
+        read.assert_called_once()
+        task = report["tasks"][0]
+        self.assertEqual(task["decision_question"], "Keep the edits?")
+        self.assertEqual(task["latest_reply_excerpt"], "Found a conflict.")
+        self.assertNotIn("private", json.dumps(report))
+        finished, = report["recent_terminal_turns"]
+        self.assertEqual(finished["origin"], "mercury")
+        self.assertEqual(finished["error"], "Build failed")
+
+    def test_missing_feed_is_not_idle(self):
+        with patch.object(proxy.WORKER, "active_tasks", return_value={}):
+            self.assertIn("error", proxy.worker_activity())
 
     def test_the_surface_names_the_live_feed_and_forbids_dispatching_for_status(self):
         names = [t["function"]["name"] for t in proxy.TOOLS]

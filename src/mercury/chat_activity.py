@@ -23,6 +23,7 @@ _LABELS = {
     "cores_list": "🧩 Listing cores",
     "lantern_worker_surfaces": "🔎 Checking workspaces",
     "lantern_worker_start": "🤝 Delegating",
+    "worker_activity": "🔎 Checking the worker’s progress",
     "lantern_worker_status": "🔎 Checking progress",
     "lantern_worker_dispatches": "📋 Listing tasks",
     "lantern_worker_result": "📖 Reading worker report",

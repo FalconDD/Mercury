@@ -6,18 +6,18 @@ from mercury.consumers import (classify_process, parse_unit, scan_gateway_proces
                                verify_no_consumer, verify_sole_consumer)
 
 MERCURY_CMD = [
-    "/home/aomukai/.hermes/hermes-agent/venv/bin/python", "-B",
-    "/home/aomukai/mercury/hermes", "gateway", "run",
+    f"{Path.home()}/.hermes/hermes-agent/venv/bin/python", "-B",
+    f"{Path.home()}/mercury/hermes", "gateway", "run",
 ]
 HERMES_CMD = [
-    "/home/aomukai/.hermes/tools/python-3.14.9+20261021-linux-x64/bin/python3", "-I", "-c",
-    "import os, sys; sys.path.insert(0, '/home/aomukai/.hermes/hermes-agent'); ...",
+    f"{Path.home()}/.hermes/tools/python-3.14.9+20261021-linux-x64/bin/python3", "-I", "-c",
+    f"import os, sys; sys.path.insert(0, '{Path.home()}/.hermes/hermes-agent'); ...",
     "gateway", "run",
 ]
 MERCURY_CGROUP = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/mercury-gateway.service\n"
 HERMES_CGROUP = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service\n"
-MERCURY_ENV = "HERMES_HOME=/home/aomukai/.local/share/mercury/hermes-home\0MERCURY_CHAT_ENABLED=1\0"
-HERMES_ENV = "HERMES_HOME=/home/aomukai/.hermes\0MERCURY_CHAT_ENABLED=\0"
+MERCURY_ENV = f"HERMES_HOME={Path.home()}/.local/share/mercury/hermes-home\0MERCURY_CHAT_ENABLED=1\0"
+HERMES_ENV = f"HERMES_HOME={Path.home()}/.hermes\0MERCURY_CHAT_ENABLED=\0"
 
 
 def write_proc(root, pid, argv, cgroup, env):
@@ -110,8 +110,8 @@ class GatewayConsumerDetectionTests(unittest.TestCase):
         self.assertFalse(check["ok"])
         self.assertIn("unattributable gateway processes present", " ".join(check["errors"]))
         conflict = classify_process(
-            502, ["/home/aomukai/.hermes/hermes-agent/.hermes/bin/hermes", "gateway", "run"],
-            MERCURY_CGROUP, {"HERMES_HOME": "/home/aomukai/.hermes", "MERCURY_CHAT_ENABLED": ""})
+            502, [f"{Path.home()}/.hermes/hermes-agent/.hermes/bin/hermes", "gateway", "run"],
+            MERCURY_CGROUP, {"HERMES_HOME": f"{Path.home()}/.hermes", "MERCURY_CHAT_ENABLED": ""})
         self.assertEqual(conflict.kind, "unknown")
         self.assertIn("conflicting signals", conflict.reason)
 

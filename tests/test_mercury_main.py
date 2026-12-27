@@ -136,23 +136,22 @@ def test_connect_adapters_leaves_an_unconnected_platform_offline():
 
 
 # -- whole lifecycle ---------------------------------------------------------
-def test_run_exits_nonzero_and_stops_when_nothing_connects(monkeypatch):
-    adapter = StubAdapter(ok=False)
-    monkeypatch.setattr(entry, "build_adapter", lambda *a, **k: adapter)
+def test_run_stays_available_for_first_setup(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    served = []
 
-    async def _never():  # a serve that must not be reached
-        raise AssertionError("run served with no connected platform")
+    async def serve(host):
+        served.append(host.adapters())
 
-    monkeypatch.setattr(entry, "_serve", lambda host: _never())
-
-    # A move that never connected is the adapter's own to clean up (its connect tears
-    # down a half-started client); the host owes nothing to an adapter it never adopted.
-    assert asyncio.run(entry.run(_config({"discord": {}}))) == 1
+    monkeypatch.setattr(entry, "_serve", serve)
+    assert asyncio.run(entry.run(dict(_config({}), state_db="fresh"))) == 0
+    assert served == [()]
 
 
-def test_run_serves_and_stops_the_host(monkeypatch):
+def test_run_serves_and_stops_the_host(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     adapter = StubAdapter(ok=True)
-    monkeypatch.setattr(entry, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr("mercury.bridges.build_adapter", lambda *a, **k: adapter)
     served = []
 
     async def _serve(host):
@@ -161,7 +160,7 @@ def test_run_serves_and_stops_the_host(monkeypatch):
 
     monkeypatch.setattr(entry, "_serve", _serve)
 
-    assert asyncio.run(entry.run(_config({"discord": {}}))) == 0
+    assert asyncio.run(entry.run(dict(_config({"discord": {}}), state_db="stub"))) == 0
     assert served and served[0].adapters() == (adapter,)
     assert adapter.disconnected is True
 

@@ -9,8 +9,8 @@ small, closed API on Mercury's existing proxy bridges the two:
   cookie must be the HMAC the personal host derives from its private pairing key
   for the same loopback ``Host``; the endpoint bearer that authorises a model
   turn is deliberately not enough (and is never read here).
-- Only three routes exist (``GET /settings/cores``, ``POST /settings/select`` and
-  the read-only ``GET /settings/storage``); this is not a general-purpose proxy.
+- The fixed routes cover core selection, read-only storage and bridge management.
+  The gateway owns bridge secrets and returns only an operator projection.
 
 The storage route is a projection, never an edit: ``storage_payload`` reads
 Control Room's own ``GET /api/storage/summary`` (contract v1), so the dashboard

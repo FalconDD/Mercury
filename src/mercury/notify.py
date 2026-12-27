@@ -1,6 +1,6 @@
 """Inference-free host delivery of Mercury worker-dispatch completion notices.
 
-"Tell me when Ninereeds is done" used to be answerable only by the model polling
+"Tell me when the worker is done" used to be answerable only by the model polling
 ``lantern_worker_status`` in a loop. This module makes the host own the wait: a turn registers a
 request (``lantern_worker_notify``, recorded by ``mercury/proxy.py``), here the gateway process
 binds it to the conversation that asked — from the verified inbound origin, never from
@@ -783,6 +783,8 @@ async def deliver_notice(runner, watch, text):
     mention, allowed_mentions = mention_for(watch)
     body = _neutralize_mentions(text)
     metadata = {"allowed_mentions": allowed_mentions} if allowed_mentions else None
+    if watch.get("thread_id"):
+        metadata = {**(metadata or {}), "thread_id": watch["thread_id"]}
     # Thread the notice under the message that asked for it, when the origin carries one; a watch
     # or origin row written before this change has none, and the notice posts unthreaded.
     reply_to = str(watch.get("message_id") or "").strip() or None

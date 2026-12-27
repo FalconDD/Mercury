@@ -22,8 +22,8 @@ adapter's own keyword arguments (``enabled``, default true, gates it)::
       }
     }
 
-A bot token is a secret and stays in the environment: the Discord adapter reads
-``DISCORD_BOT_TOKEN`` when its ``token`` argument is absent.
+The gateway imports existing platforms and DISCORD_BOT_TOKEN once. Subsequent
+changes are owned by Options in the personal dashboard.
 """
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import __version__
+from .bridges import Bridges
 from .cores import DEFAULT_CONFIG, load_core_config
 from .gateway import spawn_mercury_notifier
 from .host import MercuryHost
@@ -141,14 +142,10 @@ async def _serve(host: MercuryHost) -> None:
 async def run(config: dict[str, Any]) -> int:
     """The whole lifecycle; the exit code the process returns."""
     host = MercuryHost(config)
-    adapters = build_adapters(config)
-    connected = await connect_adapters(host, adapters)
-    if connected == 0:
-        logger.error("Mercury has no connected platform; nothing to serve")
-        await host.stop()
-        return 1
+    bridges = Bridges(host)
     try:
-        await _serve(host)
+        async with await bridges.start():
+            await _serve(host)
     finally:
         await host.stop()
     return 0
@@ -158,7 +155,12 @@ def main() -> int:
     """The console-script entry point."""
     parser = argparse.ArgumentParser(prog="mercury", description=__doc__.splitlines()[0])
     parser.add_argument("--version", action="version", version=f"mercury {__version__}")
-    parser.parse_args()
+    parser.add_argument("--install-skills", action="store_true", help="Install missing starter skills and exit")
+    if parser.parse_args().install_skills:
+        from .skills import SkillLibrary, install_starters
+        names = install_starters(SkillLibrary())
+        print("Installed " + ", ".join(names) if names else "Starter skills already present")
+        return 0
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     return asyncio.run(run(load_config()))

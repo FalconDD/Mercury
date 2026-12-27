@@ -443,6 +443,21 @@ class IdentityLedgerTest(_IdentityStackTestCase):
 
         self.assertEqual(caught.exception.status, 403)
 
+    def test_switch_requires_fresh_turn_and_preserves_endpoint_pins(self):
+        now = time.time()
+
+        def admit(turn, endpoint, destination):
+            return self._verify(_identity_headers(turn=turn, issued=now, registry="main",
+                                                  endpoint=endpoint * 32, destination=destination), now)
+
+        admit("turn-a", "a", DESTINATION)
+        with self.assertRaises(identity.IdentityRejection):
+            admit("turn-a", "b", "f" * 64)
+        admit("turn-b", "b", "f" * 64)
+        with self.assertRaises(identity.IdentityRejection):
+            admit("turn-c", "a", "f" * 64)
+        admit("turn-c", "a", DESTINATION)
+
     def test_a_rollover_that_changes_the_destination_is_refused(self):
         now = time.time()
         routed = dict(registry="main", endpoint="a" * 32)

@@ -67,6 +67,18 @@ class MercuryHost:
         self._adapters[str(adapter.platform)] = adapter
         adapter.bind_runner(self)
 
+    async def remove_adapter(self, platform: Platform | str) -> None:
+        """Retire one transport without shutting down shared Mercury services."""
+        adapter = self._adapters.pop(str(platform), None)
+        if adapter:
+            await adapter.disconnect()
+            await adapter.cancel_session_turns()
+            # Durable rows survive. Never hand the old reader's in-memory
+            # events to a replacement account with a new access policy.
+            for key in tuple(self._overflow):
+                if key.startswith(f"{platform}|"):
+                    self._overflow.pop(key)
+
     def adapters(self) -> tuple[BaseAdapter, ...]:
         return tuple(self._adapters.values())
 
@@ -83,6 +95,9 @@ class MercuryHost:
         key = getattr(platform, "value", None) or str(platform or "")
         adapter = self._adapters.get(key)
         if adapter is None or not adapter.connected:
+            return None
+        permits = getattr(adapter, "permits_source", None)
+        if permits and not permits(source):
             return None
         return adapter
 

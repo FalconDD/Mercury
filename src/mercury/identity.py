@@ -282,12 +282,14 @@ class AdmissionLedger:
                 raise IdentityRejection(403, "Mercury refuses a turn id issued for another "
                                              "conversation.")
             current = self._conversations.get(admission.key)
-            # The destination a conversation first bound is pinned for its whole life: a
-            # successor turn that resolves to a different upstream is refused, so a store
-            # change after binding cannot redirect an established conversation.
-            if current is not None and current.get("destination") != admission.destination:
-                raise IdentityRejection(403, "Mercury refuses a conversation whose core "
-                                             "destination changed after it was bound.")
+            # A fresh signed turn may select another endpoint in this registry.
+            # Keep each endpoint pinned across switches, including A -> B -> A.
+            destinations = current["destinations"] if current else {}
+            if current and (current["registry"] != admission.registry or
+                            (seen and current["route"] != admission.route)):
+                raise IdentityRejection(403, "Mercury refuses a change of registry or live turn route.")
+            if destinations.get(admission.route, admission.destination) != admission.destination:
+                raise IdentityRejection(403, "Mercury refuses a changed endpoint destination.")
             if seen is not None:
                 if seen["retired"]:
                     raise IdentityRejection(403, "Mercury refuses a superseded conversation "
@@ -316,10 +318,12 @@ class AdmissionLedger:
                 "mycelium": admission.mycelium, "conversation": admission.conversation,
                 "at": now, "retired": False,
             }
+            destinations[admission.route] = admission.destination
             self._conversations[admission.key] = {
                 "turn": admission.turn, "issued": str(admission.issued_seconds), "at": now,
                 "mycelium": admission.mycelium, "conversation": admission.conversation,
-                "destination": admission.destination,
+                "registry": admission.registry, "route": admission.route,
+                "destinations": destinations,
             }
 
     def clear(self):
